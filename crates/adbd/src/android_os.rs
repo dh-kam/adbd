@@ -1,0 +1,463 @@
+//! Pure-Rust Android OS runtime integration for `adbd` (zero NDK; Bionic symbols only on Android):
+//! - System property reading (`__system_property_get` on Android, `prop.default`/`build.prop` elsewhere)
+//! - AOSP `should_drop_privileges()` policy (`ro.secure`, `ro.debuggable`, `service.adb.root`)
+//! - Privilege drop to `AID_SHELL` with AOSP supplementary groups and capability bounding-set policy
+//! - `--root_seclabel` SELinux `setcon` via `/proc/self/attr/current` when staying root
+//!
+//! IMPORTANT: Android Bionic's `setuid`/`setgid`/`setgroups` and SELinux `setcon` affect ONLY the
+//! calling thread. Everything here MUST run in `main()` BEFORE any thread (e.g. the Tokio runtime)
+//! is spawned.
+
+use std::io;
+use std::path::Path;
+
+use tracing::{debug, info, warn};
+
+/// Standard Android UIDs & GIDs (`system/core/libcutils/include/private/android_filesystem_config.h`).
+pub const AID_ROOT: u32 = 0;
+pub const AID_SYSTEM: u32 = 1000;
+pub const AID_INPUT: u32 = 1004;
+pub const AID_LOG: u32 = 1007;
+pub const AID_ADB: u32 = 1011;
+pub const AID_SDCARD_R: u32 = 1028;
+pub const AID_SDCARD_RW: u32 = 1015;
+pub const AID_UHID: u32 = 3011;
+pub const AID_NET_BT_ADMIN: u32 = 3001;
+pub const AID_NET_BT: u32 = 3002;
+pub const AID_EXT_DATA_RW: u32 = 1078;
+pub const AID_EXT_OBB_RW: u32 = 1079;
+pub const AID_SHELL: u32 = 2000;
+pub const AID_INET: u32 = 3003;
+pub const AID_NET_BW_STATS: u32 = 3006;
+pub const AID_READPROC: u32 = 3009;
+pub const AID_READTRACEFS: u32 = 3012;
+
+/// Supplementary groups granted to non-root `adbd` (AOSP `daemon/main.cpp` `drop_privileges`).
+pub const ADBD_SHELL_GROUPS: &[u32] = &[
+    AID_ADB,
+    AID_LOG,
+    AID_INPUT,
+    AID_INET,
+    AID_NET_BT,
+    AID_NET_BT_ADMIN,
+    AID_SDCARD_R,
+    AID_SDCARD_RW,
+    AID_NET_BW_STATS,
+    AID_READPROC,
+    AID_UHID,
+    AID_EXT_DATA_RW,
+    AID_EXT_OBB_RW,
+    AID_READTRACEFS,
+];
+
+/// Whether we run on Android — decided at RUNTIME so the zero-NDK static (musl) build behaves
+/// exactly like a Bionic build on a device (property area present + Android system partition).
+pub fn is_android() -> bool {
+    static IS_ANDROID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_ANDROID.get_or_init(|| {
+        cfg!(target_os = "android")
+            || (crate::sysprop::property_area_present()
+                && (Path::new("/system/build.prop").exists()
+                    || Path::new("/system/bin/app_process").exists()))
+    })
+}
+
+static MOCK_SERVICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Enable/disable synthetic off-device service responses (logcat heartbeat, fake framebuffer,
+/// simulated `cmd package`, backup header). The library defaults to enabled for tests; the `adbd`
+/// binary disables it unless `--mock-android-services` is given.
+pub fn set_mock_services(enabled: bool) {
+    MOCK_SERVICES.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether synthetic service responses may be produced (never on Android).
+pub fn mock_services() -> bool {
+    !is_android() && MOCK_SERVICES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `android::base::ParseBool` semantics used by `GetBoolProperty`.
+pub fn parse_bool_property(v: &str) -> Option<bool> {
+    match v {
+        "1" | "y" | "yes" | "on" | "true" => Some(true),
+        "0" | "n" | "no" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `android::base::GetBoolProperty(name, default)`.
+pub fn get_bool_property_sync(name: &str, default: bool) -> bool {
+    get_android_property_sync(name)
+        .and_then(|v| parse_bool_property(&v))
+        .unwrap_or(default)
+}
+
+/// Linux capability numbers retained in the bounding set on non-debuggable builds so
+/// `/system/bin/run-as` (file capabilities CAP_SETUID/CAP_SETGID) keeps working.
+const CAP_SETGID: i32 = 6;
+const CAP_SETUID: i32 = 7;
+
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    /// Bionic `<sys/system_properties.h>`; reads `/dev/__properties__` (incl. runtime props).
+    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+}
+
+/// Property files searched on non-Android hosts only (AOSP init load order).
+#[cfg(not(target_os = "android"))]
+const PROP_FILES: &[&str] = &[
+    "/prop.default",
+    "/default.prop",
+    "/system/etc/prop.default",
+    "/system/build.prop",
+    "/system_ext/build.prop",
+    "/vendor/build.prop",
+    "/odm/build.prop",
+    "/product/build.prop",
+];
+
+/// Synchronously read an Android system property (safe to call before the Tokio runtime exists).
+pub fn get_android_property_sync(name: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let cname = std::ffi::CString::new(name).ok()?;
+        // PROP_VALUE_MAX = 92
+        let mut buf = [0u8; 92];
+        let n = unsafe {
+            __system_property_get(cname.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>())
+        };
+        (n > 0).then(|| {
+            let len = (n as usize).min(buf.len());
+            String::from_utf8_lossy(&buf[..len]).into_owned()
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // Runtime properties live only in the property area: never fall back to (stale)
+        // build.prop on a device.
+        if is_android() {
+            return crate::sysprop::read_property(name);
+        }
+        read_prop_files(name)
+    }
+}
+
+/// Off-device fallback: later files override earlier ones (matching init's load order).
+#[cfg(not(target_os = "android"))]
+fn read_prop_files(name: &str) -> Option<String> {
+    let mut found = None;
+    for prop_file in PROP_FILES {
+        if let Ok(content) = std::fs::read_to_string(prop_file) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=')
+                    && k.trim() == name
+                {
+                    found = Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Read an Android system property (simulated test store first, then the real property system).
+pub async fn get_android_property(name: &str) -> Option<String> {
+    if let Some(v) = crate::property::get_simulated_property(name).await {
+        return Some(v);
+    }
+    let owned = name.to_string();
+    tokio::task::spawn_blocking(move || get_android_property_sync(&owned))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// AOSP `should_drop_privileges()` (`daemon/main.cpp`):
+/// - `ro.secure=0` (eng builds) keeps root;
+/// - `adb root` (`service.adb.root=1`) keeps root only on `ro.debuggable=1` builds;
+/// - `adb unroot` (`service.adb.root=0`) always drops.
+pub fn should_drop_privileges_sync() -> bool {
+    let ro_secure = get_bool_property_sync("ro.secure", true);
+    let ro_debuggable = get_bool_property_sync("ro.debuggable", false);
+    let root_prop =
+        get_android_property_sync("service.adb.root").and_then(|v| parse_bool_property(&v));
+    let mut drop = ro_secure;
+    if ro_debuggable && root_prop == Some(true) {
+        drop = false;
+    }
+    if root_prop == Some(false) {
+        drop = true;
+    }
+    drop
+}
+
+/// AOSP `adbd_main` auth policy: authentication is required, except that on debuggable builds or
+/// unlocked devices (`ro.boot.verifiedbootstate=orange`) `ro.adb.secure` (default false) decides.
+pub fn android_auth_required_sync() -> bool {
+    let unlocked =
+        get_android_property_sync("ro.boot.verifiedbootstate").as_deref() == Some("orange");
+    if get_bool_property_sync("ro.debuggable", false) || unlocked {
+        get_bool_property_sync("ro.adb.secure", false)
+    } else {
+        true
+    }
+}
+
+/// Clear all capability sets (incl. inheritable) of the calling thread via `capset(2)`.
+fn clear_all_capabilities() -> io::Result<()> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let mut hdr = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: valid header + 2-element data array as required by _LINUX_CAPABILITY_VERSION_3.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Async compatibility wrapper.
+pub async fn should_drop_privileges() -> bool {
+    tokio::task::spawn_blocking(should_drop_privileges_sync)
+        .await
+        .unwrap_or(true)
+}
+
+fn cap_last_cap() -> i32 {
+    std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(40)
+}
+
+/// Drop to `AID_SHELL` exactly like AOSP adbd. MUST be called while single-threaded.
+///
+/// - Non-debuggable builds: drop every capability from the bounding set EXCEPT
+///   CAP_SETUID/CAP_SETGID (needed by `run-as` file capabilities).
+/// - `setgroups(ADBD_SHELL_GROUPS)`, `setgid(AID_SHELL)`, `setuid(AID_SHELL)` (with
+///   `PR_SET_KEEPCAPS=0`, permitted/effective caps are cleared by the kernel).
+/// - Does NOT set `PR_SET_NO_NEW_PRIVS` (it would break `run-as` and SELinux
+///   `adbd -> shell/runas` domain auto-transitions).
+/// - Verifies the drop actually happened (real/effective/saved uid & gid).
+///
+/// Safe no-op if already non-root.
+pub fn drop_privileges_to_shell(debuggable: bool) -> io::Result<()> {
+    unsafe {
+        if libc::geteuid() != 0 {
+            debug!("adbd already running as non-root; skipping privilege drop");
+            return Ok(());
+        }
+
+        if !debuggable {
+            let last = cap_last_cap();
+            for cap in 0..=last {
+                if cap == CAP_SETUID || cap == CAP_SETGID {
+                    continue;
+                }
+                if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                    let err = io::Error::last_os_error();
+                    // EINVAL: capability not supported by this kernel — ignore.
+                    if err.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let gids: Vec<libc::gid_t> = ADBD_SHELL_GROUPS
+            .iter()
+            .map(|&g| g as libc::gid_t)
+            .collect();
+        if libc::setgroups(gids.len() as _, gids.as_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::setresgid(
+            AID_SHELL as libc::gid_t,
+            AID_SHELL as libc::gid_t,
+            AID_SHELL as libc::gid_t,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::setresuid(
+            AID_SHELL as libc::uid_t,
+            AID_SHELL as libc::uid_t,
+            AID_SHELL as libc::uid_t,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // setresuid() with KEEPCAPS=0 clears permitted/effective/ambient; minijail also clears
+        // the inheritable set.
+        clear_all_capabilities()?;
+
+        // Paranoid verification (AOSP minijail aborts on any failed step).
+        if libc::getuid() != AID_SHELL as libc::uid_t
+            || libc::geteuid() != AID_SHELL as libc::uid_t
+            || libc::getgid() != AID_SHELL as libc::gid_t
+            || libc::getegid() != AID_SHELL as libc::gid_t
+        {
+            return Err(io::Error::other("privilege drop verification failed"));
+        }
+    }
+    info!(uid = AID_SHELL, gid = AID_SHELL, debuggable, "dropped adbd privileges to AID_SHELL");
+    Ok(())
+}
+
+/// When adbd keeps root (`adb root` on userdebug / eng), switch to the `--root_seclabel` SELinux
+/// domain (e.g. `u:r:su:s0`) via `/proc/self/attr/current` (`setcon`). MUST be single-threaded.
+pub fn set_root_seclabel(label: &str) -> io::Result<()> {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        debug!("SELinux not mounted; skipping root seclabel {label}");
+        return Ok(());
+    }
+    let mut payload = label.as_bytes().to_vec();
+    if !payload.ends_with(&[0]) {
+        payload.push(0);
+    }
+    match std::fs::write("/proc/self/attr/current", &payload) {
+        Ok(()) => {
+            info!(label, "switched adbd SELinux context (root_seclabel)");
+            Ok(())
+        }
+        Err(e) => {
+            warn!(label, "failed to write /proc/self/attr/current: {e}");
+            Err(e)
+        }
+    }
+}
+
+/// AOSP `adbd_main` root path: switch to `--root_seclabel`; if that fails, reset
+/// `service.adb.root=0` BEFORE failing so init's restart comes up unprivileged instead of
+/// crash-looping ("If we failed to become root, don't try again to avoid a restart loop").
+pub fn apply_root_seclabel_or_reset(
+    label: &str,
+    setcon: impl FnOnce(&str) -> io::Result<()>,
+    setprop: impl FnOnce(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    match setcon(label) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Err(pe) = setprop("service.adb.root", "0") {
+                warn!("failed to reset service.adb.root after setcon failure: {pe}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Deprecated name kept for API compatibility; use [`set_root_seclabel`].
+pub fn set_selinux_exec_context(context: &str) -> io::Result<()> {
+    set_root_seclabel(context)
+}
+
+/// Returns true if adbd runs under Android `init` (parent pid 1 or init-provided sockets), in
+/// which case exiting after `adb root/unroot/tcpip/usb` makes `init` respawn adbd.
+pub fn is_managed_by_android_init() -> bool {
+    // init hands adbd its `adbd` control socket (`socket adbd seqpacket ...` in adbd.rc) as
+    // `ANDROID_SOCKET_adbd=<fd>`. Processes started from `adb shell` inherit the variable but not
+    // the (CLOEXEC) descriptor, and a parent pid of 1 only means "orphaned", so require the fd to be
+    // the live SOCK_SEQPACKET socket bound at /dev/socket/adbd.
+    if !is_android() {
+        return false;
+    }
+    let Some(fd) = std::env::var("ANDROID_SOCKET_adbd")
+        .ok()
+        .and_then(|v| v.parse::<libc::c_int>().ok())
+    else {
+        return false;
+    };
+    let sockopt = |opt: libc::c_int| -> Option<libc::c_int> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: valid out-pointers; an invalid fd just fails with EBADF/ENOTSOCK.
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&mut val as *mut libc::c_int).cast(), &mut len)
+        };
+        (rc == 0).then_some(val)
+    };
+    if sockopt(libc::SO_TYPE) != Some(libc::SOCK_SEQPACKET) {
+        return false;
+    }
+    // init binds it but adbd itself calls listen(), so check the bound path rather than
+    // SO_ACCEPTCONN.
+    // SAFETY: sockaddr_un is plain data; getsockname writes at most `len` bytes.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_un).cast(), &mut len) };
+    if rc != 0 || addr.sun_family != libc::AF_UNIX as libc::sa_family_t {
+        return false;
+    }
+    // `c_char` is u8 or i8 depending on the architecture.
+    #[allow(clippy::unnecessary_cast)]
+    let path: Vec<u8> = addr.sun_path.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    path == b"/dev/socket/adbd"
+}
+
+#[cfg(test)]
+mod root_seclabel_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn setcon_failure_resets_service_adb_root_before_failing() {
+        let props = RefCell::new(Vec::new());
+        let r = apply_root_seclabel_or_reset(
+            "u:r:su:s0",
+            |_| Err(io::Error::from_raw_os_error(libc::EACCES)),
+            |k, v| {
+                props.borrow_mut().push((k.to_string(), v.to_string()));
+                Ok(())
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(props.into_inner(), vec![("service.adb.root".to_string(), "0".to_string())]);
+    }
+
+    #[test]
+    fn setcon_success_touches_no_property() {
+        let called = RefCell::new(false);
+        apply_root_seclabel_or_reset("u:r:su:s0", |_| Ok(()), |_, _| {
+            *called.borrow_mut() = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!called.into_inner());
+    }
+
+    /// A process started from `adb shell` inherits `ANDROID_SOCKET_adbd` from adbd but not the
+    /// descriptor: it must not be treated as the init-managed adbd.
+    #[test]
+    fn inherited_android_socket_env_is_not_init() {
+        // Off-device is_android() is false; the descriptor check itself is exercised on devices.
+        assert!(!is_managed_by_android_init());
+    }
+}

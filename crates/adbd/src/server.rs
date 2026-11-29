@@ -1,0 +1,1665 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use adb_proto::{
+    A_STLS_VERSION, A_VERSION_MIN, A_VERSION_SKIP_CHECKSUM, AdbKeyPair, AdbPublicKey,
+    AdbTlsIdentity, Command, MAX_PAYLOAD, MAX_PAYLOAD_V1, Packet, extract_rsa_pubkey_from_cert,
+};
+use adb_transport::{PacketReader, PacketWriter, from_tcp_stream, reunite_tcp, upgrade_tcp_to_tls_server};
+use bytes::Bytes;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tracing::{debug, info, warn};
+
+use crate::http_proxy::HttpProxyPolicy;
+use crate::scheduler::DeviceTxScheduler;
+use crate::service::{PendingHostOpens, ReverseMap, ServiceHandler, spawn_device_io_pump};
+use crate::stream::{
+    DEVICE_DELAYED_ACK_WINDOW, DaemonConnCtx, DeviceStream, StreamRegistryEntry, StreamSendWindow,
+};
+
+/// AOSP keeps issuing fresh tokens for as long as the host offers signatures (a host may hold many
+/// `ADB_VENDOR_KEYS`); bound it generously so a misbehaving peer cannot loop forever.
+const MAX_AUTH_ATTEMPTS: usize = 256;
+const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_USER_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+pub struct DaemonConfig {
+    pub enable_delayed_ack: bool,
+    pub max_payload: u32,
+    /// Connection state reported in the CNXN banner (AOSP `--device_banner`: `device`,
+    /// `recovery`, ...).
+    pub device_banner: String,
+    pub product_name: String,
+    pub product_model: String,
+    pub product_device: String,
+    pub http_proxy_bind: Option<String>,
+    /// Whether the non-standard `http-proxy:` ADB service is enabled (opt-in).
+    pub enable_http_proxy_service: bool,
+    /// SSRF policy applied to `http-proxy:` and `--http-proxy` listener.
+    pub http_proxy_policy: HttpProxyPolicy,
+    pub debuggable: bool,
+    pub is_root: bool,
+    pub jdwp_control_socket: Option<String>,
+    pub auth_required: bool,
+    /// Authorized host RSA public keys held in memory (e.g. keys added by wireless pairing).
+    pub authorized_keys: Vec<AdbPublicKey>,
+    /// `adb_keys`-style files re-read on EVERY authentication (AOSP `adbd_auth.cpp`), so keys
+    /// revoked in Settings stop working immediately and new "Always allow" keys work at once.
+    pub authorized_key_files: Vec<std::path::PathBuf>,
+    /// Enable Android 11+ wireless mTLS (`STLS`) upgrade on incoming TCP connections.
+    pub tls_enabled: bool,
+    /// Optional RSA keypair used for `adbd`'s TLS server X.509 certificate (auto-generated if None).
+    pub daemon_keypair: Option<Arc<AdbKeyPair>>,
+    /// Optional Android `adbd_auth` framework IPC socket path (e.g. `/dev/socket/adbd`).
+    pub adbd_auth_socket: Option<std::path::PathBuf>,
+    /// Optional Linux USB FunctionFS mount directory (e.g. `/dev/usb-ffs/adb`).
+    pub usb_ffs_path: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("enable_delayed_ack", &self.enable_delayed_ack)
+            .field("max_payload", &self.max_payload)
+            .field("product_name", &self.product_name)
+            .field("product_model", &self.product_model)
+            .field("product_device", &self.product_device)
+            .field("enable_http_proxy_service", &self.enable_http_proxy_service)
+            .field("auth_required", &self.auth_required)
+            .field("authorized_keys_count", &self.authorized_keys.len())
+            .field("tls_enabled", &self.tls_enabled)
+            .finish()
+    }
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+/// Current authorized key set: in-memory keys plus a fresh read of every key file.
+pub(crate) fn effective_authorized_keys(
+    in_memory: &[AdbPublicKey],
+    files: &[std::path::PathBuf],
+) -> Vec<AdbPublicKey> {
+    let mut keys = in_memory.to_vec();
+    for path in files {
+        match AdbPublicKey::load_authorized_keys_file(path) {
+            Ok(loaded) => keys.extend(loaded),
+            Err(e) => debug!(path = %path.display(), "adb_keys not loaded: {e}"),
+        }
+    }
+    keys
+}
+
+fn key_is_authorized(keys: &[AdbPublicKey], pk: &AdbPublicKey) -> bool {
+    keys.iter().any(|k| k.rsa_public_key() == pk.rsa_public_key())
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        let is_root = unsafe { geteuid() == 0 };
+        Self {
+            enable_delayed_ack: true,
+            max_payload: MAX_PAYLOAD,
+            device_banner: "device".into(),
+            product_name: "radbd".into(),
+            product_model: "RustAdbd".into(),
+            product_device: "rust_device".into(),
+            http_proxy_bind: None,
+            enable_http_proxy_service: false,
+            http_proxy_policy: HttpProxyPolicy::default(),
+            debuggable: true,
+            is_root,
+            jdwp_control_socket: Some("jdwp-control".into()),
+            auth_required: false,
+            authorized_keys: Vec::new(),
+            authorized_key_files: Vec::new(),
+            tls_enabled: false,
+            daemon_keypair: None,
+            adbd_auth_socket: None,
+            usb_ffs_path: None,
+        }
+    }
+}
+
+pub struct AdbDaemon {
+    local_addr: SocketAddr,
+    config: DaemonConfig,
+    pub jdwp_registry: crate::jdwp::JdwpRegistry,
+    pub app_registry: crate::track_app::AppProcessRegistry,
+    authorized_keys: Arc<RwLock<Vec<AdbPublicKey>>>,
+    tls_acceptor: Option<TlsServerSetup>,
+    /// Framework (`AdbDebuggingManager`) IPC server on the `adbd` SEQPACKET socket.
+    auth_server: Option<crate::android_auth::AdbdAuthServer>,
+}
+
+/// TLS 1.3 server setup for `STLS` / wireless debugging. A fresh acceptor is built per
+/// connection so the CertificateRequest advertises the CURRENT authorized keys as AOSP CA hints
+/// (`adbd_tls_client_ca_list`). Unauthorized client certificates are rejected during the handshake
+/// (BoringSSL `SetCertVerifyCallback` in AOSP `tls_connection.cpp`).
+#[derive(Clone)]
+struct TlsServerSetup {
+    identity: Arc<AdbTlsIdentity>,
+    auth_required: bool,
+    keys: Arc<RwLock<Vec<AdbPublicKey>>>,
+    files: Vec<std::path::PathBuf>,
+}
+
+impl TlsServerSetup {
+    fn new(
+        config: &DaemonConfig,
+        authorized_keys: &Arc<RwLock<Vec<AdbPublicKey>>>,
+    ) -> Result<Self, std::io::Error> {
+        let kp = match &config.daemon_keypair {
+            Some(k) => k.as_ref().clone(),
+            None => AdbKeyPair::generate()
+                .map_err(|e| std::io::Error::other(format!("TLS keygen failed: {e}")))?,
+        };
+        let identity = AdbTlsIdentity::from_keypair(&kp)
+            .map_err(|e| std::io::Error::other(format!("TLS cert failed: {e}")))?;
+        Ok(Self {
+            identity: Arc::new(identity),
+            auth_required: config.auth_required,
+            keys: authorized_keys.clone(),
+            files: config.authorized_key_files.clone(),
+        })
+    }
+
+    async fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor, std::io::Error> {
+        let hints = effective_authorized_keys(&self.keys.read().await, &self.files);
+        let authorizer: Option<adb_proto::ClientKeyAuthorizer> = self.auth_required.then(|| {
+            let keys = self.keys.clone();
+            let files = self.files.clone();
+            let f: adb_proto::ClientKeyAuthorizer = Arc::new(move |pk: &AdbPublicKey| {
+                // Called synchronously from the rustls handshake. Never reject a legitimate
+                // client just because a writer briefly holds the lock: on a multi-thread
+                // runtime wait for the lock properly.
+                let mem = match keys.try_read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => match tokio::runtime::Handle::try_current() {
+                        Ok(h)
+                            if h.runtime_flavor()
+                                == tokio::runtime::RuntimeFlavor::MultiThread =>
+                        {
+                            tokio::task::block_in_place(|| h.block_on(keys.read()).clone())
+                        }
+                        _ => loop {
+                            if let Ok(g) = keys.try_read() {
+                                break g.clone();
+                            }
+                            std::thread::yield_now();
+                        },
+                    },
+                };
+                key_is_authorized(&effective_authorized_keys(&mem, &files), pk)
+            });
+            f
+        });
+        let server_cfg = adb_proto::make_adb_server_tls_config_with_hints(
+            &self.identity,
+            true,
+            true,
+            authorizer,
+            &hints,
+        )
+        .map_err(|e| std::io::Error::other(format!("TLS server config failed: {e}")))?;
+        Ok(tokio_rustls::TlsAcceptor::from(server_cfg))
+    }
+}
+
+impl AdbDaemon {
+    pub async fn bind(
+        addr: &str,
+        config: DaemonConfig,
+    ) -> Result<(Self, TcpListener), std::io::Error> {
+        let (daemon, listener) = Self::bind_optional(Some(addr), config).await?;
+        Ok((daemon, listener.expect("TCP listener requested")))
+    }
+
+    /// Create the daemon with an optional TCP listener (`None` = USB-only mode, matching AOSP when
+    /// `service.adb.tcp.port` is unset: adbd must not listen on TCP at all).
+    pub async fn bind_optional(
+        addr: Option<&str>,
+        config: DaemonConfig,
+    ) -> Result<(Self, Option<TcpListener>), std::io::Error> {
+        let listener = match addr {
+            Some(a) => Some(match TcpListener::bind(a).await {
+                Ok(l) => l,
+                // `[::]` unavailable (IPv6 disabled): AOSP falls back to IPv4 INADDR_ANY.
+                Err(e) if a.starts_with("[::]:") => {
+                    let v4 = a.replacen("[::]", "0.0.0.0", 1);
+                    warn!("binding {a} failed ({e}); falling back to {v4}");
+                    TcpListener::bind(&v4).await?
+                }
+                Err(e) => return Err(e),
+            }),
+            None => None,
+        };
+        let local_addr = match &listener {
+            Some(l) => l.local_addr()?,
+            None => SocketAddr::from(([0, 0, 0, 0], 0)),
+        };
+        let app_registry = crate::track_app::AppProcessRegistry::new();
+        let jdwp_registry = crate::jdwp::JdwpRegistry::with_app_registry(app_registry.clone());
+        let authorized_keys = Arc::new(RwLock::new(config.authorized_keys.clone()));
+
+        let tls_acceptor = if config.tls_enabled {
+            Some(TlsServerSetup::new(&config, &authorized_keys)?)
+        } else {
+            None
+        };
+
+        // One framework IPC endpoint per daemon (AOSP `adbd_auth` listens once at startup).
+        let auth_server = match config.adbd_auth_socket {
+            Some(ref path) => {
+                match crate::android_auth::AdbdAuthServer::start(path, authorized_keys.clone()) {
+                    Ok(srv) => {
+                        if config.tls_enabled && local_addr.port() != 0 {
+                            let srv2 = srv.clone();
+                            let port = local_addr.port();
+                            let _ = srv2;
+                            tokio::spawn(async move {
+                                // AOSP publishes the TLS port as `service.adb.tls.port`.
+                                let _ = crate::property::set_property(
+                                    "service.adb.tls.port",
+                                    &port.to_string(),
+                                )
+                                .await;
+                            });
+                        }
+                        Some(srv)
+                    }
+                    Err(e) => {
+                        warn!("failed to start adbd_auth framework socket {}: {e}", path.display());
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        Ok((
+            Self {
+                local_addr,
+                config,
+                jdwp_registry,
+                app_registry,
+                authorized_keys,
+                tls_acceptor,
+                auth_server,
+            },
+            listener,
+        ))
+    }
+
+    /// Serve USB FunctionFS (and auxiliary services) with an optional TCP listener.
+    pub async fn serve_optional(&self, listener: Option<TcpListener>) -> Result<(), std::io::Error> {
+        match listener {
+            Some(l) => self.serve(l).await,
+            None => {
+                self.spawn_background_services();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Shared handle to `adbd`'s live authorized RSA public key store (allows `PairingManager`
+    /// to dynamically authorize newly paired hosts without restarting `adbd`).
+    pub fn authorized_keys_handle(&self) -> Arc<RwLock<Vec<AdbPublicKey>>> {
+        self.authorized_keys.clone()
+    }
+
+    /// Spawn HTTP proxy listener (opt-in), `@jdwp-control`, and the USB FunctionFS lifecycle.
+    fn spawn_background_services(&self) {
+        if let Some(ref bind) = self.config.http_proxy_bind {
+            let b = bind.clone();
+            let policy = self.config.http_proxy_policy;
+            tokio::spawn(async move {
+                if let Err(e) =
+                    crate::http_proxy::run_http_proxy_listener_with_policy(&b, policy).await
+                {
+                    tracing::error!("http proxy listener error on {b}: {e}");
+                }
+            });
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(ref sock_name) = self.config.jdwp_control_socket {
+            let reg = self.jdwp_registry.clone();
+            let apps = self.app_registry.clone();
+            let name = sock_name.as_bytes().to_vec();
+            tokio::spawn(async move {
+                // Android 11+ ART `libadbconnection` connects to `@jdwp-control` with
+                // `SOCK_SEQPACKET` (and sends `ProcessEntry` metadata for `track-app`); non-Android
+                // Linux keeps `SOCK_STREAM` for local host/mock tooling.
+                let res = if crate::android_os::is_android() {
+                    crate::jdwp::start_jdwp_control_seqpacket_server(reg, apps, &name).await
+                } else {
+                    let _ = apps;
+                    crate::jdwp::start_jdwp_control_server(reg, &name).await
+                };
+                if let Err(e) = res {
+                    tracing::warn!(
+                        "failed to start jdwp control server @{}: {e}",
+                        String::from_utf8_lossy(&name)
+                    );
+                }
+            });
+        }
+
+        // USB FunctionFS lifecycle: waits for `ep0`, (re)writes descriptors, keeps polling `ep0`
+        // WHILE a bulk session runs (DISABLE/UNBIND/SETUP are always serviced), and re-initializes
+        // after unplug / USB composition switches.
+        if let Some(ref ffs_path) = self.config.usb_ffs_path {
+            let ffs_path = ffs_path.clone();
+            let ffs_cfg = Arc::new(self.config.clone());
+            let ffs_jdwp = self.jdwp_registry.clone();
+            let ffs_app = self.app_registry.clone();
+            let ffs_keys = self.authorized_keys.clone();
+            let ffs_auth = self.auth_server.clone();
+            tokio::spawn(async move {
+                run_usb_ffs_lifecycle(ffs_path, ffs_cfg, ffs_jdwp, ffs_app, ffs_keys, ffs_auth).await;
+            });
+        }
+    }
+
+    pub async fn serve(&self, listener: TcpListener) -> Result<(), std::io::Error> {
+        info!(
+            addr = %self.local_addr,
+            tls = self.config.tls_enabled,
+            auth = self.config.auth_required,
+            "adbd daemon listening"
+        );
+        self.spawn_background_services();
+        self.spawn_wireless_debugging_watcher();
+        self.accept_loop(listener, self.tls_acceptor.clone()).await;
+        Ok(())
+    }
+
+    async fn accept_loop(&self, listener: TcpListener, tls_acceptor: Option<TlsServerSetup>) {
+        loop {
+            let (stream, peer_addr) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    // Transient accept errors (ECONNABORTED, EMFILE, ENFILE, EPROTO) must never
+                    // permanently shut down adbd.
+                    warn!("adbd accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            debug!("accepted host connection from {peer_addr}");
+            self.spawn_stream_session(stream, tls_acceptor.clone());
+        }
+    }
+
+    /// AOSP adbd also listens on `vsock:<port>` (VMs / Cuttlefish).
+    pub async fn serve_vsock(&self, port: u32) -> Result<(), std::io::Error> {
+        let listener = adb_transport::vsock::VsockListener::bind(port)?;
+        info!(port, "adbd listening on vsock");
+        loop {
+            match listener.accept().await {
+                Ok((stream, cid)) => {
+                    debug!(cid, "accepted vsock host connection");
+                    self.spawn_stream_session(stream, None);
+                }
+                Err(e) => {
+                    warn!("adbd vsock accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn spawn_stream_session(&self, stream: tokio::net::TcpStream, tls: Option<TlsServerSetup>) {
+        let c = Arc::new(self.config.clone());
+        let reg = self.jdwp_registry.clone();
+        let areg = self.app_registry.clone();
+        let keys = self.authorized_keys.clone();
+        let srv = self.auth_server.clone();
+        // AOSP names device-side socket transports `host-<fd>`.
+        let serial = {
+            use std::os::fd::AsRawFd;
+            format!("host-{}", stream.as_raw_fd())
+        };
+        tokio::spawn(async move {
+            let (tcp_r, tcp_w) = from_tcp_stream(stream);
+            if let Err(e) = run_daemon_transport(
+                serial,
+                PacketReader::Tcp(tcp_r),
+                PacketWriter::Tcp(tcp_w),
+                c,
+                reg,
+                areg,
+                keys,
+                tls,
+                srv,
+            )
+            .await
+            {
+                debug!("daemon connection ended: {e}");
+            }
+        });
+    }
+
+    /// AOSP `adbd_wifi_init`: when the framework turns on Wireless debugging
+    /// (`persist.adb.tls_server.enable=1`), start a TLS-only server on a random port and report it
+    /// via `service.adb.tls.port` (cleared again when the setting is turned off). Pairing itself
+    /// runs in `system_server`, which persists paired keys to `adb_keys`.
+    fn spawn_wireless_debugging_watcher(&self) {
+        // Only under Android init (framework IPC present), like AOSP `adbd_wifi_init`.
+        if self.auth_server.is_none() {
+            return;
+        }
+        if !crate::android_os::is_android() {
+            return;
+        }
+        let me = self.clone_for_tasks();
+        tokio::spawn(async move {
+            let mut server: Option<tokio::task::JoinHandle<()>> = None;
+            loop {
+                let enabled = crate::android_os::get_android_property("persist.adb.tls_server.enable")
+                    .await
+                    .and_then(|v| crate::android_os::parse_bool_property(&v))
+                    .unwrap_or(false);
+                match (enabled, server.is_some()) {
+                    (true, false) => {
+                        let mut cfg = me.config.clone();
+                        cfg.auth_required = true;
+                        let started = async {
+                            let acceptor = TlsServerSetup::new(&cfg, &me.authorized_keys)?;
+                            let listener = match TcpListener::bind("[::]:0").await {
+                                Ok(l) => l,
+                                Err(_) => TcpListener::bind("0.0.0.0:0").await?,
+                            };
+                            Ok::<_, std::io::Error>((acceptor, listener))
+                        }
+                        .await;
+                        match started {
+                            Ok((acceptor, listener)) => {
+                                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                                info!(port, "wireless debugging TLS server started");
+                                let m2 = me.clone_for_tasks();
+                                server = Some(tokio::spawn(async move {
+                                    m2.accept_loop(listener, Some(acceptor)).await;
+                                }));
+                                // AOSP `adbd_wifi`: the framework reads the port from
+                                // `service.adb.tls.port` (this framework rejects a `TP` message).
+                                if let Err(e) = crate::property::set_property(
+                                    "service.adb.tls.port",
+                                    &port.to_string(),
+                                )
+                                .await
+                                {
+                                    warn!("failed to publish service.adb.tls.port: {e}");
+                                }
+                            }
+                            Err(e) => warn!("failed to start wireless debugging server: {e}"),
+                        }
+                    }
+                    (false, true) => {
+                        if let Some(h) = server.take() {
+                            h.abort();
+                        }
+                        let _ = crate::property::set_property("service.adb.tls.port", "").await;
+                        info!("wireless debugging TLS server stopped");
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    fn clone_for_tasks(&self) -> AdbDaemon {
+        AdbDaemon {
+            local_addr: self.local_addr,
+            config: self.config.clone(),
+            jdwp_registry: self.jdwp_registry.clone(),
+            app_registry: self.app_registry.clone(),
+            authorized_keys: self.authorized_keys.clone(),
+            tls_acceptor: self.tls_acceptor.clone(),
+            auth_server: self.auth_server.clone(),
+        }
+    }
+
+    /// Run a single ADB session over any `(PacketReader, PacketWriter)` (TCP, TLS, or USB FunctionFS).
+    pub async fn serve_transport(
+        &self,
+        reader: PacketReader,
+        writer: PacketWriter,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        run_daemon_transport(
+            "host-0".to_string(),
+            reader,
+            writer,
+            Arc::new(self.config.clone()),
+            self.jdwp_registry.clone(),
+            self.app_registry.clone(),
+            self.authorized_keys.clone(),
+            None,
+            self.auth_server.clone(),
+        )
+        .await
+    }
+}
+
+/// Persistent USB FunctionFS lifecycle (AOSP `usb_ffs_open_thread` + `UsbFfsConnection`):
+/// mount wait -> descriptors (+ `sys.usb.ffs.ready=1`) -> ep0 event loop. Between ENABLE and
+/// DISABLE/UNBIND a single [`usb_link`] owns the bulk endpoints for the whole time; ADB sessions
+/// are multiplexed on top of it, so a session that ends (auth failure, revocation, host restart)
+/// never takes the USB transport down, and SUSPEND/RESUME leave it untouched.
+async fn run_usb_ffs_lifecycle(
+    ffs_path: std::path::PathBuf,
+    cfg: Arc<DaemonConfig>,
+    jdwp: crate::jdwp::JdwpRegistry,
+    apps: crate::track_app::AppProcessRegistry,
+    keys: Arc<RwLock<Vec<AdbPublicKey>>>,
+    auth_server: Option<crate::android_auth::AdbdAuthServer>,
+) {
+    use crate::usb_ffs::{UsbFfsConfig, UsbFfsEventType, UsbFfsManager};
+    let mgr = Arc::new(UsbFfsManager::new(UsbFfsConfig {
+        base_path: ffs_path,
+    }));
+    let deps = UsbSessionDeps {
+        cfg,
+        jdwp,
+        apps,
+        keys,
+        auth_server,
+    };
+    loop {
+        if !mgr.is_available() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let mut ep0 = match mgr.init_ep0().await {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("failed to initialize USB FunctionFS ep0: {e}; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let mut link: Option<UsbLinkHandle> = None;
+        loop {
+            let ev = match UsbFfsManager::read_ep0_event(&mut ep0).await {
+                Ok(Some(ev)) => ev,
+                Ok(None) => continue,
+                Err(e) => {
+                    debug!("USB FunctionFS ep0 closed: {e}");
+                    break;
+                }
+            };
+            debug!(event = ?ev.event_type, "USB FunctionFS ep0 event");
+            match ev.event_type {
+                UsbFfsEventType::Enable => {
+                    if let Some(l) = link.take() {
+                        l.stop().await;
+                    }
+                    match mgr.open_bulk_transport() {
+                        Ok((r, w)) => link = Some(UsbLinkHandle::spawn(r, w, deps.clone())),
+                        Err(e) => warn!("failed to open FunctionFS bulk endpoints: {e}"),
+                    }
+                }
+                UsbFfsEventType::Disable => {
+                    if let Some(l) = link.take() {
+                        l.stop().await;
+                    }
+                }
+                UsbFfsEventType::Unbind => {
+                    if let Some(l) = link.take() {
+                        l.stop().await;
+                    }
+                    break;
+                }
+                UsbFfsEventType::Setup => {
+                    UsbFfsManager::ack_ep0_setup(&mut ep0, &ev.setup_packet).await;
+                }
+                // AOSP only logs these: a suspended bus keeps the function enabled.
+                UsbFfsEventType::Bind | UsbFfsEventType::Suspend | UsbFfsEventType::Resume => {}
+            }
+        }
+        if let Some(l) = link.take() {
+            l.stop().await;
+        }
+        // Re-open ep0 promptly: init (re)binds the UDC as soon as descriptors are written.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[derive(Clone)]
+struct UsbSessionDeps {
+    cfg: Arc<DaemonConfig>,
+    jdwp: crate::jdwp::JdwpRegistry,
+    apps: crate::track_app::AppProcessRegistry,
+    keys: Arc<RwLock<Vec<AdbPublicKey>>>,
+    auth_server: Option<crate::android_auth::AdbdAuthServer>,
+}
+
+struct UsbLinkHandle {
+    cancel: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UsbLinkHandle {
+    fn spawn(
+        r: adb_transport::UsbFfsReader,
+        w: adb_transport::UsbFfsWriter,
+        deps: UsbSessionDeps,
+    ) -> Self {
+        let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(usb_link(
+            PacketReader::UsbFfs(r),
+            PacketWriter::UsbFfs(w),
+            deps,
+            cancel_rx,
+        ));
+        Self { cancel, task }
+    }
+
+    async fn stop(mut self) {
+        let _ = self.cancel.send(());
+        if tokio::time::timeout(Duration::from_secs(3), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+/// Run the persistent USB link for one ENABLE period (see [`crate::usb_link`]).
+async fn usb_link(
+    reader: PacketReader,
+    writer: PacketWriter,
+    deps: UsbSessionDeps,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) {
+    let end = crate::usb_link::run_usb_link(
+        reader,
+        writer,
+        cancel,
+        move |r, w| {
+            let d = deps.clone();
+            async move {
+                if let Err(e) = run_daemon_transport(
+                    "UsbFfs".to_string(),
+                    r,
+                    w,
+                    d.cfg,
+                    d.jdwp,
+                    d.apps,
+                    d.keys,
+                    None,
+                    d.auth_server,
+                )
+                .await
+                {
+                    debug!("USB session ended: {e}");
+                }
+            }
+        },
+        |_| true,
+    )
+    .await;
+    debug!(?end, "USB link stopped");
+}
+
+/// Register a newly accepted incoming stream in `ctx.streams` and emit `OKAY`.
+async fn accept_open_stream(
+    ctx: &Arc<DaemonConnCtx>,
+    local_id: u32,
+    peer_id: u32,
+    peer_ack: u32,
+) -> DeviceStream {
+    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    let send_window = Arc::new(StreamSendWindow::new(ctx.delayed_ack, peer_ack));
+    let in_flight = Arc::new(AtomicU32::new(0));
+    ctx.streams.lock().await.insert(
+        local_id,
+        StreamRegistryEntry {
+            peer_id,
+            data_tx,
+            send_window: send_window.clone(),
+            in_flight_rx_bytes: in_flight.clone(),
+        },
+    );
+
+    let ack = if ctx.delayed_ack {
+        Some(DEVICE_DELAYED_ACK_WINDOW)
+    } else {
+        None
+    };
+    ctx.scheduler
+        .push_control(Packet::okay(local_id, peer_id, ack, ctx.skip_checksum));
+
+    DeviceStream::new(
+        ctx.clone(),
+        local_id,
+        peer_id,
+        data_rx,
+        send_window,
+        in_flight,
+    )
+}
+
+/// Receive the next framework key revocation (`None` on lag; disables itself once closed).
+async fn recv_revocation(rx: &mut Option<tokio::sync::broadcast::Receiver<String>>) -> Option<String> {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    match r.recv().await {
+        Ok(s) => Some(s),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+            *rx = None;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_transport(
+    transport_serial: String,
+    mut reader: PacketReader,
+    mut writer: PacketWriter,
+    config: Arc<DaemonConfig>,
+    jdwp_registry: crate::jdwp::JdwpRegistry,
+    app_registry: crate::track_app::AppProcessRegistry,
+    authorized_keys: Arc<RwLock<Vec<AdbPublicKey>>>,
+    tls_acceptor: Option<TlsServerSetup>,
+    auth_server: Option<crate::android_auth::AdbdAuthServer>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Key that authenticated this session (reported to the framework; checked on revocation).
+    let mut session_key: Option<AdbPublicKey> = None;
+
+    // Subscribe to framework key revocations BEFORE auth/CNXN so a `DD<pk>` arriving immediately
+    // after approval/CNXN can never race past subscription.
+    let mut revoke_rx = auth_server.as_ref().map(|srv| srv.subscribe_revocations());
+
+    // 1. Wait for host CNXN (bounded by handshake timeout)
+    let cnxn = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
+        .await
+        .map_err(|_| "CNXN handshake timed out")??;
+    if cnxn.header.command != Command::Cnxn {
+        return Err("expected CNXN command from host".into());
+    }
+
+    let peer_version = cnxn.header.arg0;
+    let skip_checksum = peer_version >= A_VERSION_SKIP_CHECKSUM;
+    if !skip_checksum {
+        cnxn.verify_checksum()?;
+    }
+
+    let host_banner = adb_proto::DeviceBanner::parse(&cnxn.payload);
+    let host_wants_dack = host_banner.supports_delayed_ack();
+    let delayed_ack = config.enable_delayed_ack && host_wants_dack;
+    // Never exceed the peer's advertised max payload (AOSP floors at 4 KiB only for legacy peers).
+    let peer_max = if cnxn.header.arg1 == 0 { MAX_PAYLOAD_V1 } else { cnxn.header.arg1 };
+    let max_payload = config.max_payload.min(peer_max).max(256);
+    // Never accept packets larger than the payload size we advertise in our CNXN reply.
+    reader.set_max_payload(config.max_payload.max(256) as usize);
+
+    // 1a. Android 11+ wireless mTLS (`STLS`) upgrade when `tls_enabled == true`.
+    let mut authenticated_via_mtls = false;
+    if let Some(setup) = tls_acceptor {
+        let acceptor = setup.acceptor().await?;
+        // Send STLS(A_STLS_VERSION) and wait for host's STLS acknowledgment.
+        let stls_req = Packet::stls(A_STLS_VERSION);
+        writer.write_packet(&stls_req).await?;
+        writer.flush().await?;
+
+        let stls_resp = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
+            .await
+            .map_err(|_| "STLS handshake timed out")??;
+        if stls_resp.header.command != Command::Stls {
+            return Err("expected STLS response from host".into());
+        }
+        if !skip_checksum {
+            stls_resp.verify_checksum()?;
+        }
+
+        let raw_tcp = match (reader, writer) {
+            (PacketReader::Tcp(r), PacketWriter::Tcp(w)) => {
+                reunite_tcp(r, w).map_err(|e| format!("failed to reunite TCP for STLS: {e}"))?
+            }
+            _ => return Err("STLS requires TCP transport".into()),
+        };
+
+        let (tls_r, tls_w, peer_certs) =
+            tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, upgrade_tcp_to_tls_server(raw_tcp, acceptor))
+                .await
+                .map_err(|_| "TLS server upgrade timed out")??;
+
+        if config.auth_required {
+            let client_cert = peer_certs
+                .first()
+                .ok_or("mTLS client did not present a certificate")?;
+            let client_pk = extract_rsa_pubkey_from_cert(client_cert.as_ref())?;
+            let keys = effective_authorized_keys(
+                &authorized_keys.read().await,
+                &config.authorized_key_files,
+            );
+            if !key_is_authorized(&keys, &client_pk) {
+                warn!(
+                    fp = ?client_pk.fingerprint_sha256(),
+                    "mTLS client certificate public key is not in authorized_keys"
+                );
+                return Err("mTLS client certificate unauthorized".into());
+            }
+            session_key = Some(client_pk);
+        }
+        authenticated_via_mtls = true;
+        reader = PacketReader::Tls(tls_r);
+        reader.set_max_payload(config.max_payload as usize);
+        writer = PacketWriter::Tls(tls_w);
+        debug!("adbd mTLS (STLS) upgrade complete");
+    }
+
+    // 1b. Perform strict RSA AUTH challenge if authentication is required and not already mTLS-authed.
+    //
+    // Proof-of-possession: every failed `AUTH_SIGNATURE` (token, signature) pair is retained. When
+    // the host finally offers `AUTH_RSAPUBLICKEY` (AOSP hosts always try their private keys first),
+    // the offered key MUST verify one of those earlier signatures — so nobody can get a session
+    // approved for a public key whose private key they do not hold. This needs no extra round trip,
+    // so it stays wire-compatible with official `adb` (which sends CNXN-awaiting pubkey only once).
+    if config.auth_required && !authenticated_via_mtls {
+        use rand::RngCore;
+        let mut token = [0u8; adb_proto::AUTH_TOKEN_SIZE];
+        rand::thread_rng().fill_bytes(&mut token);
+        let auth_req = Packet::auth(adb_proto::AUTH_TOKEN, token.to_vec(), false);
+        writer.write_packet(&auth_req).await?;
+        writer.flush().await?;
+
+        let mut failed_sigs: Vec<([u8; adb_proto::AUTH_TOKEN_SIZE], Bytes)> = Vec::new();
+        let mut attempts = 0usize;
+        loop {
+            let auth_resp = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
+                .await
+                .map_err(|_| "AUTH handshake timed out")??;
+            if auth_resp.header.command != Command::Auth {
+                return Err("expected AUTH packet from host during authentication".into());
+            }
+            if !skip_checksum {
+                auth_resp.verify_checksum()?;
+            }
+            match auth_resp.header.arg0 {
+                adb_proto::AUTH_SIGNATURE => {
+                    let matched = effective_authorized_keys(
+                        &authorized_keys.read().await,
+                        &config.authorized_key_files,
+                    )
+                    .into_iter()
+                    .find(|pk| pk.verify_token(&token, &auth_resp.payload));
+                    if let Some(k) = matched {
+                        session_key = Some(k);
+                        break;
+                    }
+                    if failed_sigs.len() < MAX_AUTH_ATTEMPTS {
+                        failed_sigs.push((token, auth_resp.payload.clone()));
+                    }
+                    attempts += 1;
+                    if attempts >= MAX_AUTH_ATTEMPTS {
+                        return Err("authentication failed: too many signature attempts".into());
+                    }
+                    rand::thread_rng().fill_bytes(&mut token);
+                    let challenge = Packet::auth(adb_proto::AUTH_TOKEN, token.to_vec(), false);
+                    writer.write_packet(&challenge).await?;
+                    writer.flush().await?;
+                }
+                adb_proto::AUTH_RSAPUBLICKEY => {
+                    let pubkey_str = String::from_utf8_lossy(&auth_resp.payload)
+                        .trim_end_matches('\0')
+                        .to_string();
+                    let offered = AdbPublicKey::parse(&pubkey_str)
+                        .map_err(|e| format!("invalid AUTH_RSAPUBLICKEY: {e}"))?;
+                    let proven = failed_sigs
+                        .iter()
+                        .any(|(t, sig)| offered.verify_token(t, sig));
+                    if !proven {
+                        warn!("rejecting AUTH_RSAPUBLICKEY without prior proof-of-possession signature");
+                        return Err("public key offered without proof of possession".into());
+                    }
+                    if key_is_authorized(
+                        &effective_authorized_keys(
+                            &authorized_keys.read().await,
+                            &config.authorized_key_files,
+                        ),
+                        &offered,
+                    ) {
+                        session_key = Some(offered);
+                        break;
+                    }
+                    let Some(ref auth_srv) = auth_server else {
+                        warn!("rejecting unauthorized AUTH_RSAPUBLICKEY (no interactive approval)");
+                        return Err("unauthorized host public key".into());
+                    };
+                    // The user may take a while to unlock the screen and tap "Allow"; AOSP queues the
+                    // prompt until the framework connects and waits for the dialog instead of
+                    // applying the 15s handshake timeout.
+                    match tokio::time::timeout(AUTH_USER_PROMPT_TIMEOUT, async {
+                        if !auth_srv.wait_for_framework(AUTH_USER_PROMPT_TIMEOUT).await {
+                            return Err(std::io::Error::other("framework unavailable"));
+                        }
+                        auth_srv.prompt_user_approval(&pubkey_str).await
+                    })
+                    .await
+                    {
+                        Ok(Ok(true)) => {
+                            // Valid for THIS connection only ("Always allow" is persisted to
+                            // adb_keys by system_server and picked up by the next auth).
+                            info!("host public key approved via adbd_auth framework IPC");
+                            session_key = Some(offered);
+                            break;
+                        }
+                        Ok(Ok(false)) => {
+                            warn!("host public key denied by user via adbd_auth IPC");
+                            return Err("host public key denied by user".into());
+                        }
+                        Ok(Err(e)) => {
+                            warn!("adbd_auth IPC error: {e}");
+                            return Err("adbd_auth IPC failed".into());
+                        }
+                        Err(_) => return Err("adbd_auth user prompt timed out".into()),
+                    }
+                }
+                _ => return Err("unknown AUTH type".into()),
+            }
+        }
+    }
+
+    // 2. Respond with device CNXN banner matching negotiated version
+    // AOSP `supported_features()` order. `remount_shell` only when `/system/bin/remount` exists
+    // (otherwise hosts must use the `remount:` service), `apex` only on APEX systems.
+    let mut feat_list = vec!["shell_v2", "cmd", "stat_v2", "ls_v2", "fixed_push_mkdir"];
+    if std::path::Path::new("/apex").is_dir() {
+        feat_list.push("apex");
+    }
+    feat_list.extend(["abb", "fixed_push_symlink_timestamp", "abb_exec"]);
+    if std::path::Path::new("/system/bin/remount").exists() {
+        feat_list.push("remount_shell");
+    }
+    feat_list.extend([
+        "track_app",
+        "sendrecv_v2",
+        "sendrecv_v2_brotli",
+        "sendrecv_v2_lz4",
+        "sendrecv_v2_zstd",
+        "sendrecv_v2_dry_run_send",
+        "openscreen_mdns",
+        "devraw",
+    ]);
+    if delayed_ack {
+        feat_list.push("delayed_ack");
+    }
+    let features = feat_list.join(",");
+    let banner = format!(
+        "{}::ro.product.name={};ro.product.model={};ro.product.device={};features={features}\0",
+        config.device_banner, config.product_name, config.product_model, config.product_device
+    );
+    let reply_version = if skip_checksum {
+        A_VERSION_SKIP_CHECKSUM
+    } else {
+        A_VERSION_MIN
+    };
+    let reply = Packet::cnxn(reply_version, max_payload, banner.into_bytes());
+    writer.write_packet(&reply).await?;
+    writer.flush().await?;
+
+    // 3. Setup unified 3-Tier FIFO Priority Scheduler & Writer Task
+    let scheduler = DeviceTxScheduler::new();
+    let sched_tx = scheduler.clone();
+    let (tx_done_tx, mut tx_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut tx_task = tokio::spawn(async move {
+        let _done_guard = tx_done_tx;
+        while let Some(pkt) = sched_tx.pop().await {
+            let is_low_latency = pkt.payload.len() <= 4096;
+            if writer.write_packet(&pkt).await.is_err() {
+                break;
+            }
+            if (is_low_latency || sched_tx.is_empty()) && writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let next_id = Arc::new(AtomicU32::new(100));
+    let reverse_map: ReverseMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending_opens: PendingHostOpens = Arc::new(Mutex::new(HashMap::new()));
+    let ctx = Arc::new(DaemonConnCtx {
+        delayed_ack,
+        skip_checksum,
+        max_payload,
+        scheduler: scheduler.clone(),
+        streams: Arc::new(Mutex::new(HashMap::new())),
+        transport_serial,
+    });
+
+    let max_rx_in_flight = if delayed_ack {
+        DEVICE_DELAYED_ACK_WINDOW.saturating_add(max_payload)
+    } else {
+        max_payload.saturating_mul(4).max(64 * 1024)
+    };
+
+    // Report the authenticated key to the framework ("connected devices" UI) and verify it wasn't
+    // already revoked between approval and loop entry.
+    let session_key_line = session_key.as_ref().and_then(|k| k.to_android_pubkey_line().ok());
+    // A `DD` revocation that raced with authentication is still buffered in `revoke_rx` (it was
+    // subscribed before AUTH) and is handled by the first iteration of the packet loop.
+    if session_key.is_none() {
+        revoke_rx = None;
+    }
+    if let (Some(srv), Some(line)) = (&auth_server, &session_key_line) {
+        if authenticated_via_mtls {
+            srv.notify_tls_connected(line).await;
+        } else {
+            srv.notify_connected(line).await;
+        }
+    }
+
+    // 4. Inbound packet processing loop
+    loop {
+        let pkt = tokio::select! {
+            r = reader.read_packet() => match r {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            rev = recv_revocation(&mut revoke_rx) => {
+                if let (Some(revoked), Some(k)) = (rev, &session_key) {
+                    let revoked_key = AdbPublicKey::parse(revoked.trim_end_matches('\0'));
+                    if revoked_key.is_ok_and(|r| r.rsa_public_key() == k.rsa_public_key()) {
+                        info!("session key revoked by framework; closing transport");
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Writer died (peer stopped reading / socket error): stop processing input immediately.
+            _ = &mut tx_done_rx => break,
+        };
+
+        if !skip_checksum && let Err(e) = pkt.verify_checksum() {
+            warn!("dropping inbound packet with invalid checksum: {e}");
+            continue;
+        }
+
+        match pkt.header.command {
+            Command::Open => {
+                let peer_id = pkt.header.arg0;
+                let peer_ack = pkt.header.arg1;
+                if peer_id == 0 {
+                    warn!("ignoring OPEN with invalid local-id 0");
+                    continue;
+                }
+                let dest = pkt.open_destination();
+                debug!(peer_id, service = %dest, "OPEN");
+                let local_id = loop {
+                    let id = next_id.fetch_add(1, Ordering::Relaxed);
+                    if id != 0 && !ctx.streams.lock().await.contains_key(&id) {
+                        break id;
+                    }
+                };
+
+                if let Some(shell_spec) = adb_proto::ShellServiceSpec::parse(&dest) {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let is_logcat_cmd = is_exact_logcat_shell_cmd(&shell_spec.command);
+                    if is_logcat_cmd
+                        && !std::path::Path::new("/system/bin/logcat").exists()
+                        && !std::path::Path::new("/usr/bin/logcat").exists()
+                    {
+                        let is_v2 = shell_spec.is_v2;
+                        tokio::spawn(async move {
+                            crate::logcat::handle_logcat_service("", is_v2, dev_stream).await;
+                        });
+                    } else {
+                        // Non-UTF-8 service name: pass the command's raw bytes through.
+                        let raw_cmd = std::str::from_utf8(
+                            pkt.payload.split(|&b| b == 0).next().unwrap_or(&[]),
+                        )
+                        .is_err()
+                        .then(|| {
+                            let raw = pkt.payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                            raw.iter()
+                                .position(|&b| b == b':')
+                                .map(|i| raw[i + 1..].to_vec())
+                                .unwrap_or_default()
+                        });
+                        tokio::spawn(async move {
+                            ServiceHandler::handle_shell_spec_raw(&shell_spec, raw_cmd, dev_stream)
+                                .await;
+                        });
+                    }
+                } else if crate::endpoints::is_socket_endpoint(&dest) {
+                    // Never connect inline: a slow DNS / SYN to an unreachable host would freeze
+                    // every other stream on this transport.
+                    let ctx2 = ctx.clone();
+                    let sched2 = scheduler.clone();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            crate::endpoints::connect_endpoint(&dest),
+                        )
+                        .await
+                        {
+                            Ok(Ok(io_stream)) => {
+                                let dev_stream =
+                                    accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
+                                spawn_device_io_pump(io_stream, dev_stream).await;
+                            }
+                            Ok(Err(e)) => {
+                                debug!(%dest, "endpoint connect failed: {e}");
+                                sched2.push_control(Packet::clse(0, peer_id));
+                            }
+                            Err(_) => {
+                                debug!(%dest, "endpoint connect timed out");
+                                sched2.push_control(Packet::clse(0, peer_id));
+                            }
+                        }
+                    });
+                } else if dest.starts_with("sync:") {
+                    let (sock_client, sock_engine) = match tokio::net::UnixStream::pair() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            scheduler.push_control(Packet::clse(0, peer_id));
+                            continue;
+                        }
+                    };
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    tokio::spawn(async move {
+                        crate::sync::run_sync_service(sock_engine).await;
+                    });
+                    tokio::spawn(async move {
+                        spawn_device_io_pump(sock_client, dev_stream).await;
+                    });
+                } else if dest.starts_with("reverse:") {
+                    let ctx2 = ctx.clone();
+                    let next_id2 = next_id.clone();
+                    let rmap = reverse_map.clone();
+                    let popens = pending_opens.clone();
+                    tokio::spawn(async move {
+                        let mut dev_stream =
+                            accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
+                        let resp =
+                            ServiceHandler::handle_reverse(&dest, &next_id2, &ctx2, &rmap, &popens)
+                                .await;
+                        let _ = dev_stream.send(Bytes::from(resp)).await;
+                        dev_stream.close().await;
+                    });
+                } else if dest == "http-proxy:" || dest.starts_with("http-proxy:") {
+                    if !config.enable_http_proxy_service {
+                        warn!("rejecting http-proxy: OPEN (service disabled by default)");
+                        scheduler.push_control(Packet::clse(0, peer_id));
+                        continue;
+                    }
+                    let (sock_client, sock_engine) = match tokio::net::UnixStream::pair() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            scheduler.push_control(Packet::clse(0, peer_id));
+                            continue;
+                        }
+                    };
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let policy = config.http_proxy_policy;
+                    tokio::spawn(async move {
+                        let _ =
+                            crate::http_proxy::handle_proxy_client_with_policy(sock_engine, policy)
+                                .await;
+                    });
+                    tokio::spawn(async move {
+                        spawn_device_io_pump(sock_client, dev_stream).await;
+                    });
+                } else if dest == "root" || dest == "root:" {
+                    let (dbg, root) = (config.debuggable, config.is_root);
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_root(dbg, root).await
+                    });
+                } else if dest == "unroot" || dest == "unroot:" {
+                    let root = config.is_root;
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_unroot(root).await
+                    });
+                } else if dest == "reboot" || dest == "reboot:" || dest.starts_with("reboot:") {
+                    let target = dest
+                        .strip_prefix("reboot:")
+                        .or_else(|| dest.strip_prefix("reboot"))
+                        .unwrap_or("")
+                        .to_string();
+                    let ctx2 = ctx.clone();
+                    tokio::spawn(async move {
+                        let dev_stream = accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
+                        let msg = ServiceHandler::handle_reboot(&target).await;
+                        let (mut r, w) = dev_stream.split();
+                        if !msg.is_empty() {
+                            let _ = w.send(Bytes::from(msg)).await;
+                        } else if crate::android_os::is_android() {
+                            // AOSP: "Don't return early. Give the reboot command time to take
+                            // effect to avoid messing up scripts which do
+                            // `adb reboot && adb wait-for-device`" — keep the stream open.
+                            while r.recv().await.is_some() {}
+                        }
+                        w.close().await;
+                    });
+                } else if dest == "remount" || dest == "remount:" || dest.starts_with("remount:") {
+                    let flags = dest
+                        .strip_prefix("remount:")
+                        .or_else(|| dest.strip_prefix("remount"))
+                        .unwrap_or("")
+                        .to_string();
+                    let root = config.is_root;
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_remount(&flags, root).await
+                    });
+                } else if dest.starts_with("sideload-host:") || dest.starts_with("sideload:") {
+                    // On real Android, OTA sideload is served strictly by recovery `minadbd`,
+                    // never by normal-boot `adbd`.
+                    if crate::android_os::is_android() {
+                        warn!("rejecting {dest} in normal-boot adbd (use recovery minadbd)");
+                        scheduler.push_control(Packet::clse(0, peer_id));
+                    } else {
+                        let dev_stream =
+                            accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                        let service_dest = dest.to_string();
+                        tokio::spawn(async move {
+                            crate::sideload::handle_sideload_service(&service_dest, dev_stream)
+                                .await;
+                        });
+                    }
+                } else if dest.starts_with("abb_exec:") || dest.starts_with("abb:") {
+                    let is_v2 = dest.starts_with("abb:");
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let service_dest = dest.to_string();
+                    tokio::spawn(async move {
+                        crate::abb::handle_abb_service(&service_dest, is_v2, dev_stream).await;
+                    });
+                } else if dest == "jdwp" {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let reg = jdwp_registry.clone();
+                    tokio::spawn(async move {
+                        crate::jdwp::handle_jdwp_list(reg, dev_stream).await;
+                    });
+                } else if dest == "track-jdwp" {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let reg = jdwp_registry.clone();
+                    tokio::spawn(async move {
+                        crate::jdwp::handle_track_jdwp(reg, dev_stream).await;
+                    });
+                } else if dest == "track-app" {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let areg = app_registry.clone();
+                    tokio::spawn(async move {
+                        crate::track_app::handle_track_app(areg, dev_stream).await;
+                    });
+                } else if let Some(pid_str) = dest.strip_prefix("jdwp:") {
+                    if let Ok(pid) = pid_str.parse::<u32>() {
+                        if let Some(proc) = jdwp_registry.get_process(pid).await {
+                            let dev_stream =
+                                accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                            tokio::spawn(async move {
+                                crate::jdwp::handle_jdwp_attach(proc, dev_stream).await;
+                            });
+                        } else {
+                            scheduler.push_control(Packet::clse(0, peer_id));
+                        }
+                    } else {
+                        scheduler.push_control(Packet::clse(0, peer_id));
+                    }
+                } else if dest == "logcat" || dest == "logcat:" || dest.starts_with("logcat:") {
+                    let args = dest
+                        .strip_prefix("logcat:")
+                        .or_else(|| dest.strip_prefix("logcat"))
+                        .unwrap_or("");
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let args_str = args.to_string();
+                    tokio::spawn(async move {
+                        crate::logcat::handle_logcat_service(&args_str, false, dev_stream).await;
+                    });
+                } else if let Some(args) = dest.strip_prefix("backup:") {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let args_str = args.to_string();
+                    tokio::spawn(async move {
+                        ServiceHandler::handle_backup_or_restore(false, &args_str, dev_stream)
+                            .await;
+                    });
+                } else if dest == "restore" || dest == "restore:" || dest.starts_with("restore:") {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    tokio::spawn(async move {
+                        ServiceHandler::handle_backup_or_restore(true, "", dev_stream).await;
+                    });
+                } else if dest == "disable-verity" || dest == "disable-verity:" {
+                    let root = config.is_root;
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_verity(false, root).await
+                    });
+                } else if dest == "enable-verity" || dest == "enable-verity:" {
+                    let root = config.is_root;
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_verity(true, root).await
+                    });
+                } else if let Some(port_str) = dest.strip_prefix("tcpip:") {
+                    let port_owned = port_str.to_string();
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_tcpip_switch(Some(&port_owned)).await
+                    });
+                } else if dest == "usb" || dest == "usb:" {
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_tcpip_switch(None).await
+                    });
+                } else if dest == "framebuffer" || dest == "framebuffer:" {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    tokio::spawn(async move {
+                        ServiceHandler::handle_framebuffer(dev_stream).await;
+                    });
+                } else if dest == "reconnect" || dest == "reconnect:" {
+                    let mut dev_stream =
+                        accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    let _ = dev_stream.send(Bytes::from_static(b"done")).await;
+                    dev_stream.close().await;
+                    break;
+                } else if let Some(sz_str) = dest.strip_prefix("sink:")
+                    && let Ok(sz) = sz_str.parse::<u64>()
+                {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    tokio::spawn(async move {
+                        ServiceHandler::handle_sink(sz, dev_stream).await;
+                    });
+                } else if let Some(sz_str) = dest.strip_prefix("source:")
+                    && let Ok(sz) = sz_str.parse::<u64>()
+                {
+                    let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                    tokio::spawn(async move {
+                        ServiceHandler::handle_source(sz, dev_stream).await;
+                    });
+                } else {
+                    scheduler.push_control(Packet::clse(0, peer_id));
+                }
+            }
+            Command::Okay => {
+                let peer_id = pkt.header.arg0;
+                let local_id = pkt.header.arg1;
+                let ack = pkt.okay_ack_bytes();
+
+                if let Some(sender) = pending_opens.lock().await.remove(&local_id) {
+                    // Register synchronously, before the next inbound packet is processed.
+                    let (data_tx, data_rx) = mpsc::unbounded_channel();
+                    let send_window = Arc::new(StreamSendWindow::new(
+                        ctx.delayed_ack,
+                        ack.unwrap_or(DEVICE_DELAYED_ACK_WINDOW),
+                    ));
+                    let in_flight = Arc::new(AtomicU32::new(0));
+                    ctx.streams.lock().await.insert(
+                        local_id,
+                        StreamRegistryEntry {
+                            peer_id,
+                            data_tx,
+                            send_window: send_window.clone(),
+                            in_flight_rx_bytes: in_flight.clone(),
+                        },
+                    );
+                    let opened = crate::service::OpenedHostStream {
+                        peer_id,
+                        data_rx,
+                        send_window,
+                        in_flight,
+                    };
+                    if sender.send(Ok(opened)).is_err() {
+                        // The waiter gave up (timeout): undo and close.
+                        if let Some(e) = ctx.streams.lock().await.remove(&local_id) {
+                            e.send_window.mark_closed();
+                        }
+                        scheduler.push_control(Packet::clse(local_id, peer_id));
+                    }
+                } else if let Some(entry) = ctx.streams.lock().await.get(&local_id)
+                    && entry.peer_id == peer_id
+                {
+                    if ctx.delayed_ack && pkt.payload.len() != 4 {
+                        warn!(local_id, "ignoring malformed delayed_ack OKAY (payload != 4 bytes)");
+                    } else {
+                        entry.send_window.add_credit(ack);
+                    }
+                }
+            }
+            Command::Wrte => {
+                let local_id = pkt.header.arg1;
+                let peer_id = pkt.header.arg0;
+                if pkt.payload.len() > ctx.max_payload as usize {
+                    warn!(local_id, len = pkt.payload.len(), "closing stream: WRTE exceeds negotiated max_payload");
+                    if let Some(removed) = ctx.streams.lock().await.remove(&local_id) {
+                        removed.send_window.mark_closed();
+                    }
+                    scheduler.remove_stream(local_id);
+                    scheduler.push_control(Packet::clse(local_id, peer_id));
+                    continue;
+                }
+                // Charge zero-length WRTEs 1 byte so they cannot bypass the flow-control window.
+                let len = (pkt.payload.len() as u32).max(1);
+
+                let mut streams = ctx.streams.lock().await;
+                if let Some(entry) = streams.get(&local_id) {
+                    if entry.peer_id != peer_id {
+                        continue;
+                    }
+                    let new_in_flight = entry
+                        .in_flight_rx_bytes
+                        .fetch_add(len, Ordering::AcqRel)
+                        .saturating_add(len);
+                    if new_in_flight > max_rx_in_flight {
+                        warn!(
+                            local_id,
+                            new_in_flight,
+                            max_rx_in_flight,
+                            "closing stream due to flow-control window violation"
+                        );
+                        if let Some(removed) = streams.remove(&local_id) {
+                            removed.send_window.mark_closed();
+                        }
+                        drop(streams);
+                        scheduler.remove_stream(local_id);
+                        scheduler.push_control(Packet::clse(local_id, peer_id));
+                        continue;
+                    }
+                    if entry.data_tx.send(pkt.payload).is_err() {
+                        // The service stopped reading but may still be writing (e.g. a shell's
+                        // final Exit frame): discard the input and keep the credit flowing instead
+                        // of tearing the stream down. The stream ends with the service's CLSE.
+                        entry
+                            .in_flight_rx_bytes
+                            .fetch_sub(len.min(entry.in_flight_rx_bytes.load(Ordering::Acquire)), Ordering::AcqRel);
+                        let ack = ctx.delayed_ack.then_some(len);
+                        drop(streams);
+                        scheduler.push_control(Packet::okay(local_id, peer_id, ack, ctx.skip_checksum));
+                    }
+                } else {
+                    drop(streams);
+                    scheduler.push_control(Packet::clse(local_id, peer_id));
+                }
+            }
+            Command::Cnxn => {
+                // AOSP `handle_new_connection`: a new CNXN on a live transport tears the session
+                // down (all streams closed). Over USB the link restarts a fresh session; over
+                // TCP the host reconnects.
+                info!("host sent CNXN on an established session; resetting");
+                break;
+            }
+            Command::Clse => {
+                let peer_id = pkt.header.arg0;
+                let local_id = pkt.header.arg1;
+                if let Some(sender) = pending_opens.lock().await.remove(&local_id) {
+                    let _ = sender.send(Err(()));
+                }
+                let mut streams = ctx.streams.lock().await;
+                let matches = streams
+                    .get(&local_id)
+                    .map(|e| peer_id == 0 || e.peer_id == peer_id)
+                    .unwrap_or(false);
+                if matches {
+                    if let Some(entry) = streams.remove(&local_id) {
+                        entry.send_window.mark_closed();
+                    }
+                    drop(streams);
+                    scheduler.remove_stream(local_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (_, (_, handle)) in reverse_map.lock().await.drain() {
+        handle.abort();
+    }
+    for (_, sender) in pending_opens.lock().await.drain() {
+        let _ = sender.send(Err(()));
+    }
+    for (_, entry) in ctx.streams.lock().await.drain() {
+        entry.send_window.mark_closed();
+    }
+    scheduler.close();
+    if let (Some(srv), Some(line)) = (&auth_server, &session_key_line) {
+        if authenticated_via_mtls {
+            srv.notify_tls_disconnected(line).await;
+        } else {
+            srv.notify_disconnected(line).await;
+        }
+    }
+    // Let the writer flush already-queued replies (e.g. `reconnect` "done" + CLSE) before teardown.
+    if tokio::time::timeout(Duration::from_secs(2), &mut tx_task)
+        .await
+        .is_err()
+    {
+        tx_task.abort();
+    }
+    Ok(())
+}
+
+/// Spawn a one-shot service (reply text + ordered CLSE) off the packet reader loop so a slow
+/// handler or a reply larger than the flow-control window can never deadlock the transport.
+fn spawn_oneshot_reply<F>(ctx: &Arc<DaemonConnCtx>, local_id: u32, peer_id: u32, peer_ack: u32, fut: F)
+where
+    F: std::future::Future<Output = String> + Send + 'static,
+{
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let mut dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+        let msg = fut.await;
+        if !msg.is_empty() {
+            let _ = dev_stream.send(Bytes::from(msg.clone())).await;
+        }
+        dev_stream.close().await;
+        // Under Android init, `adb root/unroot/tcpip/usb` restart adbd so init respawns it with the
+        // new privileges / transport (AOSP behaviour).
+        if msg.starts_with("restarting") && crate::android_os::is_managed_by_android_init() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::process::exit(0);
+        }
+    });
+}
+
+fn is_exact_logcat_shell_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    trimmed == "logcat"
+        || trimmed.starts_with("logcat ")
+        || trimmed == "exec logcat"
+        || trimmed.starts_with("exec logcat ")
+        || (trimmed.starts_with("export ANDROID_LOG_TAGS=") && trimmed.contains("exec logcat"))
+}
+
+#[cfg(test)]
+mod usb_link_tests {
+    use super::*;
+
+    fn deps() -> UsbSessionDeps {
+        let app_registry = crate::track_app::AppProcessRegistry::new();
+        UsbSessionDeps {
+            cfg: Arc::new(DaemonConfig {
+                jdwp_control_socket: None,
+                ..Default::default()
+            }),
+            jdwp: crate::jdwp::JdwpRegistry::with_app_registry(app_registry.clone()),
+            apps: app_registry,
+            keys: Arc::new(RwLock::new(Vec::new())),
+            auth_server: None,
+        }
+    }
+
+    async fn recv(rx: &mut mpsc::Receiver<Packet>) -> Packet {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out")
+            .expect("link closed")
+    }
+
+    /// The USB link survives session resets: packets before CNXN are ignored, every CNXN gets a
+    /// fresh CNXN reply, streams of the previous session are torn down, and cancel stops it.
+    #[tokio::test]
+    async fn usb_link_resets_sessions_on_cnxn_and_survives_them() {
+        let (host_tx, link_rx) = mpsc::channel(64);
+        let (link_tx, mut host_rx) = mpsc::channel(64);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(usb_link(
+            PacketReader::Channel(link_rx),
+            PacketWriter::Channel(link_tx),
+            deps(),
+            cancel_rx,
+        ));
+        let cnxn = || Packet::cnxn(adb_proto::A_VERSION, adb_proto::MAX_PAYLOAD, b"host::".to_vec());
+
+        // Stray packet before any CNXN: ignored, link stays up.
+        host_tx.send(Packet::okay(1, 2, None, true)).await.unwrap();
+        host_tx.send(cnxn()).await.unwrap();
+        let r = recv(&mut host_rx).await;
+        assert_eq!(r.header.command, Command::Cnxn);
+
+        // Open a long-running shell in session #1.
+        host_tx
+            .send(Packet::open(7, 0, "shell:sleep 30", true))
+            .await
+            .unwrap();
+        let ok = recv(&mut host_rx).await;
+        assert_eq!(ok.header.command, Command::Okay);
+        assert_eq!(ok.header.arg1, 7);
+
+        // Host restarts (adb kill-server): new CNXN must get a new CNXN reply.
+        host_tx.send(cnxn()).await.unwrap();
+        let mut got_cnxn = false;
+        for _ in 0..4 {
+            let p = recv(&mut host_rx).await;
+            if p.header.command == Command::Cnxn {
+                got_cnxn = true;
+                break;
+            }
+        }
+        assert!(got_cnxn, "second CNXN must be answered by a fresh session");
+
+        // Session #2 works.
+        host_tx
+            .send(Packet::open(9, 0, "shell:echo hi", true))
+            .await
+            .unwrap();
+        let mut saw_hi = false;
+        for _ in 0..8 {
+            let p = recv(&mut host_rx).await;
+            if p.header.command == Command::Wrte && p.payload.as_ref() == b"hi\n" {
+                saw_hi = true;
+                break;
+            }
+        }
+        assert!(saw_hi);
+
+        cancel_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("link must stop on cancel")
+            .unwrap();
+    }
+}

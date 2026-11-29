@@ -1,0 +1,808 @@
+use adb_proto::{ShellPacketId, encode_shell_header};
+use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tracing::debug;
+
+use crate::stream::DeviceStream;
+
+static LAST_ABB_STREAMED_BYTES: Mutex<usize> = Mutex::const_new(0);
+
+/// Path of the AOSP binder-bridge helper spawned (once) by `adbd`.
+const ABB_DAEMON_PATH: &str = "/system/bin/abb";
+/// AOSP `AbbProcess::kRetries`.
+const ABB_RETRIES: usize = 2;
+/// Bound on a single protocol exchange with `abb` (it answers immediately in practice).
+const ABB_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Client side of AOSP `AbbProcess` (`daemon/abb_service.cpp`): a long-lived `abb` child whose
+/// stdin/stdout is one end of a Unix socketpair. Each request is a protocol string
+/// (`%04x` length + `abb:`/`abb_exec:` service name with NUL-separated args); `abb` replies with
+/// one dummy byte carrying the service socket via `SCM_RIGHTS`.
+pub(crate) struct AbbProcess {
+    sock: Option<std::os::unix::net::UnixStream>,
+    child: Option<std::process::Child>,
+    spawn_path: Option<std::path::PathBuf>,
+}
+
+impl AbbProcess {
+    fn new(spawn_path: std::path::PathBuf) -> Self {
+        Self {
+            sock: None,
+            child: None,
+            spawn_path: Some(spawn_path),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_socket(sock: std::os::unix::net::UnixStream) -> Self {
+        Self {
+            sock: Some(sock),
+            child: None,
+            spawn_path: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sock = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn start(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        let theirs_out = theirs.try_clone()?;
+        let child = std::process::Command::new(path)
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::from(OwnedFd::from(theirs_out)))
+            .stderr(Stdio::null())
+            .spawn()?;
+        ours.set_read_timeout(Some(ABB_IO_TIMEOUT))?;
+        ours.set_write_timeout(Some(ABB_IO_TIMEOUT))?;
+        self.sock = Some(ours);
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// Send one service request and receive its socket (AOSP `AbbProcess::sendCommand`).
+    pub(crate) fn send_command(&mut self, command: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if command.len() > 0xffff {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "abb command exceeds 65535 bytes",
+            ));
+        }
+        let mut msg = format!("{:04x}", command.len()).into_bytes();
+        msg.extend_from_slice(command.as_bytes());
+
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..ABB_RETRIES {
+            if self.sock.is_none() {
+                let Some(path) = self.spawn_path.clone() else {
+                    break;
+                };
+                if let Err(e) = self.start(&path) {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+            let Some(sock) = self.sock.as_mut() else {
+                break;
+            };
+            if let Err(e) = sock.write_all(&msg) {
+                last_err = Some(e);
+                self.reset();
+                continue;
+            }
+            match crate::jdwp::recv_fd_via_scm_rights(sock.as_raw_fd()) {
+                // SAFETY: the kernel installed a fresh descriptor that we now own exclusively.
+                Ok(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+                Err(e) => {
+                    last_err = Some(e);
+                    self.reset();
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("abb is unavailable")))
+    }
+}
+
+impl Drop for AbbProcess {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+static ABB_PROCESS: std::sync::Mutex<Option<AbbProcess>> = std::sync::Mutex::new(None);
+
+/// Blocking: route `command` through the process-wide shared `abb` helper.
+fn abb_send_command(command: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    let mut guard = ABB_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(|| AbbProcess::new(std::path::PathBuf::from(ABB_DAEMON_PATH)))
+        .send_command(command)
+}
+
+/// Bridge the service socket returned by `abb` to the ADB stream (bytes pass through unchanged).
+async fn pump_abb_service_fd(fd: std::os::fd::OwnedFd, stream: DeviceStream) {
+    let std_sock = std::os::unix::net::UnixStream::from(fd);
+    if std_sock.set_nonblocking(true).is_err() {
+        stream.close().await;
+        return;
+    }
+    match tokio::net::UnixStream::from_std(std_sock) {
+        Ok(sock) => crate::service::spawn_device_io_pump(sock, stream).await,
+        Err(_) => stream.close().await,
+    }
+}
+
+/// Return the total number of bytes streamed during the last simulated `package install-write` session.
+pub async fn get_last_abb_streamed_bytes() -> usize {
+    *LAST_ABB_STREAMED_BYTES.lock().await
+}
+
+/// Reset the ABB streamed bytes counter (for testing).
+pub async fn clear_last_abb_streamed_bytes() {
+    *LAST_ABB_STREAMED_BYTES.lock().await = 0;
+}
+
+/// Handle Android Binder Bridge (`abb:` / `abb_exec:`) service requests.
+///
+/// Per AOSP specification:
+/// - `abb:<arg0>\0<arg1>...` uses the **shell_v2** protocol (5-byte packet framing: stdin/stdout/stderr/exit).
+/// - `abb_exec:<arg0>\0<arg1>...` uses a **raw** unframed stream (no shell_v2 framing).
+pub async fn handle_abb_service(service_req: &str, is_v2: bool, stream: DeviceStream) {
+    let payload = if let Some(rest) = service_req.strip_prefix("abb_exec:") {
+        rest
+    } else if let Some(rest) = service_req.strip_prefix("abb:") {
+        rest
+    } else {
+        service_req
+    };
+
+    // Args are separated by NUL (`\0`) bytes — never join into a shell command string!
+    // Only a single trailing NUL terminator is stripped; legitimate empty arguments are preserved.
+    let trimmed_payload = payload.strip_suffix('\0').unwrap_or(payload);
+    let args: Vec<&str> = if trimmed_payload.is_empty() {
+        Vec::new()
+    } else {
+        trimmed_payload.split('\0').collect()
+    };
+    debug!(?args, is_v2, "handling abb binder bridge request");
+
+    // 1. Real Android 10+: talk to the persistent `/system/bin/abb` binder-bridge process exactly
+    //    like AOSP `daemon/abb_service.cpp` (protocol string in, service socket fd out via
+    //    `SCM_RIGHTS`). `abb` itself produces shell_v2 framing for `abb:` and raw bytes for
+    //    `abb_exec:`, so the received socket is pumped to the host unchanged.
+    if std::path::Path::new(ABB_DAEMON_PATH).exists()
+        && (service_req.starts_with("abb:") || service_req.starts_with("abb_exec:"))
+    {
+        let command = service_req.to_string();
+        match tokio::task::spawn_blocking(move || abb_send_command(&command)).await {
+            Ok(Ok(fd)) => {
+                pump_abb_service_fd(fd, stream).await;
+                return;
+            }
+            Ok(Err(e)) => debug!("abb daemon unavailable ({e}); falling back to /system/bin/cmd"),
+            Err(e) => debug!("abb daemon task failed ({e}); falling back to /system/bin/cmd"),
+        }
+    }
+
+    // 2. Fallback (Android 7-9 without `abb`, or `abb` failure): `/system/bin/cmd <service>
+    //    <args...>` via execve (ZERO shell parsing) — the same binder `shellCommand` entry point.
+    let native_bin = if std::path::Path::new("/system/bin/cmd").exists() {
+        Some("/system/bin/cmd")
+    } else {
+        None
+    };
+
+    if let Some(bin) = native_bin {
+        run_native_abb_binary(bin, &args, is_v2, stream).await;
+        return;
+    }
+
+    // Never fabricate synthetic `Success` output outside explicit off-device test mode.
+    if !crate::android_os::mock_services() {
+        let (_, stream_w) = stream.split();
+        let err_msg = b"abb: /system/bin/cmd unavailable\n";
+        if is_v2 {
+            let mut pkt = Vec::with_capacity(err_msg.len() + 5);
+            pkt.extend_from_slice(&encode_shell_header(
+                ShellPacketId::Stderr,
+                err_msg.len() as u32,
+            ));
+            pkt.extend_from_slice(err_msg);
+            let _ = stream_w.send(Bytes::from(pkt)).await;
+            let exit_hdr = encode_shell_header(ShellPacketId::Exit, 1);
+            let exit_pkt = [exit_hdr[0], exit_hdr[1], exit_hdr[2], exit_hdr[3], exit_hdr[4], 127];
+            let _ = stream_w.send(Bytes::copy_from_slice(&exit_pkt)).await;
+        } else {
+            let _ = stream_w.send(Bytes::from_static(err_msg)).await;
+        }
+        stream_w.close().await;
+        return;
+    }
+
+    // 2. Off-device fallback simulation for package management tests.
+    {
+    let (mut stream_r, stream_w) = stream.split();
+    let exit_code: u8 = 0;
+
+    let out_text = if !args.is_empty() && args[0] == "package" {
+        let sub = if args.len() > 1 { args[1] } else { "" };
+        match sub {
+            "install-create" => "Success: created install session [12345678]\n".to_string(),
+            "install-write" => {
+                let expected_size = parse_dash_s_size(&args[2..]);
+                let mut bytes_count = 0usize;
+                let mut inbound_buf = Vec::new();
+                'read_loop: while let Some(chunk) = stream_r.recv().await {
+                    if is_v2 {
+                        inbound_buf.extend_from_slice(&chunk);
+                        while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
+                            let hdr_bytes: [u8; 5] = inbound_buf[..5].try_into().unwrap();
+                            if let Ok((id, length)) = adb_proto::decode_shell_header(&hdr_bytes) {
+                                if (length as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
+                                    inbound_buf.drain(..1);
+                                    continue;
+                                }
+                                let Some(data_end) = 5usize.checked_add(length as usize) else {
+                                    inbound_buf.drain(..1);
+                                    continue;
+                                };
+                                if inbound_buf.len() >= data_end {
+                                    match id {
+                                        ShellPacketId::Stdin => {
+                                            bytes_count += length as usize;
+                                        }
+                                        ShellPacketId::CloseStdin => {
+                                            break 'read_loop;
+                                        }
+                                        _ => {}
+                                    }
+                                    inbound_buf.drain(..data_end);
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                inbound_buf.drain(..1);
+                            }
+                        }
+                    } else {
+                        bytes_count += chunk.len();
+                        if let Some(exp) = expected_size
+                            && bytes_count >= exp
+                        {
+                            break 'read_loop;
+                        }
+                    }
+                }
+                *LAST_ABB_STREAMED_BYTES.lock().await = bytes_count;
+                format!("Success: streamed {bytes_count} bytes\n")
+            }
+            "install-commit" => "Success\n".to_string(),
+            "install-abandon" | "install-add-session" => "Success\n".to_string(),
+            "install" => {
+                let expected_size = parse_dash_s_size(&args[2..]);
+                let mut bytes_count = 0usize;
+                while let Some(chunk) = stream_r.recv().await {
+                    bytes_count += chunk.len();
+                    if let Some(exp) = expected_size
+                        && bytes_count >= exp
+                    {
+                        break;
+                    }
+                }
+                *LAST_ABB_STREAMED_BYTES.lock().await = bytes_count;
+                "Success\n".to_string()
+            }
+            "install-incremental" => {
+                // In-memory incfs verification harness for non-Android host tests:
+                // speaks AOSP INCR binary block protocol over `abb_exec` stream, pulls every
+                // 4 KiB data block from the host `IncrementalServer`, decompresses LZ4 blocks,
+                // verifies SHA-256 against the `.idsig` v4 root hash, and sends SERVING_COMPLETE!
+                handle_incfs_verification_harness(&args[2..], &mut stream_r, &stream_w).await
+            }
+            "uninstall" => "Success\n".to_string(),
+            "list" => "package:com.android.shell\npackage:com.android.systemui\n".to_string(),
+            _ => format!("Success: abb package command executed: {:?}\n", &args[1..]),
+        }
+    } else {
+        format!("Success: abb command executed: {:?}\n", args)
+    };
+
+    if is_v2 {
+        let stdout_bytes = out_text.as_bytes();
+        let mut pkt = Vec::with_capacity(stdout_bytes.len() + 5);
+        pkt.extend_from_slice(&encode_shell_header(
+            ShellPacketId::Stdout,
+            stdout_bytes.len() as u32,
+        ));
+        pkt.extend_from_slice(stdout_bytes);
+        let _ = stream_w.send(Bytes::from(pkt)).await;
+
+        let exit_hdr = encode_shell_header(ShellPacketId::Exit, 1);
+        let exit_pkt = [
+            exit_hdr[0],
+            exit_hdr[1],
+            exit_hdr[2],
+            exit_hdr[3],
+            exit_hdr[4],
+            exit_code,
+        ];
+        let _ = stream_w.send(Bytes::copy_from_slice(&exit_pkt)).await;
+    } else {
+        let _ = stream_w.send(Bytes::from(out_text)).await;
+    }
+
+    stream_w.close().await;
+    }
+}
+
+async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: DeviceStream) {
+    let (mut stream_r, stream_w) = stream.split();
+    let child_res = tokio::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+
+    let mut child = match child_res {
+        Ok(c) => c,
+        Err(e) => {
+            let err_msg = format!("failed to exec {bin}: {e}\n");
+            if is_v2 {
+                let mut payload = Vec::with_capacity(err_msg.len() + 11);
+                payload.extend_from_slice(&encode_shell_header(
+                    ShellPacketId::Stderr,
+                    err_msg.len() as u32,
+                ));
+                payload.extend_from_slice(err_msg.as_bytes());
+                payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
+                payload.push(1u8);
+                let _ = stream_w.send(Bytes::from(payload)).await;
+            } else {
+                let _ = stream_w.send(Bytes::from(err_msg)).await;
+            }
+            stream_w.close().await;
+            return;
+        }
+    };
+
+    let child_pid = child.id();
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (peer_closed_tx, mut peer_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let in_task = tokio::spawn(async move {
+        if let Some(mut w) = stdin.take() {
+            let mut inbound_buf = Vec::new();
+            while let Some(chunk) = stream_r.recv().await {
+                if is_v2 {
+                    inbound_buf.extend_from_slice(&chunk);
+                    while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
+                        let hdr: &[u8; 5] = inbound_buf[..5].try_into().unwrap();
+                        if let Ok((id, len)) = adb_proto::decode_shell_header(hdr) {
+                            if (len as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
+                                inbound_buf.drain(..1);
+                                continue;
+                            }
+                            let Some(data_end) = 5usize.checked_add(len as usize) else {
+                                inbound_buf.drain(..1);
+                                continue;
+                            };
+                            if inbound_buf.len() >= data_end {
+                                match id {
+                                    ShellPacketId::Stdin => {
+                                        if w.write_all(&inbound_buf[5..data_end]).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = w.flush().await;
+                                    }
+                                    ShellPacketId::CloseStdin => {
+                                        let _ = w.shutdown().await;
+                                        // Wait for peer CLSE while child finishes; do not signal abort yet.
+                                        while stream_r.recv().await.is_some() {}
+                                        let _ = peer_closed_tx.send(());
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                                inbound_buf.drain(..data_end);
+                            } else {
+                                break;
+                            }
+                        } else {
+                            inbound_buf.drain(..1);
+                        }
+                    }
+                } else if w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = w.shutdown().await;
+        } else {
+            while stream_r.recv().await.is_some() {}
+        }
+        let _ = peer_closed_tx.send(());
+    });
+
+    let out_w = stream_w.clone_writer();
+    let mut out_task = tokio::spawn(async move {
+        if let Some(mut r) = stdout {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let data = if is_v2 {
+                            let mut p = Vec::with_capacity(n + 5);
+                            p.extend_from_slice(&encode_shell_header(
+                                ShellPacketId::Stdout,
+                                n as u32,
+                            ));
+                            p.extend_from_slice(&buf[..n]);
+                            Bytes::from(p)
+                        } else {
+                            Bytes::copy_from_slice(&buf[..n])
+                        };
+                        if out_w.send(data).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let err_w = stream_w.clone_writer();
+    let mut err_task = tokio::spawn(async move {
+        if let Some(mut r) = stderr {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let data = if is_v2 {
+                            let mut p = Vec::with_capacity(n + 5);
+                            p.extend_from_slice(&encode_shell_header(
+                                ShellPacketId::Stderr,
+                                n as u32,
+                            ));
+                            p.extend_from_slice(&buf[..n]);
+                            Bytes::from(p)
+                        } else {
+                            Bytes::copy_from_slice(&buf[..n])
+                        };
+                        if err_w.send(data).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut out_done = false;
+    let mut err_done = false;
+    let mut aborted_by_peer = false;
+    while !out_done || !err_done {
+        tokio::select! {
+            _ = &mut out_task, if !out_done => out_done = true,
+            _ = &mut err_task, if !err_done => err_done = true,
+            _ = &mut peer_closed_rx => {
+                aborted_by_peer = true;
+                break;
+            }
+        }
+    }
+
+    if aborted_by_peer {
+        crate::pty::terminate_child_tree(&mut child, child_pid).await;
+        out_task.abort();
+        err_task.abort();
+    }
+    in_task.abort();
+
+    let status = child
+        .wait()
+        .await
+        .map(|s| crate::service::exit_status_code(&s))
+        .unwrap_or(1) as u8;
+    if !aborted_by_peer && is_v2 {
+        let mut payload = Vec::with_capacity(6);
+        payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
+        payload.push(status);
+        let _ = stream_w.send(Bytes::from(payload)).await;
+    }
+
+    stream_w.close().await;
+}
+
+/// In-memory `incfs` Incremental Install v4 verification harness (for Linux/test environments
+/// where `/system/bin/abb` + kernel `incfs` are unavailable).
+///
+/// Parses `<name>:<size>:<file_id>:<base64_v4_sig>` descriptors from `install-incremental` args,
+/// requests all 4 KiB blocks via the AOSP `INCR` protocol, decompresses LZ4 blocks, verifies the
+/// reconstructed APK SHA-256 Merkle root hash against the `.idsig` root hash, and returns `Success\n`.
+async fn handle_incfs_verification_harness(
+    raw_args: &[&str],
+    stream_r: &mut crate::stream::DeviceStreamRead,
+    stream_w: &crate::stream::DeviceStreamWrite,
+) -> String {
+    use base64::Engine;
+
+    const INCFS_BLOCK: usize = 4096;
+    const INCR_MAGIC: u32 = 0x494E_4352;
+    const REQ_SERVING_COMPLETE: u16 = 0;
+    const REQ_BLOCK_MISSING: u16 = 1;
+    const COMP_LZ4: u8 = 1;
+
+    // Parse file specs: `<name>:<size>:<file_id>:<base64_sig>`
+    let mut specs: Vec<(i16, usize, Vec<u8>)> = Vec::new();
+    for arg in raw_args {
+        if arg.starts_with('-') {
+            continue;
+        }
+        let parts: Vec<&str> = arg.splitn(4, ':').collect();
+        if parts.len() == 4
+            && let (Ok(size), Ok(fid), Ok(sig_bytes)) = (
+                parts[1].parse::<usize>(),
+                parts[2].parse::<i16>(),
+                base64::engine::general_purpose::STANDARD.decode(parts[3]),
+            )
+        {
+            specs.push((fid, size, sig_bytes));
+        }
+    }
+    if specs.is_empty() {
+        return "Failure [INVALID_INCREMENTAL_SPEC]\n".to_string();
+    }
+
+    // Bound per-file size from the untrusted spec (no unbounded `Vec::with_capacity` OOM).
+    const MAX_HARNESS_FILE: usize = 64 * 1024 * 1024;
+    if specs.iter().any(|(_, sz, _)| *sz > MAX_HARNESS_FILE) {
+        return "Failure [INCREMENTAL_FILE_TOO_LARGE]\n".to_string();
+    }
+
+    // incfs-like model: the host may stream data + tree blocks proactively in ANY order; we only
+    // request the lowest missing data block when no request is outstanding.
+    let num_blocks: Vec<usize> = specs
+        .iter()
+        .map(|(_, sz, _)| sz.div_ceil(INCFS_BLOCK).max(1))
+        .collect();
+    let mut blocks: Vec<Vec<Option<Vec<u8>>>> =
+        num_blocks.iter().map(|&n| vec![None; n]).collect();
+    let mut remaining: usize = num_blocks.iter().sum();
+    let mut outstanding: Option<(usize, usize)> = None;
+    let mut rx_buf: Vec<u8> = Vec::new();
+
+    let next_missing = |blocks: &Vec<Vec<Option<Vec<u8>>>>| -> Option<(usize, usize)> {
+        for (fi, file_blocks) in blocks.iter().enumerate() {
+            if let Some(bi) = file_blocks.iter().position(|b| b.is_none()) {
+                return Some((fi, bi));
+            }
+        }
+        None
+    };
+
+    while remaining > 0 {
+        if outstanding.is_none()
+            && let Some((fi, bi)) = next_missing(&blocks)
+        {
+            let file_id = specs[fi].0;
+            let mut req = [0u8; 12];
+            req[0..4].copy_from_slice(&INCR_MAGIC.to_be_bytes());
+            req[4..6].copy_from_slice(&REQ_BLOCK_MISSING.to_be_bytes());
+            req[6..8].copy_from_slice(&file_id.to_be_bytes());
+            req[8..12].copy_from_slice(&(bi as i32).to_be_bytes());
+            if stream_w.send(Bytes::copy_from_slice(&req)).await.is_err() {
+                return "Failure [STREAM_CLOSED]\n".to_string();
+            }
+            outstanding = Some((fi, bi));
+        }
+
+        while rx_buf.len() < 4 {
+            match stream_r.recv().await {
+                Some(c) => rx_buf.extend_from_slice(&c),
+                None => return "Failure [UNEXPECTED_EOF]\n".to_string(),
+            }
+        }
+        let payload_len = u32::from_be_bytes(rx_buf[0..4].try_into().unwrap()) as usize;
+        if !(10..=16 * 1024).contains(&payload_len) {
+            return "Failure [BAD_BLOCK_FRAME]\n".to_string();
+        }
+        while rx_buf.len() < 4 + payload_len {
+            match stream_r.recv().await {
+                Some(c) => rx_buf.extend_from_slice(&c),
+                None => return "Failure [UNEXPECTED_EOF_BODY]\n".to_string(),
+            }
+        }
+        let frame = rx_buf[4..4 + payload_len].to_vec();
+        rx_buf.drain(..4 + payload_len);
+
+        let frame_file_id = i16::from_be_bytes(frame[0..2].try_into().unwrap());
+        let block_type = frame[2];
+        let comp_type = frame[3];
+        let block_idx = i32::from_be_bytes(frame[4..8].try_into().unwrap());
+        // `block_size` is an unsigned 16-bit length (never sign-extend into a huge usize!).
+        let block_len = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
+        let Some(end) = 10usize.checked_add(block_len).filter(|&e| e <= frame.len()) else {
+            return "Failure [TRUNCATED_BLOCK]\n".to_string();
+        };
+        if block_type != 0 {
+            // Merkle tree (hash) block: incfs stores it; our harness re-derives the tree below.
+            continue;
+        }
+        let Some(fi) = specs.iter().position(|(fid, _, _)| *fid == frame_file_id) else {
+            return "Failure [UNKNOWN_FILE_ID]\n".to_string();
+        };
+        let Ok(bi) = usize::try_from(block_idx) else {
+            return "Failure [NEGATIVE_BLOCK_INDEX]\n".to_string();
+        };
+        if bi >= num_blocks[fi] {
+            return "Failure [BLOCK_OUT_OF_RANGE]\n".to_string();
+        }
+        let raw_block = if comp_type == COMP_LZ4 {
+            match adb_proto::compress::decompress_lz4_raw_block(&frame[10..end], INCFS_BLOCK) {
+                Ok(v) => v,
+                Err(e) => return format!("Failure [LZ4_DECODE: {e}]\n"),
+            }
+        } else {
+            frame[10..end].to_vec()
+        };
+        if blocks[fi][bi].is_none() {
+            blocks[fi][bi] = Some(raw_block);
+            remaining -= 1;
+        }
+        if outstanding == Some((fi, bi)) {
+            outstanding = None;
+        }
+    }
+
+    let mut total_verified_bytes = 0usize;
+    for (fi, (_, file_size, sig_bytes)) in specs.iter().enumerate() {
+        let mut reconstructed = Vec::with_capacity(*file_size);
+        for b in blocks[fi].iter().flatten() {
+            reconstructed.extend_from_slice(b);
+        }
+        reconstructed.truncate(*file_size);
+        total_verified_bytes += reconstructed.len();
+
+        // Verify SHA-256 Merkle root matches the `.idsig` v4 root_hash!
+        if let Some(exp_root) = extract_v4_root_hash(sig_bytes) {
+            let actual_root = compute_v4_merkle_root(&reconstructed);
+            if actual_root != exp_root {
+                return "Failure [INCFS_MERKLE_ROOT_MISMATCH]\n".to_string();
+            }
+        }
+    }
+
+    *LAST_ABB_STREAMED_BYTES.lock().await = total_verified_bytes;
+
+    // Send SERVING_COMPLETE so host IncrementalServer cleanly exits its loop
+    let mut done_req = [0u8; 12];
+    done_req[0..4].copy_from_slice(&INCR_MAGIC.to_be_bytes());
+    done_req[4..6].copy_from_slice(&REQ_SERVING_COMPLETE.to_be_bytes());
+    let _ = stream_w.send(Bytes::copy_from_slice(&done_req)).await;
+
+    "Success\n".to_string()
+}
+
+fn parse_dash_s_size(args: &[&str]) -> Option<usize> {
+    args.windows(2)
+        .find(|w| w[0] == "-S")
+        .and_then(|w| w[1].parse::<usize>().ok())
+}
+
+fn extract_v4_root_hash(sig_bytes: &[u8]) -> Option<Vec<u8>> {
+    if sig_bytes.len() < 8 {
+        return None;
+    }
+    let h_len = u32::from_le_bytes(sig_bytes[4..8].try_into().ok()?) as usize;
+    let h = sig_bytes.get(8..8 + h_len)?;
+    if h.len() < 9 {
+        return None;
+    }
+    let salt_len = u32::from_le_bytes(h[5..9].try_into().ok()?) as usize;
+    let root_off = 9 + salt_len;
+    let root_len = u32::from_le_bytes(h.get(root_off..root_off + 4)?.try_into().ok()?) as usize;
+    Some(h.get(root_off + 4..root_off + 4 + root_len)?.to_vec())
+}
+
+fn compute_v4_merkle_root(data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    const BLK: usize = 4096;
+    let num_blocks = data.len().div_ceil(BLK).max(1);
+    let mut level: Vec<[u8; 32]> = Vec::with_capacity(num_blocks);
+    for i in 0..num_blocks {
+        let start = i * BLK;
+        let end = (start + BLK).min(data.len());
+        let mut block = [0u8; BLK];
+        if start < data.len() {
+            block[..end - start].copy_from_slice(&data[start..end]);
+        }
+        level.push(Sha256::digest(block).into());
+    }
+    while level.len() > 1 {
+        let mut buf = Vec::with_capacity(level.len() * 32);
+        for h in &level {
+            buf.extend_from_slice(h);
+        }
+        let padded = buf.len().div_ceil(BLK) * BLK;
+        buf.resize(padded, 0);
+        let mut next = Vec::with_capacity(padded / BLK);
+        for chunk in buf.as_chunks::<BLK>().0 {
+            next.push(Sha256::digest(chunk).into());
+        }
+        level = next;
+    }
+    level[0].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    /// Emulates `/system/bin/abb`: read one protocol string, reply with a service socket via
+    /// `SCM_RIGHTS` whose peer already holds the "command output".
+    fn fake_abb_reply(mut server: UnixStream, expect: &[u8], output: &'static [u8]) {
+        let mut len_hex = [0u8; 4];
+        server.read_exact(&mut len_hex).unwrap();
+        let len = usize::from_str_radix(std::str::from_utf8(&len_hex).unwrap(), 16).unwrap();
+        let mut cmd = vec![0u8; len];
+        server.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, expect);
+        let (mut svc_ours, svc_theirs) = UnixStream::pair().unwrap();
+        svc_ours.write_all(output).unwrap();
+        drop(svc_ours);
+        crate::jdwp::send_fd_via_scm_rights(server.as_raw_fd(), svc_theirs.as_raw_fd()).unwrap();
+    }
+
+    #[test]
+    fn abb_protocol_roundtrip_receives_service_socket() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            fake_abb_reply(server, b"abb_exec:package\0list\0packages", b"package:com.example\n");
+        });
+        let mut abb = AbbProcess::from_socket(client);
+        let fd = abb.send_command("abb_exec:package\0list\0packages").unwrap();
+        peer.join().unwrap();
+        let mut out = String::new();
+        UnixStream::from(fd).read_to_string(&mut out).unwrap();
+        assert_eq!(out, "package:com.example\n");
+    }
+
+    #[test]
+    fn abb_dead_peer_is_reported_not_hung() {
+        let (client, server) = UnixStream::pair().unwrap();
+        drop(server);
+        let mut abb = AbbProcess::from_socket(client);
+        assert!(abb.send_command("abb:package\0list").is_err());
+        // After a failure without a spawn path the client stays disconnected.
+        assert!(abb.send_command("abb:package\0list").is_err());
+    }
+
+    #[test]
+    fn abb_rejects_oversized_command() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut abb = AbbProcess::from_socket(client);
+        let huge = format!("abb:{}", "x".repeat(70_000));
+        assert_eq!(
+            abb.send_command(&huge).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}

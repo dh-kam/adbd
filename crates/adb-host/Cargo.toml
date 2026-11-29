@@ -1,0 +1,29 @@
+[package]
+name = "adb-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "radb"
+path = "src/main.rs"
+
+[dependencies]
+adb-proto = { path = "../adb-proto" }
+adb-transport = { path = "../adb-transport" }
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+clap.workspace = true
+nusb.workspace = true
+futures-lite.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+lz4_flex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+libc.workspace = true
+mdns-sd.workspace = true
+prost.workspace = true

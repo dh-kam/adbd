@@ -1,0 +1,333 @@
+//! Pure-Rust Unix PTY allocation and async child management for interactive `adbd` shells.
+//!
+//! Uses `/dev/ptmx`, `grantpt`, `unlockpt`, `TIOCGPTN` / `ptsname`, `setsid`, `TIOCSCTTY`,
+//! and `TIOCSWINSZ` via `libc` — zero external C crates, works on Linux (glibc & musl) and Android Bionic.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+/// Linux/Android `asm-generic/ioctls.h` PTY ioctls (not exported by `libc` for every target,
+/// e.g. Android): `_IOW('T', 0x31, int)` and `_IOR('T', 0x30, unsigned int)`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips64", target_arch = "sparc64")))]
+const TIOCSPTLCK: libc::c_ulong = 0x4004_5431;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips64", target_arch = "sparc64")))]
+const TIOCGPTN: libc::c_ulong = 0x8004_5430;
+
+use tokio::io::unix::AsyncFd;
+
+/// An allocated Unix PTY pair with non-blocking async master fd.
+pub struct PtyMaster {
+    master: AsyncFd<OwnedFd>,
+}
+
+impl PtyMaster {
+    /// Allocate a PTY master/slave pair, returning `(PtyMaster, slave_owned_fd)`.
+    pub fn open() -> io::Result<(Self, OwnedFd)> {
+        unsafe {
+            let master_fd = libc::open(
+                c"/dev/ptmx".as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
+            if master_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let master_owned = OwnedFd::from_raw_fd(master_fd);
+
+            // Unlock PTY slave (Linux `TIOCSPTLCK` works on glibc, musl, AND Android Bionic!).
+            let unlock: libc::c_int = 0;
+            if libc::ioctl(master_fd, TIOCSPTLCK as _, &unlock) < 0 {
+                // Fallback to POSIX grantpt/unlockpt if TIOCSPTLCK is unavailable
+                if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+
+            // Obtain slave device path via Linux `TIOCGPTN` (`/dev/pts/<N>`); never the
+            // non-reentrant `ptsname()` (a static buffer shared across threads).
+            let mut pty_num: libc::c_uint = 0;
+            if libc::ioctl(master_fd, TIOCGPTN as _, &mut pty_num) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let slave_path = format!("/dev/pts/{pty_num}");
+
+            let c_slave = CString::new(slave_path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let slave_fd = libc::open(
+                c_slave.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
+            if slave_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let slave_owned = OwnedFd::from_raw_fd(slave_fd);
+
+            // Set non-blocking mode on master fd for `tokio::io::unix::AsyncFd`.
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let async_master = AsyncFd::register(master_owned)?;
+            Ok((Self { master: async_master }, slave_owned))
+        }
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.master.as_raw_fd()
+    }
+
+    /// Update the PTY window size (`TIOCSWINSZ`) and notify the foreground process group (`SIGWINCH`).
+    pub fn set_winsize(&self, rows: u16, cols: u16, xpixel: u16, ypixel: u16) -> io::Result<()> {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: xpixel,
+            ws_ypixel: ypixel,
+        };
+        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The terminal's `VEOF` control character (default `^D`).
+    pub fn veof_char(&self) -> u8 {
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fully initialises `tio` on success.
+        let rc = unsafe { libc::tcgetattr(self.master.as_raw_fd(), tio.as_mut_ptr()) };
+        if rc == 0 {
+            let tio = unsafe { tio.assume_init() };
+            let c = tio.c_cc[libc::VEOF];
+            if c != 0 {
+                return c;
+            }
+        }
+        0x04
+    }
+
+    /// Async non-blocking read from the PTY master.
+    pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.master.readable().await?;
+            match guard.try_io(|inner| {
+                let n = unsafe {
+                    libc::read(
+                        inner.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    // On Linux, reading PTY master after slave closes returns EIO (treat as EOF).
+                    if err.raw_os_error() == Some(libc::EIO) {
+                        return Ok(0);
+                    }
+                    Err(err)
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(res) => return res,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    /// Async non-blocking write_all to the PTY master.
+    pub async fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let mut guard = self.master.writable().await?;
+            match guard.try_io(|inner| {
+                let n = unsafe {
+                    libc::write(
+                        inner.as_raw_fd(),
+                        data.as_ptr().cast::<libc::c_void>(),
+                        data.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "PTY master write returned 0",
+                    ));
+                }
+                Ok(Ok(n)) => data = &data[n..],
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Populate standard AOSP Android shell environment defaults when launched from a bare `init`
+/// environment (matching upstream `adbd/daemon/shell_service.cpp`).
+/// Devices before Android 10 (SDK < 29) use the pre-Q shell environment (observed on Android 9
+/// stock adbd: `SHELL=/system/bin/sh`, no login-shell argv0).
+fn legacy_shell_env() -> bool {
+    crate::android_os::is_android()
+        && crate::android_os::get_android_property_sync("ro.build.version.sdk")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|sdk| sdk < 29)
+}
+
+pub fn apply_default_shell_env(command: &mut tokio::process::Command) {
+    if crate::android_os::is_android() || std::path::Path::new("/system/bin/sh").exists() {
+        if std::env::var_os("PATH").is_none() {
+            command.env(
+                "PATH",
+                "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
+            );
+        }
+        if std::env::var_os("ANDROID_ROOT").is_none() {
+            command.env("ANDROID_ROOT", "/system");
+        }
+        if std::env::var_os("ANDROID_DATA").is_none() {
+            command.env("ANDROID_DATA", "/data");
+        }
+        // AOSP `Subprocess::ForkAndExec`: getpwuid(getuid()) → HOME / LOGNAME / SHELL / USER,
+        // plus HOSTNAME and TMPDIR.
+        let uid = unsafe { libc::getuid() };
+        let name = match uid {
+            0 => "root".to_string(),
+            1000 => "system".to_string(),
+            2000 => "shell".to_string(),
+            u => format!("u0_a{}", u.saturating_sub(10000)),
+        };
+        command.env("HOME", "/");
+        command.env("LOGNAME", &name);
+        command.env("USER", &name);
+        // bionic getpwuid() pw_shell: "/bin/sh" since Android 10, "/system/bin/sh" before.
+        command.env("SHELL", if legacy_shell_env() { "/system/bin/sh" } else { "/bin/sh" });
+        command.env("TMPDIR", "/data/local/tmp");
+        // AOSP `GetHostName`: gethostname() unless it is "localhost", else ro.product.device.
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out-pointer.
+        let node = if unsafe { libc::uname(&mut uts) } == 0 {
+            unsafe { std::ffi::CStr::from_ptr(uts.nodename.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let host = if !node.is_empty() && node != "localhost" {
+            node
+        } else {
+            crate::android_os::get_android_property_sync("ro.product.device")
+                .unwrap_or_else(|| "android".to_string())
+        };
+        command.env("HOSTNAME", host);
+    }
+}
+
+/// Spawn a shell command attached to a newly allocated PTY.
+///
+/// The child runs in its own session (`setsid`) with the PTY slave as controlling terminal
+/// (`TIOCSCTTY`), so Ctrl-C, job control, `vi`, `top`, and `TIOCSWINSZ` work identically to AOSP `adbd`.
+pub fn spawn_pty_shell(
+    cmd: &std::ffi::OsStr,
+    term: Option<&str>,
+) -> io::Result<(PtyMaster, tokio::process::Child)> {
+    let (pty, slave_fd) = PtyMaster::open()?;
+    let slave_raw = slave_fd.as_raw_fd();
+
+    let shell_bin = if std::path::Path::new("/system/bin/sh").exists() {
+        "/system/bin/sh"
+    } else {
+        "/bin/sh"
+    };
+
+    let mut command = tokio::process::Command::new(shell_bin);
+    if cmd.is_empty() {
+        // AOSP (Android 10+): "Spawn a login shell if we don't have a command" (argv0
+        // `-/system/bin/sh`); older adbd exec'ed the plain shell.
+        if !legacy_shell_env() {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().arg0(format!("-{shell_bin}"));
+        }
+    } else {
+        command.arg("-c").arg(cmd);
+    }
+    apply_default_shell_env(&mut command);
+    // TERM only when the host sent one (AOSP `terminal_type_`).
+    if let Some(t) = term.filter(|t| !t.is_empty()) {
+        command.env("TERM", t);
+    }
+
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::dup2(slave_raw, 0) < 0
+                || libc::dup2(slave_raw, 1) < 0
+                || libc::dup2(slave_raw, 2) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if slave_raw > 2 {
+                libc::close(slave_raw);
+            }
+            Ok(())
+        });
+    }
+
+    let child = command.spawn()?;
+    // Parent closes its copy of slave_fd so reading master sees EOF/EIO as soon as child exits!
+    drop(slave_fd);
+
+    Ok((pty, child))
+}
+
+/// Terminate an entire process group immediately (`SIGHUP` then `SIGKILL`).
+pub fn kill_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGHUP);
+    signal_process_group(pid, libc::SIGKILL);
+}
+
+/// Send `sig` to the process group led by `pid` (no-op for pid <= 1).
+pub fn signal_process_group(pid: u32, sig: libc::c_int) {
+    let pgid = pid as libc::pid_t;
+    if pgid > 1 {
+        unsafe {
+            let _ = libc::killpg(pgid, sig);
+        }
+    }
+}
+
+/// Grace period between `SIGHUP` and `SIGKILL` when the peer closes a shell stream.
+pub const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// AOSP-like teardown on stream `CLSE`: `SIGHUP` the process group, give it a short grace
+/// period to exit cleanly (shells save history, editors restore the terminal), then `SIGKILL`.
+pub async fn terminate_child_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        signal_process_group(pid, libc::SIGHUP);
+    }
+    let exited = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await.is_ok();
+    if let Some(pid) = pid {
+        // Background jobs left in the group are killed even when the leader exited.
+        signal_process_group(pid, libc::SIGKILL);
+    }
+    if !exited {
+        let _ = child.kill().await;
+    }
+}

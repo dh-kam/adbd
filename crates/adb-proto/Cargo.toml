@@ -1,0 +1,31 @@
+[package]
+name = "adb-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+base64.workspace = true
+rand.workspace = true
+mzstd.workspace = true
+lz4_flex.workspace = true
+brotli.workspace = true
+rcgen.workspace = true
+x509-parser.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+curve25519-dalek.workspace = true
+prost.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+tokio = { workspace = true, features = ["io-util", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

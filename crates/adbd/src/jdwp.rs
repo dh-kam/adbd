@@ -1,0 +1,1214 @@
+//! Device-side JDWP registry, `@jdwp-control` abstract socket server, EOF auto-unregister,
+//! real Android ART `SCM_RIGHTS` fd-passing (`jdwp:<pid>`), and AOSP 4-hex `track-jdwp`.
+//!
+//! ## PID trust policy (`@jdwp-control`)
+//! The kernel-provided `SO_PEERCRED` credentials of the connecting process are authoritative:
+//! - On Android (`target_os = "android"`), the registered PID is ALWAYS `cred.pid`; a differing
+//!   client-claimed PID is ignored with a warning (this also handles PIDs > 0xFFFF that do not
+//!   fit ART's 4-hex-digit announcement).
+//! - On non-Android hosts (development / test harnesses), a differing claimed PID is accepted
+//!   only when the peer runs under our own effective UID (same-user harness that simulates
+//!   several "apps" from one process); otherwise `cred.pid` is used.
+//!
+//! The registry is capped at [`MAX_JDWP_PROCESSES`] entries.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::Duration;
+
+use adb_proto::proto::ProcessEntry;
+use bytes::Bytes;
+use prost::Message;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{Interest, unix::AsyncFd};
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, broadcast};
+use tracing::{debug, info, warn};
+
+#[cfg(target_os = "android")]
+use std::os::android::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+
+use crate::stream::DeviceStream;
+use crate::track_app::AppProcessRegistry;
+
+/// Maximum number of simultaneously registered JDWP processes.
+pub const MAX_JDWP_PROCESSES: usize = 1024;
+/// Timeout for a connecting VM to announce its PID on `@jdwp-control`.
+const REGISTRATION_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for passing a debugger fd to the VM over its control socket.
+const FD_PASS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How `adbd` delivers a `jdwp:<pid>` connection to the registered process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JdwpAttachMode {
+    /// Real Android ART `adbconnection` protocol: passes a fresh `socketpair` fd via `SCM_RIGHTS`.
+    ScmRights,
+    /// Direct socket bridge (used by simple test harnesses / legacy mocks).
+    Direct,
+}
+
+/// Underlying Unix socket holding a registered VM's `@jdwp-control` connection.
+pub enum JdwpControlSocket {
+    /// Legacy Android <=10 / host test `SOCK_STREAM` socket.
+    Stream(UnixStream),
+    /// Android 11+ ART `libadbconnection` `SOCK_SEQPACKET` socket.
+    Seqpacket(AsyncFd<OwnedFd>),
+}
+
+impl JdwpControlSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Stream(s) => s.as_raw_fd(),
+            Self::Seqpacket(fd) => fd.as_raw_fd(),
+        }
+    }
+
+    async fn send_fd_async(&self, pass_fd: RawFd) -> io::Result<()> {
+        match self {
+            Self::Stream(s) => send_fd_via_scm_rights_async(s, pass_fd).await,
+            Self::Seqpacket(afd) => loop {
+                let mut guard = afd.writable().await?;
+                match guard.try_io(|inner| send_fd_via_scm_rights(inner.as_raw_fd(), pass_fd)) {
+                    Ok(res) => return res,
+                    Err(_would_block) => continue,
+                }
+            },
+        }
+    }
+}
+
+pub struct JdwpProcess {
+    pub pid: u32,
+    pub mode: JdwpAttachMode,
+    pub stream: Mutex<JdwpControlSocket>,
+}
+
+#[derive(Clone)]
+pub struct JdwpRegistry {
+    processes: Arc<Mutex<HashMap<u32, Arc<JdwpProcess>>>>,
+    change_tx: broadcast::Sender<()>,
+    app_registry: Option<AppProcessRegistry>,
+}
+
+impl Default for JdwpRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JdwpRegistry {
+    pub fn new() -> Self {
+        let (change_tx, _) = broadcast::channel(64);
+        Self {
+            processes: Arc::new(Mutex::new(HashMap::new())),
+            change_tx,
+            app_registry: None,
+        }
+    }
+
+    /// Create a JDWP registry synchronized with `track-app`'s [`AppProcessRegistry`].
+    pub fn with_app_registry(app_registry: AppProcessRegistry) -> Self {
+        let (change_tx, _) = broadcast::channel(64);
+        Self {
+            processes: Arc::new(Mutex::new(HashMap::new())),
+            change_tx,
+            app_registry: Some(app_registry),
+        }
+    }
+
+    pub async fn register(&self, pid: u32, stream: UnixStream) {
+        self.register_with_mode(pid, stream, JdwpAttachMode::Direct)
+            .await;
+    }
+
+    pub async fn register_with_mode(&self, pid: u32, stream: UnixStream, mode: JdwpAttachMode) {
+        self.register_socket(pid, JdwpControlSocket::Stream(stream), mode, None)
+            .await;
+    }
+
+    /// Register a VM connected over either `SOCK_STREAM` or Android 11+ `SOCK_SEQPACKET`,
+    /// optionally syncing its [`ProcessEntry`] into `track-app` and watching for peer EOF.
+    pub async fn register_socket(
+        &self,
+        pid: u32,
+        socket: JdwpControlSocket,
+        mode: JdwpAttachMode,
+        app_entry: Option<ProcessEntry>,
+    ) {
+        // Duplicate the control fd for an independent, event-driven EOF watcher (does not
+        // contend on the per-process stream mutex used for fd passing / bridging).
+        let watch_fd = if mode == JdwpAttachMode::ScmRights {
+            match dup_cloexec(socket.as_raw_fd()) {
+                Ok(fd) => Some(fd),
+                Err(e) => {
+                    warn!(pid, "failed to dup JDWP control fd for EOF watcher: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let proc = Arc::new(JdwpProcess {
+            pid,
+            mode,
+            stream: Mutex::new(socket),
+        });
+        {
+            let mut map = self.processes.lock().await;
+            if map.len() >= MAX_JDWP_PROCESSES && !map.contains_key(&pid) {
+                warn!(pid, "JDWP registry full ({MAX_JDWP_PROCESSES}); rejecting registration");
+                return;
+            }
+            map.insert(pid, proc.clone());
+        }
+        if let Some(ref apps) = self.app_registry {
+            let entry =
+                app_entry.unwrap_or_else(|| build_process_entry(pid, true, false, None, None));
+            apps.upsert(entry).await;
+        }
+        info!(pid, ?mode, "registered JDWP debuggable process");
+        let _ = self.change_tx.send(());
+
+        // For SCM_RIGHTS control sockets (real ART VMs), watch for peer EOF/HUP so crashing or
+        // exiting apps automatically disappear from `track-jdwp` and `track-app`.
+        if let Some(fd) = watch_fd {
+            let reg = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wait_for_peer_close(fd).await {
+                    debug!(pid, "JDWP EOF watcher error: {e}");
+                }
+                debug!(pid, "JDWP process control socket closed (EOF); auto-unregistering");
+                reg.unregister_if_same(pid, &proc).await;
+            });
+        }
+    }
+
+    pub async fn unregister(&self, pid: u32) {
+        if self.processes.lock().await.remove(&pid).is_some() {
+            if let Some(ref apps) = self.app_registry {
+                apps.remove(pid as i64).await;
+            }
+            info!(pid, "unregistered JDWP debuggable process");
+            let _ = self.change_tx.send(());
+        }
+    }
+
+    /// Remove `pid` only if the registry still maps it to this exact process entry (prevents a
+    /// stale watcher from deleting a newly registered process that reused the PID).
+    pub async fn unregister_if_same(&self, pid: u32, proc: &Arc<JdwpProcess>) {
+        let removed = {
+            let mut map = self.processes.lock().await;
+            match map.get(&pid) {
+                Some(cur) if Arc::ptr_eq(cur, proc) => map.remove(&pid).is_some(),
+                _ => false,
+            }
+        };
+        if removed {
+            if let Some(ref apps) = self.app_registry {
+                apps.remove(pid as i64).await;
+            }
+            info!(pid, "unregistered JDWP debuggable process");
+            let _ = self.change_tx.send(());
+        }
+    }
+
+    pub async fn get_pids(&self) -> Vec<u32> {
+        let map = self.processes.lock().await;
+        let mut pids: Vec<u32> = map.keys().copied().collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    pub async fn get_process(&self, pid: u32) -> Option<Arc<JdwpProcess>> {
+        self.processes.lock().await.get(&pid).cloned()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.change_tx.subscribe()
+    }
+}
+
+fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// Event-driven wait until the peer of a (dup'ed, non-blocking) Unix stream socket closes:
+/// await readability, then `MSG_PEEK` (never consumes data) to distinguish EOF from data.
+async fn wait_for_peer_close(fd: OwnedFd) -> io::Result<()> {
+    let afd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
+    loop {
+        let mut guard = afd.readable().await?;
+        let mut peek = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                afd.get_ref().as_raw_fd(),
+                peek.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return Ok(()); // orderly EOF
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                    continue;
+                }
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(err), // ECONNRESET etc. => dead
+            }
+        }
+        // Unread data is pending (not ours to consume). If the peer has also shut down its
+        // write side it is gone; otherwise wait for the next edge (new data or hangup).
+        if guard.ready().is_read_closed() {
+            return Ok(());
+        }
+        guard.clear_ready();
+    }
+}
+
+/// 8-byte aligned control-message buffer (a `cmsghdr` must never be read through a pointer
+/// with alignment 1).
+#[repr(C, align(8))]
+struct CmsgBuf([u8; 64]);
+
+fn cmsg_space_for_fd() -> usize {
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    debug_assert!(space <= std::mem::size_of::<CmsgBuf>());
+    space
+}
+
+/// Send an open file descriptor across a Unix domain socket using `sendmsg` + `SCM_RIGHTS`,
+/// matching Android ART `adbconnection`'s `jdwp-control` wire protocol (1 dummy byte + fd).
+///
+/// On a non-blocking socket this may return `WouldBlock`; use [`send_fd_via_scm_rights_async`]
+/// to await writability.
+pub fn send_fd_via_scm_rights(control_fd: RawFd, pass_fd: RawFd) -> io::Result<()> {
+    let cmsg_space = cmsg_space_for_fd();
+    let mut cmsg_buf = CmsgBuf([0u8; 64]);
+    unsafe {
+        let mut dummy: u8 = 0;
+        let mut iov = libc::iovec {
+            iov_base: (&mut dummy as *mut u8).cast::<libc::c_void>(),
+            iov_len: 1,
+        };
+
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_space as _;
+
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&pass_fd as *const RawFd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+
+        loop {
+            let sent = libc::sendmsg(control_fd, &msg, libc::MSG_NOSIGNAL);
+            if sent >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Async `SCM_RIGHTS` send on a tokio `UnixStream`: awaits writability on `EAGAIN`.
+pub async fn send_fd_via_scm_rights_async(control: &UnixStream, pass_fd: RawFd) -> io::Result<()> {
+    loop {
+        control.writable().await?;
+        match control.try_io(Interest::WRITABLE, || {
+            send_fd_via_scm_rights(control.as_raw_fd(), pass_fd)
+        }) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Receive a file descriptor sent via `SCM_RIGHTS` (helper for ART VM simulation & tests).
+pub fn recv_fd_via_scm_rights(control_fd: RawFd) -> io::Result<RawFd> {
+    let cmsg_space = cmsg_space_for_fd();
+    let mut cmsg_buf = CmsgBuf([0u8; 64]);
+    unsafe {
+        let mut dummy: u8 = 0;
+        let mut iov = libc::iovec {
+            iov_base: (&mut dummy as *mut u8).cast::<libc::c_void>(),
+            iov_len: 1,
+        };
+
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_space as _;
+
+        let n = libc::recvmsg(control_fd, &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "control socket closed",
+            ));
+        }
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null()
+            || (*cmsg).cmsg_level != libc::SOL_SOCKET
+            || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing SCM_RIGHTS control message",
+            ));
+        }
+        let mut received_fd: RawFd = -1;
+        std::ptr::copy_nonoverlapping(
+            libc::CMSG_DATA(cmsg),
+            (&mut received_fd as *mut RawFd).cast::<u8>(),
+            std::mem::size_of::<RawFd>(),
+        );
+        Ok(received_fd)
+    }
+}
+
+/// Kernel-verified peer credentials (`SO_PEERCRED`) of a Unix stream socket.
+fn peer_cred(fd: RawFd) -> io::Result<libc::ucred> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred)
+}
+
+/// Apply the module-level PID trust policy. Returns `None` to reject the registration.
+fn authoritative_pid(claimed: u32, cred: Option<&libc::ucred>) -> Option<u32> {
+    let Some(cred) = cred else {
+        if crate::android_os::is_android() {
+            warn!(claimed, "JDWP registration rejected: SO_PEERCRED unavailable");
+            return None;
+        }
+        return Some(claimed);
+    };
+    if cred.pid <= 0 {
+        warn!(claimed, "JDWP registration rejected: invalid peer credentials");
+        return None;
+    }
+    let cred_pid = cred.pid as u32;
+    if cred_pid == claimed {
+        return Some(claimed);
+    }
+    let same_user = cred.uid == unsafe { libc::geteuid() };
+    if !crate::android_os::is_android() && same_user {
+        debug!(
+            claimed,
+            cred_pid, "JDWP: accepting claimed PID from same-uid peer (non-Android host policy)"
+        );
+        return Some(claimed);
+    }
+    warn!(
+        claimed,
+        cred_pid, "JDWP: client-claimed PID differs from SO_PEERCRED; using kernel PID"
+    );
+    Some(cred_pid)
+}
+
+/// Read the VM's PID announcement: ART sends exactly 4 hex chars (no newline); extended
+/// clients may send 8 hex chars; legacy/test mocks send `"<decimal>\n"`.
+async fn read_registration(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(16);
+    while buf.len() < 4 && !buf.contains(&b'\n') {
+        let mut tmp = [0u8; 4];
+        let want = 4 - buf.len();
+        let n = stream.read(&mut tmp[..want]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF during JDWP registration",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    if buf.contains(&b'\n') {
+        return Ok(buf);
+    }
+
+    // Peek (without blocking or consuming) at any continuation that was sent together with
+    // the first 4 bytes: a decimal tail ending in '\n', or 4 more hex chars.
+    let mut peek = [0u8; 12];
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            peek.as_mut_ptr().cast::<libc::c_void>(),
+            peek.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    let avail = if n > 0 { &peek[..n as usize] } else { &[][..] };
+    let take = if let Some(k) = avail.iter().position(|&b| b == b'\n') {
+        k + 1
+    } else if buf.iter().all(u8::is_ascii_hexdigit)
+        && avail.len() >= 4
+        && avail[..4].iter().all(u8::is_ascii_hexdigit)
+    {
+        4
+    } else {
+        0
+    };
+    if take > 0 {
+        let mut extra = vec![0u8; take];
+        stream.read_exact(&mut extra).await?;
+        buf.extend_from_slice(&extra);
+    }
+    Ok(buf)
+}
+
+/// Parse a registration announcement into `(claimed_pid, mode)`.
+fn parse_registration(buf: &[u8]) -> Option<(u32, JdwpAttachMode)> {
+    if buf.ends_with(b"\n") {
+        let s = std::str::from_utf8(buf).ok()?.trim();
+        if let Ok(p) = s.parse::<u32>() {
+            return Some((p, JdwpAttachMode::Direct));
+        }
+        return u32::from_str_radix(s, 16)
+            .ok()
+            .map(|p| (p, JdwpAttachMode::ScmRights));
+    }
+    if (buf.len() == 4 || buf.len() == 8) && buf.iter().all(u8::is_ascii_hexdigit) {
+        let s = std::str::from_utf8(buf).ok()?;
+        return u32::from_str_radix(s, 16)
+            .ok()
+            .map(|p| (p, JdwpAttachMode::ScmRights));
+    }
+    if buf.len() == 4 {
+        // Legacy binary little-endian PID.
+        return Some((
+            u32::from_le_bytes(buf.try_into().ok()?),
+            JdwpAttachMode::ScmRights,
+        ));
+    }
+    None
+}
+
+/// Linux abstract Unix Domain Socket server for ART VM process registration (`\0jdwp-control`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn start_jdwp_control_server(
+    registry: JdwpRegistry,
+    abstract_name: &[u8],
+) -> Result<tokio::task::JoinHandle<()>, io::Error> {
+    use std::os::unix::net::SocketAddr;
+
+    let addr = SocketAddr::from_abstract_name(abstract_name)?;
+    let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr)?;
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(std_listener)?;
+
+    info!(
+        "JDWP control server listening on abstract socket @{}",
+        String::from_utf8_lossy(abstract_name)
+    );
+
+    let task = tokio::spawn(async move {
+        loop {
+            let mut stream = match listener.accept().await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    warn!("jdwp-control accept error: {e}");
+                    if matches!(e.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE)) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
+            };
+            let reg = registry.clone();
+            tokio::spawn(async move {
+                let cred = match peer_cred(stream.as_raw_fd()) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        debug!("SO_PEERCRED failed on jdwp-control peer: {e}");
+                        None
+                    }
+                };
+                let buf = match tokio::time::timeout(
+                    REGISTRATION_READ_TIMEOUT,
+                    read_registration(&mut stream),
+                )
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        debug!("jdwp-control registration read failed: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!("jdwp-control registration timed out");
+                        return;
+                    }
+                };
+                let Some((claimed, mode)) = parse_registration(&buf) else {
+                    debug!("jdwp-control: unparseable registration {:?}", buf);
+                    return;
+                };
+                let Some(pid) = authoritative_pid(claimed, cred.as_ref()) else {
+                    return;
+                };
+                reg.register_with_mode(pid, stream, mode).await;
+            });
+        }
+    });
+
+    Ok(task)
+}
+
+/// Helper for tests or external processes to register as a direct-bridged JDWP mock process.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn mock_connect_jdwp_app(
+    abstract_name: &[u8],
+    pid: u32,
+) -> Result<UnixStream, io::Error> {
+    use std::os::unix::net::SocketAddr;
+
+    let addr = SocketAddr::from_abstract_name(abstract_name)?;
+    let std_stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
+    std_stream.set_nonblocking(true)?;
+    let mut tokio_stream = UnixStream::from_std(std_stream)?;
+    tokio_stream.write_all(format!("{pid}\n").as_bytes()).await?;
+    tokio_stream.flush().await?;
+    Ok(tokio_stream)
+}
+
+/// Helper simulating a real Android ART VM registering on `@jdwp-control` (4-hex PID + `SCM_RIGHTS`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn connect_art_jdwp_scm_rights(
+    abstract_name: &[u8],
+    pid: u32,
+) -> Result<UnixStream, io::Error> {
+    use std::os::unix::net::SocketAddr;
+
+    let addr = SocketAddr::from_abstract_name(abstract_name)?;
+    let std_stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
+    std_stream.set_nonblocking(true)?;
+    let mut tokio_stream = UnixStream::from_std(std_stream)?;
+    let hex_pid = format!("{pid:04x}");
+    tokio_stream.write_all(hex_pid.as_bytes()).await?;
+    tokio_stream.flush().await?;
+    Ok(tokio_stream)
+}
+
+    /// Handler for `track-jdwp` service (streams AOSP 4-hex-digit length-prefixed newline PID lists).
+pub async fn handle_track_jdwp(registry: JdwpRegistry, stream: DeviceStream) {
+    let (mut stream_r, stream_w) = stream.split();
+    let mut rx = registry.subscribe();
+    let mut last_body: Option<String> = None;
+
+    loop {
+        let pids = registry.get_pids().await;
+        // 4-hex-digit length prefix caps a frame at 0xffff bytes; drop whole lines rather
+        // than emitting a mismatched length or slicing mid-PID.
+        let mut body = String::new();
+        for pid in pids {
+            let line = format!("{pid}\n");
+            if body.len() + line.len() > 0xffff {
+                break;
+            }
+            body.push_str(&line);
+        }
+
+        if last_body.as_ref() != Some(&body) {
+            let framed = format!("{:04x}{body}", body.len());
+            if stream_w.send(Bytes::from(framed)).await.is_err() {
+                break;
+            }
+            last_body = Some(body);
+        }
+
+        tokio::select! {
+            res = rx.recv() => {
+                match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = stream_r.recv() => {
+                // Inbound data is ignored; only peer CLSE ends the tracker.
+                if msg.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    stream_w.close().await;
+}
+
+/// Handler for the one-shot `jdwp` service (AOSP `create_jdwp_service_socket`): the current
+/// list of JDWP pids as plain `"<pid>\n"` lines (no length prefix), then the stream is closed.
+pub async fn handle_jdwp_list(registry: JdwpRegistry, stream: DeviceStream) {
+    let (_, stream_w) = stream.split();
+    let body: String = registry
+        .get_pids()
+        .await
+        .into_iter()
+        .map(|pid| format!("{pid}\n"))
+        .collect();
+    if !body.is_empty() {
+        let _ = stream_w.send(Bytes::from(body)).await;
+    }
+    stream_w.close().await;
+}
+
+/// Handler for `jdwp:<pid>` service:
+/// - In `ScmRights` mode (real Android ART), creates a Unix `socketpair`, passes one fd to the
+///   ART process over `@jdwp-control` via `sendmsg(SCM_RIGHTS)`, and bridges the other end!
+/// - In `Direct` mode, bridges directly to the registered mock socket.
+pub async fn handle_jdwp_attach(proc: Arc<JdwpProcess>, stream: DeviceStream) {
+    let (host_side, mut app_side) = match UnixStream::pair() {
+        Ok(p) => p,
+        Err(_) => {
+            stream.close().await;
+            return;
+        }
+    };
+
+    match proc.mode {
+        JdwpAttachMode::ScmRights => {
+            let pass_res = {
+                let ctrl = proc.stream.lock().await;
+                match tokio::time::timeout(
+                    FD_PASS_TIMEOUT,
+                    ctrl.send_fd_async(app_side.as_raw_fd()),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out passing fd",
+                    )),
+                }
+            };
+            drop(app_side);
+            if let Err(e) = pass_res {
+                debug!(pid = proc.pid, "SCM_RIGHTS fd pass failed: {e}");
+                stream.close().await;
+                return;
+            }
+            crate::service::spawn_device_io_pump(host_side, stream).await;
+        }
+        JdwpAttachMode::Direct => {
+            tokio::spawn(async move {
+                let mut ctrl = proc.stream.lock().await;
+                if let JdwpControlSocket::Stream(ref mut app_stream) = *ctrl {
+                    let _ = tokio::io::copy_bidirectional(&mut app_side, app_stream).await;
+                }
+            });
+            crate::service::spawn_device_io_pump(host_side, stream).await;
+        }
+    }
+}
+
+fn default_android_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        "x86_64" => "x86_64",
+        "x86" => "x86",
+        "riscv64" => "riscv64",
+        other => other,
+    }
+}
+
+fn read_proc_cmdline(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let first = raw.split(|&b| b == 0).next()?;
+    if first.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(first).into_owned())
+    }
+}
+
+fn build_process_entry(
+    pid: u32,
+    debuggable: bool,
+    profileable: bool,
+    cred: Option<&libc::ucred>,
+    base: Option<ProcessEntry>,
+) -> ProcessEntry {
+    let mut entry = base.unwrap_or(ProcessEntry {
+        pid: i64::from(pid),
+        debuggable,
+        profileable,
+        architecture: default_android_arch().to_string(),
+        user_id: None,
+        process_name: None,
+        package_names: Vec::new(),
+        waiting_for_debugger: Some(false),
+        uid: None,
+    });
+    entry.pid = i64::from(pid);
+    if entry.architecture.is_empty() {
+        entry.architecture = default_android_arch().to_string();
+    }
+    if entry.uid.is_none()
+        && let Some(c) = cred
+    {
+        entry.uid = Some(i64::from(c.uid));
+    }
+    if entry.user_id.is_none()
+        && let Some(uid) = entry.uid
+    {
+        entry.user_id = Some(uid / 100_000);
+    }
+    if entry.process_name.is_none() {
+        entry.process_name = read_proc_cmdline(pid);
+    }
+    entry
+}
+
+/// Build an abstract Linux `sockaddr_un` (`\0<abstract_name>`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn make_abstract_sockaddr(abstract_name: &[u8]) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let max_name = sa.sun_path.len().saturating_sub(1);
+    if abstract_name.is_empty() || abstract_name.len() > max_name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid abstract socket name length",
+        ));
+    }
+    sa.sun_path[0] = 0;
+    // SAFETY: `abstract_name.len() <= sa.sun_path.len() - 1` checked above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            abstract_name.as_ptr(),
+            sa.sun_path.as_mut_ptr().add(1).cast::<u8>(),
+            abstract_name.len(),
+        );
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = (path_offset + 1 + abstract_name.len()) as libc::socklen_t;
+    Ok((sa, addr_len))
+}
+
+/// Read one message from a non-blocking `SOCK_SEQPACKET` fd.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn read_seqpacket_msg(afd: &AsyncFd<OwnedFd>) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut guard = afd.readable().await?;
+        match guard.try_io(|inner| {
+            let n = unsafe {
+                libc::recv(
+                    inner.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF on seqpacket jdwp-control",
+                ));
+            }
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+/// Android 11+ ART `libadbconnection` `SOCK_SEQPACKET` control server (`@jdwp-control`).
+///
+/// Accepts `SOCK_SEQPACKET` registrations carrying either an `adb.proto.ProcessEntry` protobuf
+/// or a legacy PID announcement, feeds both [`AppProcessRegistry`] (`track-app`) and
+/// [`JdwpRegistry`] (`track-jdwp` / `jdwp:<pid>` via `SCM_RIGHTS`), and auto-unregisters on EOF.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn start_jdwp_control_seqpacket_server(
+    registry: JdwpRegistry,
+    app_registry: AppProcessRegistry,
+    abstract_name: &[u8],
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (sa, addr_len) = make_abstract_sockaddr(abstract_name)?;
+    if unsafe { libc::bind(owned.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), addr_len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::listen(owned.as_raw_fd(), 64) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let listener = unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE)? };
+
+    info!(
+        "JDWP SOCK_SEQPACKET control server listening on @{}",
+        String::from_utf8_lossy(abstract_name)
+    );
+
+    let task = tokio::spawn(async move {
+        loop {
+            let peer_fd = loop {
+                let mut guard = match listener.readable().await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        warn!("jdwp-control seqpacket readable error: {e}");
+                        return;
+                    }
+                };
+                match guard.try_io(|inner| {
+                    let cfd = unsafe {
+                        libc::accept4(
+                            inner.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if cfd < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(unsafe { OwnedFd::from_raw_fd(cfd) })
+                    }
+                }) {
+                    Ok(Ok(cfd)) => break cfd,
+                    Ok(Err(e)) => {
+                        warn!("jdwp-control seqpacket accept error: {e}");
+                        if matches!(e.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE)) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    Err(_would_block) => continue,
+                }
+            };
+
+            let reg = registry.clone();
+            let apps = app_registry.clone();
+            tokio::spawn(async move {
+                let cred = peer_cred(peer_fd.as_raw_fd()).ok();
+                let Ok(afd) = (unsafe { AsyncFd::register(peer_fd) }) else {
+                    return;
+                };
+                let msg = match tokio::time::timeout(
+                    REGISTRATION_READ_TIMEOUT,
+                    read_seqpacket_msg(&afd),
+                )
+                .await
+                {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => {
+                        debug!("jdwp-control seqpacket read failed: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!("jdwp-control seqpacket registration timed out");
+                        return;
+                    }
+                };
+
+                // Accept either legacy PID announcements (4/8 hex, decimal, 4B LE) or
+                // Android 11+ `adb.proto.ProcessEntry` protobuf.
+                let (claimed, parsed_entry) = if let Some((p, _)) = parse_registration(&msg) {
+                    (p, None)
+                } else if let Ok(entry) = ProcessEntry::decode(msg.as_slice())
+                    && entry.pid > 0
+                    && entry.pid <= i64::from(u32::MAX)
+                {
+                    (entry.pid as u32, Some(entry))
+                } else if let Some(ref c) = cred
+                    && c.pid > 0
+                {
+                    (c.pid as u32, None)
+                } else {
+                    debug!("jdwp-control seqpacket: unparseable registration");
+                    return;
+                };
+
+                let Some(pid) = authoritative_pid(claimed, cred.as_ref()) else {
+                    return;
+                };
+                let debuggable = parsed_entry.as_ref().map(|e| e.debuggable).unwrap_or(true);
+                let profileable = parsed_entry.as_ref().map(|e| e.profileable).unwrap_or(false);
+                let entry = build_process_entry(pid, debuggable, profileable, cred.as_ref(), parsed_entry);
+
+                if debuggable {
+                    reg.register_socket(
+                        pid,
+                        JdwpControlSocket::Seqpacket(afd),
+                        JdwpAttachMode::ScmRights,
+                        Some(entry),
+                    )
+                    .await;
+                } else if profileable {
+                    // Profileable-only app (not JDWP debuggable): track in `track-app` only,
+                    // removing it automatically when the control socket closes.
+                    apps.upsert(entry).await;
+                    if let Ok(watch_fd) = dup_cloexec(afd.as_raw_fd()) {
+                        let _keep_afd = afd;
+                        let _ = wait_for_peer_close(watch_fd).await;
+                        apps.remove(i64::from(pid)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(task)
+}
+
+/// Helper simulating an Android 11+ ART VM connecting to `@jdwp-control` via `SOCK_SEQPACKET`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn connect_art_jdwp_seqpacket(abstract_name: &[u8], payload: &[u8]) -> io::Result<OwnedFd> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (sa, addr_len) = make_abstract_sockaddr(abstract_name)?;
+    if unsafe { libc::connect(owned.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), addr_len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sent = unsafe {
+        libc::send(
+            owned.as_raw_fd(),
+            payload.as_ptr().cast::<libc::c_void>(),
+            payload.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_parsing() {
+        assert_eq!(parse_registration(b"1a2b"), Some((0x1a2b, JdwpAttachMode::ScmRights)));
+        assert_eq!(
+            parse_registration(b"0001e240"),
+            Some((0x1e240, JdwpAttachMode::ScmRights))
+        );
+        assert_eq!(parse_registration(b"5566\n"), Some((5566, JdwpAttachMode::Direct)));
+        assert_eq!(parse_registration(b"42\n"), Some((42, JdwpAttachMode::Direct)));
+        assert_eq!(parse_registration(b"123456\n"), Some((123456, JdwpAttachMode::Direct)));
+        assert_eq!(parse_registration(b"zz\n"), None);
+        assert_eq!(parse_registration(b"12345"), None);
+    }
+
+    #[test]
+    fn pid_policy_prefers_cred_for_foreign_uid() {
+        let me = unsafe { libc::geteuid() };
+        let same = libc::ucred {
+            pid: 4242,
+            uid: me,
+            gid: 0,
+        };
+        let other = libc::ucred {
+            pid: 4242,
+            uid: me.wrapping_add(1),
+            gid: 0,
+        };
+        assert_eq!(authoritative_pid(4242, Some(&same)), Some(4242));
+        assert_eq!(authoritative_pid(77, Some(&other)), Some(4242));
+        if crate::android_os::is_android() {
+            assert_eq!(authoritative_pid(77, Some(&same)), Some(4242));
+        } else {
+            assert_eq!(authoritative_pid(77, Some(&same)), Some(77));
+        }
+        let bad = libc::ucred {
+            pid: 0,
+            uid: me,
+            gid: 0,
+        };
+        assert_eq!(authoritative_pid(1, Some(&bad)), None);
+    }
+
+    #[test]
+    fn cmsg_buffer_is_aligned_and_large_enough() {
+        assert!(std::mem::align_of::<CmsgBuf>() >= std::mem::align_of::<libc::cmsghdr>());
+        assert!(cmsg_space_for_fd() <= std::mem::size_of::<CmsgBuf>());
+    }
+
+    #[tokio::test]
+    async fn scm_rights_roundtrip_and_short_registration() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (x, _y) = UnixStream::pair().unwrap();
+        send_fd_via_scm_rights_async(&a, x.as_raw_fd()).await.unwrap();
+        let fd = recv_fd_via_scm_rights(b.as_raw_fd()).unwrap();
+        assert!(fd >= 0);
+        unsafe { libc::close(fd) };
+
+        // Short decimal registration ("42\n" < 4 bytes) must not hang.
+        let (mut c, mut s) = UnixStream::pair().unwrap();
+        c.write_all(b"42\n").await.unwrap();
+        let buf = tokio::time::timeout(Duration::from_secs(2), read_registration(&mut s))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf, b"42\n");
+        // 8-hex extended PID
+        c.write_all(b"0001e240").await.unwrap();
+        let buf = read_registration(&mut s).await.unwrap();
+        assert_eq!(buf, b"0001e240");
+    }
+
+    #[tokio::test]
+    async fn stale_watcher_does_not_remove_new_registration() {
+        let reg = JdwpRegistry::new();
+        let (a1, b1) = UnixStream::pair().unwrap();
+        reg.register_with_mode(100, a1, JdwpAttachMode::ScmRights).await;
+        let first = reg.get_process(100).await.unwrap();
+        let (a2, _b2) = UnixStream::pair().unwrap();
+        reg.register_with_mode(100, a2, JdwpAttachMode::ScmRights).await;
+        // Kill the first process' peer: its watcher fires but must not remove entry #2.
+        drop(b1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cur = reg.get_process(100).await.unwrap();
+        assert!(!Arc::ptr_eq(&cur, &first));
+        assert_eq!(reg.get_pids().await, vec![100]);
+    }
+
+    #[tokio::test]
+    async fn watcher_unregisters_on_eof_even_with_pending_data() {
+        let reg = JdwpRegistry::new();
+        let (a, mut b) = UnixStream::pair().unwrap();
+        reg.register_with_mode(200, a, JdwpAttachMode::ScmRights).await;
+        b.write_all(b"junk").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reg.get_pids().await, vec![200]);
+        drop(b);
+        let mut gone = false;
+        for _ in 0..40 {
+            if reg.get_pids().await.is_empty() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(gone);
+    }
+
+    #[tokio::test]
+    async fn seqpacket_registration_updates_track_app_and_passes_fd() {
+        let sock_name = format!("radbd_seqpkt_test_{}", std::process::id());
+        let apps = AppProcessRegistry::new();
+        let reg = JdwpRegistry::with_app_registry(apps.clone());
+        let srv = start_jdwp_control_seqpacket_server(reg.clone(), apps.clone(), sock_name.as_bytes())
+            .await
+            .unwrap();
+
+        let entry = ProcessEntry {
+            pid: 7777,
+            debuggable: true,
+            profileable: true,
+            architecture: "arm64".into(),
+            user_id: Some(0),
+            process_name: Some("com.example.seqpkt".into()),
+            package_names: vec!["com.example.seqpkt".into()],
+            waiting_for_debugger: Some(false),
+            uid: Some(10123),
+        };
+        let client_fd = connect_art_jdwp_seqpacket(sock_name.as_bytes(), &entry.encode_to_vec()).unwrap();
+
+        let mut registered = false;
+        for _ in 0..40 {
+            if reg.get_pids().await.contains(&7777) {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(registered);
+        let snap = apps.snapshot().await;
+        assert_eq!(snap.process.len(), 1);
+        assert_eq!(snap.process[0].pid, 7777);
+        assert_eq!(snap.process[0].process_name.as_deref(), Some("com.example.seqpkt"));
+
+        // Verify SCM_RIGHTS fd passing works over the SOCK_SEQPACKET control socket.
+        let proc = reg.get_process(7777).await.unwrap();
+        let (x, _y) = UnixStream::pair().unwrap();
+        proc.stream.lock().await.send_fd_async(x.as_raw_fd()).await.unwrap();
+        let got_fd = recv_fd_via_scm_rights(client_fd.as_raw_fd()).unwrap();
+        assert!(got_fd >= 0);
+        unsafe { libc::close(got_fd) };
+
+        // Dropping client_fd must auto-unregister from BOTH JdwpRegistry and AppProcessRegistry.
+        drop(client_fd);
+        let mut gone = false;
+        for _ in 0..40 {
+            if reg.get_pids().await.is_empty() && apps.snapshot().await.process.is_empty() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone);
+        srv.abort();
+    }
+}
