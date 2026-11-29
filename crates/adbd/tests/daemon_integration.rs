@@ -972,10 +972,14 @@ async fn test_adversarial_huge_length_overflow_and_bad_packets() {
     bad_packet[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // 4GB!
     stream.write_all(&bad_packet).await.unwrap();
 
-    // Stream should close or EOF without daemon panic
-    let mut buf = [0u8; 16];
-    let res = stream.read(&mut buf).await;
-    assert!(res.is_err() || res.unwrap() == 0, "stream should terminate on huge length");
+    // AOSP `handle_sync_command`: FAIL "path too long", then the session ends (no daemon panic).
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply).await;
+    assert!(reply.starts_with(&ID_FAIL), "expected FAIL, got {reply:?}");
+    assert!(
+        String::from_utf8_lossy(&reply[8..]).contains("path too long"),
+        "unexpected FAIL message: {reply:?}"
+    );
 
     // 2. Malicious chunk length in DATA (4GB chunk attack)
     let mut stream2 = env
@@ -1014,6 +1018,7 @@ async fn test_adversarial_huge_length_overflow_and_bad_packets() {
         .await
         .unwrap();
     stream3.write_all(b"HACK1234").await.unwrap();
+    let mut buf = [0u8; 16];
     let _ = stream3.read(&mut buf).await;
 
     // 4. Verify daemon is still completely healthy and serving requests!

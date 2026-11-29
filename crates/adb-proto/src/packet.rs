@@ -42,6 +42,10 @@ pub enum Command {
     Clse = 0x4553_4c43, // "CLSE"
     Wrte = 0x4554_5257, // "WRTE"
     Stls = 0x534c_5453, // "STLS"
+    /// A well-framed packet (correct magic and length) whose command value is unknown. AOSP
+    /// `check_header` only validates magic and length, and `handle_packet` ignores such packets,
+    /// so they are surfaced instead of tearing the transport down. Never encoded by us.
+    Unknown = 0,
 }
 
 impl Command {
@@ -121,8 +125,8 @@ impl PacketHeader {
         let data_check = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let magic = u32::from_le_bytes(raw[20..24].try_into().unwrap());
 
-        let command = Command::from_u32(cmd_u32)?;
-        let expected_magic = command.magic();
+        let expected_magic = cmd_u32 ^ 0xffff_ffff;
+        let command = Command::from_u32(cmd_u32).unwrap_or(Command::Unknown);
         if magic != expected_magic {
             return Err(ProtoError::InvalidMagic {
                 expected: expected_magic,
@@ -319,5 +323,15 @@ mod tests {
             PacketHeader::decode(&raw),
             Err(ProtoError::InvalidMagic { .. })
         ));
+    }
+
+    #[test]
+    fn unknown_command_with_valid_magic_is_surfaced_not_rejected() {
+        let mut raw = Packet::clse(1, 2).header.encode();
+        raw[0..4].copy_from_slice(&0x4141_4141u32.to_le_bytes());
+        raw[20..24].copy_from_slice(&(0x4141_4141u32 ^ 0xffff_ffff).to_le_bytes());
+        assert_eq!(PacketHeader::decode(&raw).unwrap().command, Command::Unknown);
+        raw[20] ^= 0xff;
+        assert!(matches!(PacketHeader::decode(&raw), Err(ProtoError::InvalidMagic { .. })));
     }
 }

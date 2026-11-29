@@ -237,8 +237,11 @@ pub async fn run_sync_service(stream: UnixStream) {
         let cmd: [u8; 4] = header[0..4].try_into().unwrap();
         let arg = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
 
-        if arg > 4096 && cmd != ID_QUIT {
-            debug!("command arg {arg} exceeds maximum allowed path length (4096)");
+        // AOSP `handle_sync_command`: paths longer than 1024 bytes fail the whole session.
+        if arg > 1024 && cmd != ID_QUIT {
+            debug!("sync request path length {arg} exceeds 1024");
+            let _ = write_sync_fail(&mut stream, "path too long").await;
+            let _ = stream.flush().await;
             break;
         }
 
@@ -950,7 +953,13 @@ pub async fn run_sync_service(stream: UnixStream) {
             }
 
             other => {
+                // AOSP reads the path first, then answers `unknown command %08x` and ends.
                 debug!("unknown sync command: {:?}", other);
+                let mut skip = vec![0u8; arg];
+                let _ = stream.read_exact(&mut skip).await;
+                let id = u32::from_le_bytes(other);
+                let _ = write_sync_fail(&mut stream, &format!("unknown command {id:08x}")).await;
+                let _ = stream.flush().await;
                 break;
             }
         }
