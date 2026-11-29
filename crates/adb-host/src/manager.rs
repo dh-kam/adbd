@@ -158,7 +158,11 @@ impl DeviceManager {
         let mgr = self.clone();
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
-            let mut backoff: HashMap<String, std::time::Instant> = HashMap::new();
+            // Back off only after FAILED attempts: a device that connected and then dropped must
+            // be picked up again as soon as it is (re)discovered, since mDNS transports are not
+            // on the TCP reconnect list (Android 17).
+            let backoff: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+                Default::default();
             loop {
                 interval.tick().await;
                 let svcs = mgr.mdns().list_services();
@@ -183,16 +187,20 @@ impl DeviceManager {
                     if mgr.is_tracked_or_detached(&addr_str).await {
                         continue;
                     }
-                    if backoff
-                        .get(&addr_str)
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60))
                     {
-                        continue;
+                        let mut b = backoff.lock().unwrap_or_else(|e| e.into_inner());
+                        if b.get(&addr_str)
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60))
+                        {
+                            continue;
+                        }
+                        b.insert(addr_str.clone(), std::time::Instant::now());
                     }
-                    backoff.insert(addr_str.clone(), std::time::Instant::now());
                     let m = mgr.clone();
+                    let backoff = backoff.clone();
                     tokio::spawn(async move {
                         if m.connect_tcp_device(&addr_str).await.is_ok() {
+                            backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr_str);
                             // Android 17 (8f522bf9 / transport_emulator.cpp): transports found via
                             // mDNS are not reconnected; mDNS rediscovery reconnects them instead.
                             m.reconnect_targets

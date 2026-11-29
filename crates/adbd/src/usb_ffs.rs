@@ -10,8 +10,8 @@
 
 use std::path::PathBuf;
 
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 use tracing::{debug, info};
 
 /// Exact Linux kernel `include/uapi/linux/usb/functionfs.h` magic constants.
@@ -187,6 +187,29 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     out
 }
 
+/// Legacy FunctionFS v1 descriptors (`usb_functionfs_descs_head`: magic=1, length, fs_count,
+/// hs_count; FS + HS only) for kernels without `FUNCTIONFS_DESCRIPTORS_MAGIC_V2` (< 3.15),
+/// written by AOSP `open_functionfs` when the v2 write fails.
+pub fn build_v1_descriptors() -> Vec<u8> {
+    let intf_desc: [u8; 9] = [9, 4, 0, 0, 2, USB_CLASS_VENDOR_SPEC, ADB_SUBCLASS, ADB_PROTOCOL, 1];
+    let ep_out_fs: [u8; 7] = [7, 5, 0x01, 0x02, 0x40, 0x00, 0];
+    let ep_in_fs: [u8; 7] = [7, 5, 0x82, 0x02, 0x40, 0x00, 0];
+    let ep_out_hs: [u8; 7] = [7, 5, 0x01, 0x02, 0x00, 0x02, 0];
+    let ep_in_hs: [u8; 7] = [7, 5, 0x82, 0x02, 0x00, 0x02, 0];
+    let mut body = Vec::new();
+    for d in [&intf_desc[..], &ep_out_fs, &ep_in_fs, &intf_desc, &ep_out_hs, &ep_in_hs] {
+        body.extend_from_slice(d);
+    }
+    let total_len = (16 + body.len()) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&FUNCTIONFS_DESCRIPTORS_MAGIC.to_le_bytes());
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // fs_count
+    out.extend_from_slice(&3u32.to_le_bytes()); // hs_count
+    out.extend_from_slice(&body);
+    out
+}
+
 /// Build the `FUNCTIONFS_STRINGS` descriptor (`en-US` 0x0409 -> `"ADB Interface\0"`).
 pub fn build_strings_descriptor() -> Vec<u8> {
     let iface_str = b"ADB Interface\0";
@@ -217,27 +240,50 @@ impl UsbFfsManager {
         self.config.base_path.join("ep0").exists()
     }
 
-    /// Write complete USB FunctionFS v2 descriptors (FS/HS/SS/MS-OS) AND `FUNCTIONFS_STRINGS` to `ep0`.
+    /// Write the USB FunctionFS descriptors (v2 FS/HS/SS/MS-OS, falling back to v1 FS/HS like
+    /// AOSP `open_functionfs`) AND `FUNCTIONFS_STRINGS` to `ep0`.
+    ///
+    /// The writes are plain synchronous `write(2)` calls: `tokio::fs::File` acknowledges a write
+    /// as soon as it is buffered and reports the kernel's verdict only on the *next* operation,
+    /// so a rejected v2 blob would surface as a failed strings write and the v1 fallback would
+    /// never run (seen on a 3.4 kernel: endless `EINVAL` and a wedged gadget).
     pub async fn init_ep0(&self) -> std::io::Result<File> {
         let ep0_path = self.config.base_path.join("ep0");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&ep0_path)
-            .await?;
-
-        let desc_buf = build_v2_descriptors();
-        file.write_all(&desc_buf).await?;
-
-        let strings_buf = build_strings_descriptor();
-        file.write_all(&strings_buf).await?;
-        file.flush().await?;
-
+        let path = ep0_path.clone();
+        let (std_file, desc_len, strings_len) =
+            tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+                fn write_once(f: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
+                    use std::io::Write;
+                    let n = f.write(buf)?;
+                    if n != buf.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            format!("short FunctionFS ep0 write ({n} of {})", buf.len()),
+                        ));
+                    }
+                    Ok(())
+                }
+                let mut desc = build_v2_descriptors();
+                if let Err(e) = write_once(&mut f, &desc) {
+                    tracing::warn!(
+                        "FunctionFS v2 descriptors rejected ({e}); switching to v1 format"
+                    );
+                    desc = build_v1_descriptors();
+                    write_once(&mut f, &desc)?;
+                }
+                let strings = build_strings_descriptor();
+                write_once(&mut f, &strings)?;
+                Ok((f, desc.len(), strings.len()))
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        let file = File::from_std(std_file);
         info!(
             ?ep0_path,
-            desc_bytes = desc_buf.len(),
-            strings_bytes = strings_buf.len(),
-            "USB FunctionFS ep0 v2 descriptors + strings initialized"
+            desc_bytes = desc_len,
+            strings_bytes = strings_len,
+            "USB FunctionFS ep0 descriptors + strings initialized"
         );
         // AOSP `open_functionfs`: "Signal only when writing the descriptors to ffs" — init's
         // `init.usb.configfs.rc` (and recovery's init.rc) bind the UDC on this property.
@@ -289,5 +335,19 @@ impl UsbFfsManager {
             .open(self.config.base_path.join("ep2"))?;
         debug!(base = ?self.config.base_path, "opened USB FunctionFS ep1/ep2 bulk endpoints");
         Ok(adb_transport::from_ffs_endpoints(ep1, ep2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_descriptor_layout_matches_aosp() {
+        let d = build_v1_descriptors();
+        assert_eq!(d.len(), 16 + 2 * (9 + 7 + 7));
+        assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), FUNCTIONFS_DESCRIPTORS_MAGIC);
+        assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize, d.len());
+        assert_eq!(&d[8..16], &[3, 0, 0, 0, 3, 0, 0, 0]);
     }
 }

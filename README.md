@@ -54,6 +54,7 @@ A modular, **zero-C-dependency** Rust workspace reimplementing the full upstream
 3. **Interactive PTY Shell & Full Socket Endpoints**
    - Full Unix PTY (`/dev/ptmx`, `setsid`, `TIOCSCTTY`, `TIOCSWINSZ`) + host raw `termios` + `SIGWINCH` resize + `CloseStdin` + `~.` escape + `killpg` orphan reaping on `CLSE`.
    - Full forward/reverse endpoints: `tcp:<port>[:<host>]`, `localabstract:<name>`, `localreserved:<name>`, `localfilesystem:<path>`, `vsock:<cid>:<port>`, `dev:<path>`, `dev-raw:<path>`.
+   - Android 17 parity: the device rejects local-CID vsock peers (`--allow-local-vsock` for local testing) and only allows vsock port 5555 for CIDs other than 2. See `docs/aosp17_port.md` (backward-compatibility notes).
 
 4. **O(1)-RAM Streaming Sync v1/v2 & Incremental Install v4**
    - Pure-Rust streaming **Zstandard (`mzstd`)**, **LZ4 (`lz4_flex`)**, and **Brotli (`brotli`)** across `SND2`/`RCV2` with decompression-bomb protection, atomic `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, symlink preservation (`S_IFLNK`), `DRY_RUN`, recursive directories, `--sync`, `-a`, and `radb sync`.

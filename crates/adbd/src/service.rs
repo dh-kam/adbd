@@ -1005,6 +1005,27 @@ fn smartsocket_fail(msg: &str) -> Vec<u8> {
     format!("FAIL{:04x}{m}", m.len()).into_bytes()
 }
 
+/// Upper bound of one relay read (one `WRTE` payload) in [`spawn_device_io_pump`].
+const PUMP_MAX_READ: usize = 1024 * 1024;
+
+/// Best-effort `SO_SNDBUF`/`SO_RCVBUF` enlargement of an in-process service socketpair so a
+/// service (e.g. sync RECV) can run ahead while the previous `WRTE` awaits its `OKAY`.
+pub fn enlarge_socket_buffers(fd: &impl std::os::fd::AsRawFd, bytes: usize) {
+    let v = bytes as libc::c_int;
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: setsockopt(2) with a valid int option on a socket we own.
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&v as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 pub async fn spawn_device_io_pump<S>(io: S, stream: DeviceStream)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1025,16 +1046,31 @@ where
     // Outbound from IO Reader -> Host (flow-controlled via DeviceStream!)
     let read_w = stream_w.clone_writer();
     let mut read_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 128 * 1024];
+        // Without `delayed_ack` only one WRTE per stream is in flight, so throughput is
+        // (payload per WRTE) / RTT: fill WRTEs up to the negotiated max payload with whatever the
+        // service has already produced (never waiting for more), like AOSP's local socket which
+        // reads up to `max_payload` per event. One read per WRTE capped this at ~64-128 KiB and
+        // made `adb pull` over a high-latency link ~4x slower than stock adbd.
+        let cap = read_w.max_payload().clamp(4096, PUMP_MAX_READ);
+        let mut buf = vec![0u8; cap];
         loop {
-            match io_r.read(&mut buf).await {
+            let mut n = match io_r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let data = Bytes::copy_from_slice(&buf[..n]);
-                    if read_w.send(data).await.is_err() {
+                Ok(n) => n,
+            };
+            let mut eof = false;
+            while n < buf.len() {
+                match futures_lite::future::poll_once(io_r.read(&mut buf[n..])).await {
+                    Some(Ok(0)) | Some(Err(_)) => {
+                        eof = true;
                         break;
                     }
+                    Some(Ok(m)) => n += m,
+                    None => break,
                 }
+            }
+            if read_w.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() || eof {
+                break;
             }
         }
     });

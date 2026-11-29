@@ -1198,6 +1198,8 @@ async fn run_daemon_transport(
                             continue;
                         }
                     };
+                    crate::service::enlarge_socket_buffers(&sock_client, 1024 * 1024);
+                    crate::service::enlarge_socket_buffers(&sock_engine, 1024 * 1024);
                     let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
                     tokio::spawn(async move {
                         crate::sync::run_sync_service(sock_engine).await;

@@ -305,6 +305,11 @@ impl DeviceStreamRead {
 }
 
 impl DeviceStreamWrite {
+    /// Negotiated maximum `WRTE` payload of this connection.
+    pub fn max_payload(&self) -> usize {
+        self.ctx.max_payload as usize
+    }
+
     pub fn clone_writer(&self) -> Self {
         Self {
             ctx: self.ctx.clone(),

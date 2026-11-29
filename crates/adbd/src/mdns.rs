@@ -17,7 +17,11 @@ pub const ADB_SECURE_SERVICE_VERSION: &str = "1";
 /// (= `ro.build.version.sdk_full`; older releases only have `ro.build.version.sdk`).
 pub fn adb_txt_record(model: &str) -> Vec<(&'static str, String)> {
     let get = crate::android_os::get_android_property_sync;
-    let name = get("ro.product.model").filter(|m| !m.is_empty()).unwrap_or_else(|| model.to_string());
+    // `model` is the daemon's configured model (`--model`, else `ro.product.model`).
+    let name = Some(model.to_string())
+        .filter(|m| !m.is_empty())
+        .or_else(|| get("ro.product.model"))
+        .unwrap_or_default();
     let api = get("ro.build.version.sdk_full")
         .filter(|v| !v.is_empty())
         .or_else(|| get("ro.build.version.sdk"))
