@@ -135,3 +135,7 @@ cargo test --workspace
 ./target/release/radb bench --mock --latency-count 200 latency
 ./target/release/radb bench --mock all
 ```
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). This project reimplements AOSP adb, which is also Apache-2.0 (© The Android Open Source Project).
