@@ -496,10 +496,21 @@ pub async fn install_multi_package(
     check_success(commit_out?)
 }
 
-/// Incremental Install v4 (`adb install --incremental`) over `abb_exec:package\0install-incremental`.
-///
-/// Passes APK name/size/v4-signature descriptors on the `abb_exec` command line, then runs the
-/// AOSP-compatible block server on the live stream until `SERVING_COMPLETE` + final status.
+/// AOSP `requires_v4_signature`: APKs and `.sdm` (secure dex metadata) need a V4 signature to
+/// be streamed; other files (e.g. `.dm`) are sent whole.
+fn requires_v4_signature(path: &Path) -> bool {
+    let l = path.to_string_lossy().to_ascii_lowercase();
+    l.ends_with(".apk") || l.ends_with(".sdm")
+}
+
+/// Incremental Install v4 (`adb install --incremental`) over `abb_exec:package\0install-incremental`
+/// (Android 17 `incremental::install`):
+/// - files with a valid `<file>.idsig` are streamed block by block (ids `0..n`, descriptor
+///   `<name>:<size>:<id>:<base64 sig>:1`);
+/// - files without one (`.dm`, or an APK/`.sdm` whose signature is missing, which is only
+///   allowed with a warning because `--incremental` was requested explicitly) are "unsigned":
+///   descriptor `<name>:<size>:<id>` and their bytes are written to the stream before serving;
+/// - then the block server runs until `SERVING_COMPLETE` and the PM verdict is printed.
 pub async fn install_incremental(
     client: &HostClient,
     target: &TransportTarget,
@@ -516,10 +527,32 @@ pub async fn install_incremental(
             "incremental install requires Android 11+ (abb_exec)".into(),
         ));
     }
-    let mut files = Vec::with_capacity(apks.len());
-    for apk in apks {
-        files.push(IncrementalFile::load(apk).await?);
+    let mut signed = Vec::new();
+    let mut unsigned = Vec::new();
+    for path in apks {
+        match IncrementalFile::load_optional(path).await? {
+            Some(f) => signed.push(f),
+            None => {
+                if requires_v4_signature(path) {
+                    // CheckPolicy::ALLOW_MISSING_SIGNATURES (explicit --incremental).
+                    eprintln!("V4 signature missing for '{}'.", path.display());
+                }
+                let size = tokio::fs::metadata(path).await.map_err(|e| {
+                    HostError::Other(format!(
+                        "Failed to stat input file '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                unsigned.push((path.clone(), size.len()));
+            }
+        }
     }
+    let base_name = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("base.apk")
+            .to_string()
+    };
 
     let mut args = vec![
         "package".to_string(),
@@ -527,31 +560,45 @@ pub async fn install_incremental(
         "--wait".to_string(),
     ];
     args.extend(opts.to_pm_flags());
-    for (idx, f) in files.iter().enumerate() {
+    for (idx, f) in signed.iter().enumerate() {
         let sig_b64 = base64::engine::general_purpose::STANDARD
             .encode(f.idsig.signature_bytes_without_tree());
-        // Upstream format: <name>:<size>:<file_id>:<base64_sig>
-        args.push(format!("{}:{}:{}:{sig_b64}", f.name, f.size, idx));
+        args.push(format!("{}:{}:{}:{sig_b64}:1", f.name, f.size, idx));
+    }
+    for (i, (path, size)) in unsigned.iter().enumerate() {
+        args.push(format!("{}:{}:{}", base_name(path), size, signed.len() + i));
     }
 
     let service = format!("abb_exec:{}", args.join("\0"));
     let mut stream = client.open_device_service(target, &service).await?;
-    let stats = serve_incremental_blocks(&mut stream, &files, true).await?;
+    // Unsigned files are read by the Package Manager from stdin before streaming starts.
+    if !unsigned.is_empty() {
+        println!("Sending unsigned files...");
+        for (path, _) in &unsigned {
+            let mut f = tokio::fs::File::open(path).await?;
+            tokio::io::copy(&mut f, &mut stream)
+                .await
+                .map_err(|e| HostError::Other(format!("adb: failed to send unsigned files: {e}")))?;
+        }
+        stream.flush().await?;
+    }
+    let stats = serve_incremental_blocks(&mut stream, &signed, true).await?;
 
-    if !stats.completed {
-        let text = stats.device_text.trim().to_string();
+    // Read trailing status text (e.g. "Success\n") after SERVING_COMPLETE.
+    let mut status = stats.device_text.clone();
+    if stats.completed {
+        let mut tail = String::new();
+        let _ = stream.read_to_string(&mut tail).await;
+        status.push_str(&tail);
+    }
+    if !stats.completed && !status.contains("Success") {
+        let text = status.trim().to_string();
         return Err(HostError::Other(if text.is_empty() {
             "Failure [incremental stream closed before SERVING_COMPLETE]".to_string()
         } else {
             text
         }));
     }
-
-    // Read trailing status text (e.g. "Success\n") after SERVING_COMPLETE.
-    let mut status = stats.device_text.clone();
-    let mut tail = String::new();
-    let _ = stream.read_to_string(&mut tail).await;
-    status.push_str(&tail);
     let out = check_success(status)?;
     Ok((out, stats))
 }

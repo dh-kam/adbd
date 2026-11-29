@@ -139,6 +139,7 @@ pub async fn connect_endpoint(dest: &str) -> io::Result<Box<dyn AsyncEndpoint>> 
         let port: u32 = port_s
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid vsock port"))?;
+        check_adb_vsock_cid_port(cid, port)?;
         let stream = connect_vsock(cid, port).await?;
         return Ok(Box::new(stream));
     }
@@ -155,6 +156,23 @@ pub async fn connect_endpoint(dest: &str) -> io::Result<Box<dyn AsyncEndpoint>> 
         io::ErrorKind::Unsupported,
         format!("unsupported endpoint: {dest}"),
     ))
+}
+
+/// Android 17 `check_adb_vsock_cid_port` (device side): outgoing vsock connections may target
+/// any port on the VM host (CID 2) but only the adb port 5555 on any other CID.
+fn check_adb_vsock_cid_port(cid: u32, port: u32) -> io::Result<()> {
+    const VMADDR_CID_HOST: u32 = 2;
+    const DEFAULT_ADB_LOCAL_TRANSPORT_PORT: u32 = 5555;
+    if cid != VMADDR_CID_HOST && port != DEFAULT_ADB_LOCAL_TRANSPORT_PORT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Only port {DEFAULT_ADB_LOCAL_TRANSPORT_PORT} is supported for vsock connections \
+                 to any CID other than {VMADDR_CID_HOST}. Got {cid}:{port}."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns true if `dest` is a socket/device endpoint handled by `connect_endpoint`.
@@ -764,6 +782,14 @@ fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsock_connect_port_restriction_matches_android17() {
+        assert!(check_adb_vsock_cid_port(2, 1234).is_ok());
+        assert!(check_adb_vsock_cid_port(3, 5555).is_ok());
+        let e = check_adb_vsock_cid_port(3, 1234).unwrap_err();
+        assert!(e.to_string().contains("Got 3:1234"), "{e}");
+    }
 
     #[test]
     fn tcp_dest_parsing_strips_brackets() {

@@ -25,6 +25,8 @@ pub const FEATURE_PUSH_SYNC: &str = "push_sync";
 pub const FEATURE_APP_INFO: &str = "app_info";
 pub const FEATURE_DEVICE_TRACKER_PROTO_FORMAT: &str = "devicetracker_proto_format";
 pub const FEATURE_LIBUSB: &str = "libusb";
+/// Android 17: the host server can track and stream mDNS services (`host:track-mdns-services`).
+pub const FEATURE_TRACK_MDNS: &str = "track_mdns";
 
 /// Default features advertised by `radb` host during `CNXN`.
 pub const HOST_FEATURES: &[&str] = &[
@@ -49,6 +51,7 @@ pub const HOST_FEATURES: &[&str] = &[
     FEATURE_OPENSCREEN_MDNS,
     FEATURE_DEVICE_TRACKER_PROTO_FORMAT,
     FEATURE_SERVER_STATUS,
+    FEATURE_TRACK_MDNS,
 ];
 
 /// Compute the intersection `host_features ∩ device_features` (matching upstream `host:features`).

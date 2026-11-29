@@ -11,7 +11,7 @@ use adb_proto::{
 use adb_transport::{PacketReader, PacketWriter, from_tcp_stream, reunite_tcp, upgrade_tcp_to_tls_server};
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::http_proxy::HttpProxyPolicy;
@@ -382,11 +382,16 @@ impl AdbDaemon {
         );
         self.spawn_background_services();
         self.spawn_wireless_debugging_watcher();
-        self.accept_loop(listener, self.tls_acceptor.clone()).await;
+        self.accept_loop(listener, self.tls_acceptor.clone(), None).await;
         Ok(())
     }
 
-    async fn accept_loop(&self, listener: TcpListener, tls_acceptor: Option<TlsServerSetup>) {
+    async fn accept_loop(
+        &self,
+        listener: TcpListener,
+        tls_acceptor: Option<TlsServerSetup>,
+        kick: Option<watch::Receiver<bool>>,
+    ) {
         loop {
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(v) => v,
@@ -400,19 +405,25 @@ impl AdbDaemon {
             };
             let _ = stream.set_nodelay(true);
             debug!("accepted host connection from {peer_addr}");
-            self.spawn_stream_session(stream, tls_acceptor.clone());
+            self.spawn_stream_session(stream, tls_acceptor.clone(), kick.clone());
         }
     }
 
-    /// AOSP adbd also listens on `vsock:<port>` (VMs / Cuttlefish).
-    pub async fn serve_vsock(&self, port: u32) -> Result<(), std::io::Error> {
+    /// AOSP adbd also listens on `vsock:<port>` (VMs / Cuttlefish). Like Android 17 adbd
+    /// (`adbd_restrict_vsock_local_cid`), connections from processes on this machine are rejected
+    /// so arbitrary local apps cannot reach adbd over vsock; `allow_local` lifts that for tests.
+    pub async fn serve_vsock(&self, port: u32, allow_local: bool) -> Result<(), std::io::Error> {
         let listener = adb_transport::vsock::VsockListener::bind(port)?;
         info!(port, "adbd listening on vsock");
         loop {
             match listener.accept().await {
-                Ok((stream, cid)) => {
-                    debug!(cid, "accepted vsock host connection");
-                    self.spawn_stream_session(stream, None);
+                Ok((stream, who)) => {
+                    if who.is_local() && !allow_local {
+                        debug!(?who, "adbd restricts vsock connection from local");
+                        continue;
+                    }
+                    debug!(cid = who.peer_cid, "accepted vsock host connection");
+                    self.spawn_stream_session(stream, None, None);
                 }
                 Err(e) => {
                     warn!("adbd vsock accept error: {e}");
@@ -422,20 +433,28 @@ impl AdbDaemon {
         }
     }
 
-    fn spawn_stream_session(&self, stream: tokio::net::TcpStream, tls: Option<TlsServerSetup>) {
+    /// `kick`: when it flips to `true` the session's socket is shut down (AOSP
+    /// `kick_all_tcp_tls_transports`), which ends it through the normal disconnect path.
+    fn spawn_stream_session(
+        &self,
+        stream: tokio::net::TcpStream,
+        tls: Option<TlsServerSetup>,
+        kick: Option<watch::Receiver<bool>>,
+    ) {
         let c = Arc::new(self.config.clone());
         let reg = self.jdwp_registry.clone();
         let areg = self.app_registry.clone();
         let keys = self.authorized_keys.clone();
         let srv = self.auth_server.clone();
         // AOSP names device-side socket transports `host-<fd>`.
-        let serial = {
+        let raw_fd = {
             use std::os::fd::AsRawFd;
-            format!("host-{}", stream.as_raw_fd())
+            stream.as_raw_fd()
         };
+        let serial = format!("host-{raw_fd}");
         tokio::spawn(async move {
             let (tcp_r, tcp_w) = from_tcp_stream(stream);
-            if let Err(e) = run_daemon_transport(
+            let session = run_daemon_transport(
                 serial,
                 PacketReader::Tcp(tcp_r),
                 PacketWriter::Tcp(tcp_w),
@@ -445,79 +464,77 @@ impl AdbDaemon {
                 keys,
                 tls,
                 srv,
-            )
-            .await
-            {
+            );
+            let result = match kick {
+                None => session.await,
+                Some(mut kick) => {
+                    tokio::pin!(session);
+                    tokio::select! {
+                        r = &mut session => r,
+                        _ = async { kick.wait_for(|k| *k).await.is_ok() } => {
+                            // The session future still owns the socket, so `raw_fd` is valid here.
+                            // SAFETY: shutdown(2) on a descriptor we (indirectly) own.
+                            unsafe { libc::shutdown(raw_fd, libc::SHUT_RDWR) };
+                            session.await
+                        }
+                    }
+                }
+            };
+            if let Err(e) = result {
                 debug!("daemon connection ended: {e}");
             }
         });
     }
 
-    /// AOSP `adbd_wifi_init`: when the framework turns on Wireless debugging
-    /// (`persist.adb.tls_server.enable=1`), start a TLS-only server on a random port and report it
-    /// via `service.adb.tls.port` (cleared again when the setting is turned off). Pairing itself
-    /// runs in `system_server`, which persists paired keys to `adb_keys`.
+    /// AOSP `adbd_wifi_init` / `enable_wifi_debugging` / `disable_wifi_debugging` (Android 17).
+    ///
+    /// Wireless debugging is started/stopped either by the framework's `adbd_auth` lifecycle
+    /// messages (`W1`/`W0`, Android 17 "use_tls_lifecycle") or, on older frameworks, by the
+    /// `persist.adb.tls_server.enable` property. A TLS-only server is started on a random port;
+    /// the port and the `_adb-tls-connect._tcp` mDNS service go through the same channel the
+    /// request came from: `TP` + `RS`/`US` over `adbd_auth` for lifecycle requests, the
+    /// `service.adb.tls.port` property + adbd's own mDNS advertiser otherwise. Stopping kicks every
+    /// wireless TLS session. Pairing itself runs in `system_server`.
     fn spawn_wireless_debugging_watcher(&self) {
         // Only under Android init (framework IPC present), like AOSP `adbd_wifi_init`.
-        if self.auth_server.is_none() {
+        let Some(auth) = self.auth_server.clone() else {
             return;
-        }
+        };
         if !crate::android_os::is_android() {
             return;
         }
         let me = self.clone_for_tasks();
         tokio::spawn(async move {
-            let mut server: Option<tokio::task::JoinHandle<()>> = None;
+            let mut lifecycle = auth.subscribe_wifi_lifecycle();
+            let mut wifi = WifiDebugging::default();
+            // Like AOSP's toggle observer, react to property *changes* (starting from "off").
+            let mut prop_enabled = false;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
-                let enabled = crate::android_os::get_android_property("persist.adb.tls_server.enable")
-                    .await
-                    .and_then(|v| crate::android_os::parse_bool_property(&v))
-                    .unwrap_or(false);
-                match (enabled, server.is_some()) {
-                    (true, false) => {
-                        let mut cfg = me.config.clone();
-                        cfg.auth_required = true;
-                        let started = async {
-                            let acceptor = TlsServerSetup::new(&cfg, &me.authorized_keys)?;
-                            let listener = match TcpListener::bind("[::]:0").await {
-                                Ok(l) => l,
-                                Err(_) => TcpListener::bind("0.0.0.0:0").await?,
-                            };
-                            Ok::<_, std::io::Error>((acceptor, listener))
-                        }
-                        .await;
-                        match started {
-                            Ok((acceptor, listener)) => {
-                                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-                                info!(port, "wireless debugging TLS server started");
-                                let m2 = me.clone_for_tasks();
-                                server = Some(tokio::spawn(async move {
-                                    m2.accept_loop(listener, Some(acceptor)).await;
-                                }));
-                                // AOSP `adbd_wifi`: the framework reads the port from
-                                // `service.adb.tls.port` (this framework rejects a `TP` message).
-                                if let Err(e) = crate::property::set_property(
-                                    "service.adb.tls.port",
-                                    &port.to_string(),
-                                )
+                tokio::select! {
+                    req = lifecycle.recv() => match req {
+                        Ok(true) => wifi.enable(&me, &auth, true).await,
+                        Ok(false) => wifi.disable(&auth).await,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                    _ = tick.tick() => {
+                        let enabled =
+                            crate::android_os::get_android_property("persist.adb.tls_server.enable")
                                 .await
-                                {
-                                    warn!("failed to publish service.adb.tls.port: {e}");
-                                }
+                                .and_then(|v| crate::android_os::parse_bool_property(&v))
+                                .unwrap_or(false);
+                        if enabled != prop_enabled {
+                            prop_enabled = enabled;
+                            info!(enabled, "persist.adb.tls_server.enable changed");
+                            if enabled {
+                                wifi.enable(&me, &auth, false).await;
+                            } else {
+                                wifi.disable(&auth).await;
                             }
-                            Err(e) => warn!("failed to start wireless debugging server: {e}"),
                         }
                     }
-                    (false, true) => {
-                        if let Some(h) = server.take() {
-                            h.abort();
-                        }
-                        let _ = crate::property::set_property("service.adb.tls.port", "").await;
-                        info!("wireless debugging TLS server stopped");
-                    }
-                    _ => {}
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     }
@@ -1063,7 +1080,7 @@ async fn run_daemon_transport(
     }
     if let (Some(srv), Some(line)) = (&auth_server, &session_key_line) {
         if authenticated_via_mtls {
-            srv.notify_tls_connected(line).await;
+            srv.notify_tls_connected(crate::android_auth::AdbTransportType::Wifi, line).await;
         } else {
             srv.notify_connected(line).await;
         }
@@ -1104,7 +1121,12 @@ async fn run_daemon_transport(
                     continue;
                 }
                 let dest = pkt.open_destination();
-                debug!(peer_id, service = %dest, "OPEN");
+                if crate::android_os::is_android() {
+                    // Android 17 adbd logs every service request (`daemon_service_to_fd`).
+                    info!("adbd service requested '{dest}'");
+                } else {
+                    debug!(peer_id, service = %dest, "OPEN");
+                }
                 let local_id = loop {
                     let id = next_id.fetch_add(1, Ordering::Relaxed);
                     if id != 0 && !ctx.streams.lock().await.contains_key(&id) {
@@ -1527,7 +1549,7 @@ async fn run_daemon_transport(
     scheduler.close();
     if let (Some(srv), Some(line)) = (&auth_server, &session_key_line) {
         if authenticated_via_mtls {
-            srv.notify_tls_disconnected(line).await;
+            srv.notify_tls_disconnected(crate::android_auth::AdbTransportType::Wifi, line).await;
         } else {
             srv.notify_disconnected(line).await;
         }
@@ -1661,5 +1683,125 @@ mod usb_link_tests {
             .await
             .expect("link must stop on cancel")
             .unwrap();
+    }
+}
+
+/// Running wireless-debugging TLS server (AOSP `sTlsServer`).
+struct WifiServer {
+    port: u16,
+    accept_task: tokio::task::JoinHandle<()>,
+    kick: watch::Sender<bool>,
+    /// The request came over `adbd_auth` (`W1`): port/mDNS go through the framework.
+    via_framework: bool,
+    instance: String,
+    mdns: Option<crate::mdns::MdnsAdvertiser>,
+}
+
+#[derive(Default)]
+struct WifiDebugging {
+    server: Option<WifiServer>,
+}
+
+impl WifiDebugging {
+    async fn publish_port(auth: &crate::android_auth::AdbdAuthServer, via_framework: bool, port: u16) {
+        if via_framework {
+            info!(port, "sending TLS port to framework via adbd_auth");
+            auth.notify_tls_port(port).await;
+        } else if let Err(e) =
+            crate::property::set_property("service.adb.tls.port", &port.to_string()).await
+        {
+            warn!("failed to publish service.adb.tls.port: {e}");
+        }
+    }
+
+    async fn enable(
+        &mut self,
+        daemon: &AdbDaemon,
+        auth: &crate::android_auth::AdbdAuthServer,
+        via_framework: bool,
+    ) {
+        if let Some(srv) = &self.server {
+            // Already up: a no-op, but the framework may still expect the port (AOSP 1cf873a3).
+            info!(port = srv.port, "enable_wifi_debugging noop, still sending port");
+            Self::publish_port(auth, via_framework, srv.port).await;
+            return;
+        }
+        let mut cfg = daemon.config.clone();
+        cfg.auth_required = true;
+        let started = async {
+            let acceptor = TlsServerSetup::new(&cfg, &daemon.authorized_keys)?;
+            let listener = match TcpListener::bind("[::]:0").await {
+                Ok(l) => l,
+                Err(_) => TcpListener::bind("0.0.0.0:0").await?,
+            };
+            Ok::<_, std::io::Error>((acceptor, listener))
+        }
+        .await;
+        let (acceptor, listener) = match started {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("failed to start wireless debugging server: {e}");
+                return;
+            }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (kick, kick_rx) = watch::channel(false);
+        let m2 = daemon.clone_for_tasks();
+        let accept_task = tokio::spawn(async move {
+            m2.accept_loop(listener, Some(acceptor), Some(kick_rx)).await;
+        });
+        // Start the mDNS connect service for discovery (AOSP `register_adb_tls_service`).
+        let instance = crate::mdns::read_device_guid();
+        let mut mdns = None;
+        if via_framework {
+            if let Err(e) = auth
+                .register_service(&instance, crate::mdns::ADB_SERVICE_TLS, port)
+                .await
+            {
+                warn!("unable to register TLS mDNS service with framework: {e}");
+            }
+        } else {
+            match crate::mdns::MdnsAdvertiser::new() {
+                Ok(mut adv) => {
+                    let txt = crate::mdns::adb_txt_record(&daemon.config.product_model);
+                    let props: Vec<(&str, &str)> =
+                        txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                    if let Err(e) =
+                        adv.advertise(crate::mdns::MDNS_ADB_TLS_CONNECT, &instance, port, &props)
+                    {
+                        warn!("TLS mDNS advertise failed: {e}");
+                    }
+                    mdns = Some(adv);
+                }
+                Err(e) => warn!("mDNS advertising unavailable: {e}"),
+            }
+        }
+        info!(port, via_framework, "adb wifi started");
+        Self::publish_port(auth, via_framework, port).await;
+        self.server = Some(WifiServer {
+            port,
+            accept_task,
+            kick,
+            via_framework,
+            instance,
+            mdns,
+        });
+    }
+
+    async fn disable(&mut self, auth: &crate::android_auth::AdbdAuthServer) {
+        let Some(srv) = self.server.take() else {
+            return;
+        };
+        srv.accept_task.abort();
+        if srv.via_framework {
+            let _ = auth
+                .unregister_service(&srv.instance, crate::mdns::ADB_SERVICE_TLS)
+                .await;
+        }
+        drop(srv.mdns);
+        // AOSP `kick_all_tcp_tls_transports`.
+        let _ = srv.kick.send(true);
+        info!("adb wifi stopped");
+        Self::publish_port(auth, srv.via_framework, 0).await;
     }
 }

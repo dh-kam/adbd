@@ -87,6 +87,15 @@ impl HostClient {
         Ok(read_protocol_string(&mut s).await?)
     }
 
+    /// Open a streaming host service (e.g. `host:track-mdns-services`): returns the socket after
+    /// the server's `OKAY`.
+    pub async fn open_host_service(&self, request: &str) -> Result<TcpStream> {
+        let mut s = self.connect(true).await?;
+        write_protocol_string(&mut s, request).await?;
+        read_status(&mut s).await?;
+        Ok(s)
+    }
+
     /// Execute `host:kill` without auto-starting a server.
     pub async fn kill_server(&self) -> Result<()> {
         let Ok(mut s) = self.connect(false).await else {
@@ -288,16 +297,32 @@ impl HostClient {
     /// AOSP `adb_root`: run `root:`/`unroot:`, print nothing here, and when adbd answers
     /// "restarting ..." wait for that transport to go away (`wait-for-disconnect`), so that
     /// `adb root && adb shell ...` never races against the old adbd.
+    /// AOSP `adb_root` (Android 17): remember the current state (`device`, `recovery`, ...),
+    /// and when adbd restarts wait for the transport to go away and then for the device to come
+    /// back in that same state (12 s), unless a transport id was requested.
     async fn root_like(&self, target: &TransportTarget, service: &str) -> Result<String> {
+        let state = self
+            .host_query(&format!("{}get-state", host_prefix(target)))
+            .await
+            .map_err(|e| HostError::Other(format!("get-state error: {e}")))?
+            .trim()
+            .to_string();
         let (mut s, tid) = self.open_device_service_tport(target, service).await?;
         let mut out = String::new();
         s.read_to_string(&mut out).await?;
-        if out.contains("restarting") {
+        if out.is_empty() || out.contains("restarting") {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 self.wait_for(&TransportTarget::TransportId(tid), "any", "disconnect"),
             )
             .await;
+            if !matches!(target, TransportTarget::TransportId(_)) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    self.wait_for(target, "any", &state),
+                )
+                .await;
+            }
         }
         Ok(out)
     }

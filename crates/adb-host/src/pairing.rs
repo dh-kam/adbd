@@ -85,7 +85,7 @@ pub async fn pair_device(
 }
 
 /// `~/.android/adb_known_hosts.pb` (AOSP `adb.proto.AdbKnownHosts`).
-fn known_hosts_path() -> Option<std::path::PathBuf> {
+pub fn known_hosts_path() -> Option<std::path::PathBuf> {
     adb_proto::auth::default_adbkey_path()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("adb_known_hosts.pb")))
@@ -155,6 +155,11 @@ fn prost_len(mut n: usize) -> Vec<u8> {
         }
         v.push(b | 0x80);
     }
+}
+
+/// Raw `adb_known_hosts.pb` contents (empty if missing), for `host:list-mdns-known-hosts`.
+pub fn known_hosts_file_bytes() -> Vec<u8> {
+    known_hosts_path().and_then(|p| std::fs::read(p).ok()).unwrap_or_default()
 }
 
 /// Paired device GUIDs (AOSP `adb_wifi_is_known_host`).

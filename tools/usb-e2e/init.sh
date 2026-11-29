@@ -35,8 +35,10 @@ if [ "$MODE" = net ]; then
   ip link set lo multicast on
   ok() { if "$@"; then echo "NET OK $NAME"; else echo "NET FAIL $NAME"; fi; }
   echo "================ net scenarios (radb)"
-  # A13: AOSP vsock transport (VMADDR_CID_LOCAL=1 via vsock_loopback).
-  NO_COLOR=1 adbd -a 127.0.0.1 -p 5601 --vsock > /tmp/vsock.log 2>&1 &
+  # A13: AOSP vsock transport (VMADDR_CID_LOCAL=1 via vsock_loopback). Android 17 adbd rejects
+  # local-CID vsock peers, so the positive path needs the test-only --allow-local-vsock.
+  NO_COLOR=1 adbd -a 127.0.0.1 -p 5601 --vsock --allow-local-vsock > /tmp/vsock.log 2>&1 &
+  NO_COLOR=1 adbd -a 127.0.0.1 -p 5603 --vsock > /tmp/vsock-strict.log 2>&1 &
   # H15: emulators running BEFORE the server starts (one in range, one outside 5555..5585).
   NO_COLOR=1 adbd -a 127.0.0.1 -p 5557 > /tmp/emu.log 2>&1 &
   EMU=$!
@@ -47,6 +49,8 @@ if [ "$MODE" = net ]; then
   NAME=vsock-shell ok sh -c '[ "$(radb -s vsock:1:5601 shell echo via-vsock)" = via-vsock ]'
   radb -s vsock:1:5601 push /tmp/r1m /tmp/v1m >/dev/null && radb -s vsock:1:5601 pull /tmp/v1m /tmp/v1m.back >/dev/null
   NAME=vsock-integrity ok cmp /tmp/r1m /tmp/v1m.back
+  radb connect vsock:1:5603 >/dev/null 2>&1
+  NAME=vsock-local-rejected ok sh -c '! timeout 10 radb -s vsock:1:5603 shell true 2>/dev/null'
   radb devices -l
   NAME=emulator-scan ok sh -c 'radb devices | grep -q "^emulator-5556"'
   NAME=emulator-range ok sh -c '! radb devices | grep -q "^emulator-5590"'

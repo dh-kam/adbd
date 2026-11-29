@@ -280,6 +280,33 @@ fn message(tag: &[u8; 2], body: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `AdbTransportType` (`adbd_auth.h`, in sync with the framework's `AdbTransportType.aidl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AdbTransportType {
+    Usb = 0,
+    Wifi = 1,
+    Vsock = 2,
+}
+
+fn tls_device_message(tag: &[u8; 2], transport: AdbTransportType, pubkey: &str) -> Vec<u8> {
+    let key = pubkey.trim_end_matches('\0').as_bytes();
+    let mut body = Vec::with_capacity(1 + key.len());
+    body.push(transport as u8);
+    body.extend_from_slice(key);
+    message(tag, &body)
+}
+
+/// A `u8`-length-prefixed string (`ADBD_AUTH_REGISTER_BAD_NAME` when longer than 255 bytes).
+fn u8_string(s: &str) -> io::Result<Vec<u8>> {
+    let len = u8::try_from(s.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mDNS name too long (>255)"))?;
+    let mut v = Vec::with_capacity(1 + s.len());
+    v.push(len);
+    v.extend_from_slice(s.as_bytes());
+    Ok(v)
+}
+
 // ---------------------------------------------------------------------------------------------
 // AdbdAuthServer
 // ---------------------------------------------------------------------------------------------
@@ -309,6 +336,8 @@ struct Inner {
     /// Serialises framework sends (dispatch + notifications).
     send_lock: tokio::sync::Mutex<()>,
     revocations: broadcast::Sender<String>,
+    /// Android 17 `adbd_auth` v2+ wifi lifecycle (`W1` start / `W0` stop) requests.
+    wifi_lifecycle: broadcast::Sender<bool>,
     connected_tx: watch::Sender<bool>,
     /// Socket file we created ourselves (removed on drop); `None` for init-provided sockets.
     owned_path: Option<PathBuf>,
@@ -455,6 +484,12 @@ impl Inner {
                 info!("adbd_auth KL: adb_keys changed");
             }
             b"ST" => debug!("adbd_auth framework status message (ignored)"),
+            // Android 17 (adbd_auth v2): the framework asks adbd to start / stop ADB Wifi.
+            b"W1" | b"W0" => {
+                let start = tag == b"W1";
+                info!(start, "adbd_auth framework wifi lifecycle request");
+                let _ = self.wifi_lifecycle.send(start);
+            }
             _ => warn!(
                 tag = %String::from_utf8_lossy(tag),
                 len = msg.len(),
@@ -542,12 +577,14 @@ impl AdbdAuthServer {
             }
         };
         let (revocations, _) = broadcast::channel(16);
+        let (wifi_lifecycle, _) = broadcast::channel(16);
         let (connected_tx, _) = watch::channel(false);
         let inner = Arc::new(Inner {
             authorized_keys,
             state: std::sync::Mutex::new(State::default()),
             send_lock: tokio::sync::Mutex::new(()),
             revocations,
+            wifi_lifecycle,
             connected_tx,
             owned_path,
         });
@@ -631,16 +668,37 @@ impl AdbdAuthServer {
             .await;
     }
 
-    /// `WE<pubkey>`: TLS host connected.
-    pub async fn notify_tls_connected(&self, pubkey: &str) {
-        self.send_best_effort(message(b"WE", pubkey.trim_end_matches('\0').as_bytes()))
-            .await;
+    /// `WE<type:u8><pubkey>`: TLS host connected (`adbd_auth_tls_device_connected`).
+    pub async fn notify_tls_connected(&self, transport: AdbTransportType, pubkey: &str) {
+        self.send_best_effort(tls_device_message(b"WE", transport, pubkey)).await;
     }
 
-    /// `WF<pubkey>`: TLS host disconnected.
-    pub async fn notify_tls_disconnected(&self, pubkey: &str) {
-        self.send_best_effort(message(b"WF", pubkey.trim_end_matches('\0').as_bytes()))
-            .await;
+    /// `WF<type:u8><pubkey>`: TLS host disconnected (`adbd_auth_tls_device_disconnected`).
+    pub async fn notify_tls_disconnected(&self, transport: AdbTransportType, pubkey: &str) {
+        self.send_best_effort(tls_device_message(b"WF", transport, pubkey)).await;
+    }
+
+    /// `RS<u8 len><instance><u8 len><service type><u16 LE port>`: ask the framework (NsdManager)
+    /// to advertise an mDNS service (Android 17 `adbd_auth_register_service`).
+    pub async fn register_service(&self, instance: &str, service_type: &str, port: u16) -> io::Result<()> {
+        let mut body = u8_string(instance)?;
+        body.extend(u8_string(service_type)?);
+        body.extend_from_slice(&port.to_le_bytes());
+        self.send_best_effort(message(b"RS", &body)).await;
+        Ok(())
+    }
+
+    /// `US<u8 len><instance><u8 len><service type>` (Android 17 `adbd_auth_unregister_service`).
+    pub async fn unregister_service(&self, instance: &str, service_type: &str) -> io::Result<()> {
+        let mut body = u8_string(instance)?;
+        body.extend(u8_string(service_type)?);
+        self.send_best_effort(message(b"US", &body)).await;
+        Ok(())
+    }
+
+    /// Framework wifi lifecycle requests: `true` = `W1` (start ADB Wifi), `false` = `W0` (stop).
+    pub fn subscribe_wifi_lifecycle(&self) -> broadcast::Receiver<bool> {
+        self.inner.wifi_lifecycle.subscribe()
     }
 
     /// `TP<u16 LE>`: TLS server port.
@@ -840,5 +898,33 @@ mod tests {
         server.notify_disconnected("pkX").await;
         assert_eq!(client2.recv().await.unwrap(), b"DCpkX");
         drop(client);
+    }
+
+    /// Android 17 `adbd_auth` v3 wire formats (`adbd_auth.cpp` `SendPacket` / framework
+    /// `AdbDebuggingManager` + `AdbdMessage` parsers).
+    #[tokio::test]
+    async fn android17_wire_formats() {
+        let path = temp_sock("v3");
+        let server = AdbdAuthServer::start(&path, Arc::new(RwLock::new(Vec::new()))).unwrap();
+        let mut lifecycle = server.subscribe_wifi_lifecycle();
+        let client = connect_retry(&path, &server).await;
+
+        server.notify_tls_connected(AdbTransportType::Wifi, "QAAAkey\0").await;
+        assert_eq!(client.recv().await.unwrap(), b"WE\x01QAAAkey");
+        server.notify_tls_disconnected(AdbTransportType::Wifi, "QAAAkey").await;
+        assert_eq!(client.recv().await.unwrap(), b"WF\x01QAAAkey");
+
+        server.register_service("adb-X-abc", "_adb-tls-connect._tcp", 0x1234).await.unwrap();
+        let mut want = b"RS\x09adb-X-abc\x15_adb-tls-connect._tcp".to_vec();
+        want.extend_from_slice(&[0x34, 0x12]);
+        assert_eq!(client.recv().await.unwrap(), want);
+        server.unregister_service("adb-X-abc", "_adb-tls-connect._tcp").await.unwrap();
+        assert_eq!(client.recv().await.unwrap(), b"US\x09adb-X-abc\x15_adb-tls-connect._tcp");
+        assert!(server.register_service(&"x".repeat(256), "_adb._tcp", 1).await.is_err());
+
+        client.send(b"W1").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), lifecycle.recv()).await.unwrap().unwrap());
+        client.send(b"W0").await.unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(5), lifecycle.recv()).await.unwrap().unwrap());
     }
 }

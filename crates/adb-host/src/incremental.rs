@@ -215,7 +215,56 @@ pub struct IncrementalFile {
     pub idsig: IdsigV4,
 }
 
+/// AOSP `kMaxSignatureSize` (`incrementalfs.h`).
+pub const MAX_SIGNATURE_SIZE: usize = 8096;
+
+/// AOSP `verity_tree_size_for_file`: size of the SHA-256 Merkle tree for a file.
+pub fn verity_tree_size_for_file(file_size: u64) -> u64 {
+    if file_size == 0 {
+        return 0;
+    }
+    let hash_per_block = (INCFS_BLOCK_SIZE / 32) as u64;
+    let mut hash_block_count = 1 + (file_size - 1) / INCFS_BLOCK_SIZE as u64;
+    let mut total = 0u64;
+    while hash_block_count > 1 {
+        hash_block_count = hash_block_count.div_ceil(hash_per_block);
+        total += hash_block_count;
+    }
+    total * INCFS_BLOCK_SIZE as u64
+}
+
 impl IncrementalFile {
+    /// Android 17 `build_database`: load `<file>.idsig` if present (`Ok(None)` when there is no
+    /// signature file) and validate it (`validate_signature`).
+    pub async fn load_optional(path: &Path) -> Result<Option<Self>> {
+        let idsig_path = PathBuf::from(format!("{}.idsig", path.display()));
+        match tokio::fs::metadata(&idsig_path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(HostError::Other(format!(
+                    "Failed to open signature file '{}': {e}",
+                    idsig_path.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+        let f = Self::load(path).await?;
+        let sig_len = f.idsig.signature_bytes_without_tree().len();
+        if sig_len > MAX_SIGNATURE_SIZE {
+            return Err(HostError::Other(format!(
+                "Signature is too long: {sig_len}. Max allowed is {MAX_SIGNATURE_SIZE}"
+            )));
+        }
+        let expected = verity_tree_size_for_file(f.size);
+        if f.idsig.merkle_tree.len() as u64 != expected {
+            return Err(HostError::Other(format!(
+                "Verity tree size mismatch [was {}, expected {expected}]",
+                f.idsig.merkle_tree.len()
+            )));
+        }
+        Ok(Some(f))
+    }
+
     /// Load an APK path and its companion `<apk>.idsig` file.
     pub async fn load(apk_path: &Path) -> Result<Self> {
         let meta = tokio::fs::metadata(apk_path).await?;

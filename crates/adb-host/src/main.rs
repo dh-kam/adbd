@@ -64,9 +64,52 @@ struct Cli {
     command: Commands,
 }
 
+/// AOSP `error_exit`: `adb: <message>` on stderr, exit status 1.
+fn usage_error(msg: &str) -> ! {
+    eprintln!("adb: {msg}");
+    std::process::exit(1)
+}
+
+/// Copy `<hex4 length><payload>` frames from a host service to stdout: raw bytes for
+/// `--proto-binary` (AOSP `adb_connect_command`), `render(payload)` per frame otherwise
+/// (AOSP `ProtoBinaryToText`).
+async fn stream_proto_frames(
+    s: &mut tokio::net::TcpStream,
+    binary: bool,
+    render: impl Fn(&[u8]) -> String,
+) {
+    use std::io::Write;
+    use tokio::io::AsyncReadExt;
+    let mut out = std::io::stdout();
+    loop {
+        let mut len_hex = [0u8; 4];
+        if s.read_exact(&mut len_hex).await.is_err() {
+            break;
+        }
+        let Some(len) = std::str::from_utf8(&len_hex)
+            .ok()
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+        else {
+            break;
+        };
+        let mut payload = vec![0u8; len];
+        if s.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        let ok = if binary {
+            out.write_all(&len_hex).and_then(|_| out.write_all(&payload))
+        } else {
+            out.write_all(render(&payload).as_bytes())
+        };
+        if ok.and_then(|_| out.flush()).is_err() {
+            break;
+        }
+    }
+}
+
 /// Package Manager pass-through flags accepted by upstream `adb install*` (Android Studio / AGP).
 /// AOSP `install_app` / `install_multiple_app` argument handling: trailing package files
-/// (`.apk`, `.apex`, `.dm`, `.fsv_sig`, and for install-multi-package any path) are the inputs,
+/// (`.apk`, `.apex`, `.dm`, `.sdm`, `.fsv_sig`, and for install-multi-package any path) are the inputs,
 /// adb's own transport flags are consumed, EVERYTHING else goes to the Package Manager in order.
 fn parse_install_args(
     args: &[String],
@@ -74,7 +117,11 @@ fn parse_install_args(
 ) -> adb_host::Result<(adb_host::install::InstallOptions, Vec<PathBuf>)> {
     let is_pkg_file = |a: &str| {
         let l = a.to_ascii_lowercase();
-        l.ends_with(".apk") || l.ends_with(".apex") || l.ends_with(".dm") || l.ends_with(".fsv_sig")
+        l.ends_with(".apk")
+            || l.ends_with(".apex")
+            || l.ends_with(".dm")
+            || l.ends_with(".sdm")
+            || l.ends_with(".fsv_sig")
     };
     let mut first_file = args.len();
     while first_file > 0 && is_pkg_file(&args[first_file - 1]) {
@@ -343,10 +390,14 @@ enum Commands {
         code: Option<String>,
     },
 
-    /// mDNS service discovery commands (`check` or `services`)
+    /// mDNS commands: `check`, `services`, `list-known-hosts` / `track-services`
+    /// (`--proto-text` | `--proto-binary`)
     Mdns {
-        /// Action: `check` or `services`
+        /// Action: `check`, `services`, `list-known-hosts` or `track-services`
         action: String,
+        /// Output format for `list-known-hosts` / `track-services`
+        #[arg(allow_hyphen_values = true)]
+        format: Option<String>,
     },
 
     /// Run the ADB host server in the foreground (`adb nodaemon server`)
@@ -1170,21 +1221,55 @@ async fn run(
             println!("{out}");
             Ok(())
         }
-        Commands::Mdns { action } => match action.as_str() {
-            "check" => {
+        Commands::Mdns { action, format } => match (action.as_str(), format.as_deref()) {
+            // AOSP `adb_query_command`: prints the answer followed by a newline.
+            ("check", None) => {
                 let out = client.host_query("host:mdns:check").await?;
-                print!("{out}");
+                println!("{out}");
                 Ok(())
             }
-            "services" => {
-                let out = client.host_query("host:mdns:services").await?;
+            ("services", None) => {
                 println!("List of discovered mdns services");
-                print!("{out}");
+                let out = client.host_query("host:mdns:services").await?;
+                println!("{out}");
                 Ok(())
             }
-            other => Err(adb_host::HostError::Other(format!(
-                "unknown mdns subcommand '{other}' (expected 'check' or 'services')"
-            ))),
+            ("check" | "services", Some(_)) => {
+                usage_error(&format!("mdns {action} doesn't take any arguments"))
+            }
+            // Android 17 `ProtoBinaryToText<AdbKnownHosts | MdnsServices>`.
+            ("list-known-hosts" | "track-services", Some(fmt)) => {
+                let (service, header) = if action == "list-known-hosts" {
+                    ("host:list-mdns-known-hosts", "\nKnown mDNS hosts:\n")
+                } else {
+                    ("host:track-mdns-services", "\nServices:\n")
+                };
+                let binary = match fmt {
+                    "--proto-binary" => true,
+                    "--proto-text" => false,
+                    _ => usage_error(&format!("unknown mdns command [{action}] flag '{fmt}'")),
+                };
+                let mut s = client.open_host_service(service).await?;
+                stream_proto_frames(&mut s, binary, |payload| {
+                    use prost::Message;
+                    let text = if action == "list-known-hosts" {
+                        adb_proto::proto::AdbKnownHosts::decode(payload)
+                            .unwrap_or_default()
+                            .to_text_format()
+                    } else {
+                        adb_proto::proto::MdnsServices::decode(payload)
+                            .unwrap_or_default()
+                            .to_text_format()
+                    };
+                    format!("{header}{text}")
+                })
+                .await;
+                Ok(())
+            }
+            ("list-known-hosts" | "track-services", None) => {
+                usage_error(&format!("mdns {action} takes two arguments"))
+            }
+            (other, _) => usage_error(&format!("unknown mdns command [{other}]")),
         },
         Commands::Install { args } => {
             let (opts, files) = parse_install_args(&args, false)?;
@@ -1441,18 +1526,11 @@ async fn run(
                 if len > 0 && s.read_exact(&mut payload).await.is_err() {
                     break;
                 }
-                if let Ok(procs) = adb_proto::proto::AppProcesses::decode(payload.as_slice()) {
-                    for p in procs.process {
-                        println!(
-                            "{}\tdebuggable={}\tprofileable={}\tarch={}\tname={}",
-                            p.pid,
-                            p.debuggable,
-                            p.profileable,
-                            p.architecture,
-                            p.process_name.as_deref().unwrap_or("")
-                        );
-                    }
-                }
+                // Android 17 `ProtoBinaryToText<AppProcesses>("\nProcesses:\n")`.
+                let procs =
+                    adb_proto::proto::AppProcesses::decode(payload.as_slice()).unwrap_or_default();
+                print!("\nProcesses:\n{}", procs.to_text_format());
+                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             Ok(())
         }
@@ -1488,12 +1566,8 @@ async fn run(
             s.read_exact(&mut payload).await?;
             let st = adb_proto::proto::AdbServerStatus::decode(payload.as_slice())
                 .map_err(|e| adb_host::HostError::Other(e.to_string()))?;
-            println!("Version: {}", st.version);
-            println!("Build: {}", st.build);
-            println!("OS: {}", st.os);
-            println!("Executable: {}", st.executable_absolute_path);
-            println!("Burst mode (delayed_ack): {:?}", st.burst_mode);
-            println!("mDNS enabled: {:?}", st.mdns_enabled);
+            // AOSP `AdbServerStateStreamsCallback`: the status as protobuf text format.
+            print!("{}", st.to_text_format());
             Ok(())
         }
         Commands::Rescue { cmd } => match cmd {
@@ -1641,10 +1715,12 @@ async fn run(
                     "ANDROID_PRODUCT_OUT environment variable is not set".into(),
                 )
             })?;
+            // Android 17 also accepts `adb sync /system` etc. (`src == "/" + partition`).
+            let partition = partition.strip_prefix('/').unwrap_or(&partition);
             let partitions: Vec<&str> = if partition == "all" {
                 vec!["system", "vendor", "oem", "data", "odm", "product", "system_ext"]
             } else {
-                vec![partition.as_str()]
+                vec![partition]
             };
             let compression = resolve_cli_compression(compress.as_deref(), false, false, false);
             let opts = adb_host::sync::SyncTransferOptions {

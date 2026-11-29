@@ -101,6 +101,7 @@ fn escape_proto_text_string(s: &str) -> String {
     for b in s.as_bytes() {
         match *b {
             b'"' => out.push_str("\\\""),
+            b'\'' => out.push_str("\\'"),
             b'\\' => out.push_str("\\\\"),
             b'\n' => out.push_str("\\n"),
             b'\r' => out.push_str("\\r"),
@@ -259,6 +260,255 @@ pub struct AppProcesses {
     pub process: Vec<ProcessEntry>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Android 17 additions: `host:track-mdns-services` (`MdnsServices`) and
+// `host:list-mdns-known-hosts` (`adb_known_hosts.proto`).
+// ---------------------------------------------------------------------------------------------
+
+/// Mirrors AOSP `adb.proto.MdnsService` (`adb_host.proto`, Android 17).
+#[derive(Clone, PartialEq, Message)]
+pub struct MdnsService {
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    #[prost(string, tag = "2")]
+    pub service: String,
+    #[prost(string, tag = "3")]
+    pub domain: String,
+    #[prost(string, optional, tag = "4")]
+    pub ipv4: Option<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub ipv6: Vec<String>,
+    #[prost(uint32, tag = "6")]
+    pub port: u32,
+    #[prost(string, optional, tag = "7")]
+    pub product_model: Option<String>,
+    #[prost(string, optional, tag = "8")]
+    pub build_version_sdk_full: Option<String>,
+    #[prost(string, optional, tag = "9")]
+    pub given_name: Option<String>,
+    #[prost(string, optional, tag = "10")]
+    pub serial: Option<String>,
+    #[prost(string, optional, tag = "11")]
+    pub mdns_service_version: Option<String>,
+    #[prost(string, optional, tag = "12")]
+    pub hostname: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceAdbTcp {
+    #[prost(message, optional, tag = "1")]
+    pub service: Option<MdnsService>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceAdbTls {
+    #[prost(message, optional, tag = "1")]
+    pub service: Option<MdnsService>,
+    #[prost(bool, tag = "2")]
+    pub known_device: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceAdbPairing {
+    #[prost(message, optional, tag = "1")]
+    pub service: Option<MdnsService>,
+}
+
+/// Mirrors AOSP `adb.proto.MdnsServices` (`adb_host.proto`, Android 17).
+#[derive(Clone, PartialEq, Message)]
+pub struct MdnsServices {
+    #[prost(message, repeated, tag = "1")]
+    pub tcp: Vec<ServiceAdbTcp>,
+    #[prost(message, repeated, tag = "2")]
+    pub tls: Vec<ServiceAdbTls>,
+    #[prost(message, repeated, tag = "3")]
+    pub pair: Vec<ServiceAdbPairing>,
+}
+
+/// Mirrors AOSP `adb.proto.HostInfo` (`adb_known_hosts.proto`).
+#[derive(Clone, PartialEq, Message)]
+pub struct HostInfo {
+    #[prost(string, tag = "1")]
+    pub guid: String,
+}
+
+/// Mirrors AOSP `adb.proto.AdbKnownHosts` (`~/.android/adb_known_hosts.pb`).
+#[derive(Clone, PartialEq, Message)]
+pub struct AdbKnownHosts {
+    #[prost(message, repeated, tag = "1")]
+    pub host_infos: Vec<HostInfo>,
+}
+
+/// Minimal protobuf text-format writer matching C++ `TextFormat::PrintToString` for the messages
+/// above: fields in tag order, proto3 implicit fields only when non-default, two-space nesting.
+#[derive(Default)]
+struct TextWriter {
+    out: String,
+    depth: usize,
+}
+
+impl TextWriter {
+    fn line(&mut self, s: &str) {
+        for _ in 0..self.depth {
+            self.out.push_str("  ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+    fn str_field(&mut self, name: &str, v: &str) {
+        self.line(&format!("{name}: {}", escape_proto_text_string(v)));
+    }
+    fn implicit_str(&mut self, name: &str, v: &str) {
+        if !v.is_empty() {
+            self.str_field(name, v);
+        }
+    }
+    fn opt_str(&mut self, name: &str, v: &Option<String>) {
+        if let Some(v) = v {
+            self.str_field(name, v);
+        }
+    }
+    fn scalar<T: std::fmt::Display + Default + PartialEq>(&mut self, name: &str, v: T) {
+        if v != T::default() {
+            self.line(&format!("{name}: {v}"));
+        }
+    }
+    fn opt_scalar<T: std::fmt::Display>(&mut self, name: &str, v: &Option<T>) {
+        if let Some(v) = v {
+            self.line(&format!("{name}: {v}"));
+        }
+    }
+    fn message(&mut self, name: &str, f: impl FnOnce(&mut Self)) {
+        self.line(&format!("{name} {{"));
+        self.depth += 1;
+        f(self);
+        self.depth -= 1;
+        self.line("}");
+    }
+}
+
+impl MdnsService {
+    fn write_text(&self, w: &mut TextWriter) {
+        w.implicit_str("instance", &self.instance);
+        w.implicit_str("service", &self.service);
+        w.implicit_str("domain", &self.domain);
+        w.opt_str("ipv4", &self.ipv4);
+        for a in &self.ipv6 {
+            w.str_field("ipv6", a);
+        }
+        w.scalar("port", self.port);
+        w.opt_str("product_model", &self.product_model);
+        w.opt_str("build_version_sdk_full", &self.build_version_sdk_full);
+        w.opt_str("given_name", &self.given_name);
+        w.opt_str("serial", &self.serial);
+        w.opt_str("mdns_service_version", &self.mdns_service_version);
+        w.opt_str("hostname", &self.hostname);
+    }
+}
+
+impl MdnsServices {
+    /// C++ `TextFormat::PrintToString` output.
+    pub fn to_text_format(&self) -> String {
+        let mut w = TextWriter::default();
+        for t in &self.tcp {
+            w.message("tcp", |w| {
+                if let Some(s) = &t.service {
+                    w.message("service", |w| s.write_text(w));
+                }
+            });
+        }
+        for t in &self.tls {
+            w.message("tls", |w| {
+                if let Some(s) = &t.service {
+                    w.message("service", |w| s.write_text(w));
+                }
+                w.scalar("known_device", t.known_device);
+            });
+        }
+        for p in &self.pair {
+            w.message("pair", |w| {
+                if let Some(s) = &p.service {
+                    w.message("service", |w| s.write_text(w));
+                }
+            });
+        }
+        w.out
+    }
+}
+
+impl AdbKnownHosts {
+    /// C++ `TextFormat::PrintToString` output.
+    pub fn to_text_format(&self) -> String {
+        let mut w = TextWriter::default();
+        for h in &self.host_infos {
+            w.message("host_infos", |w| w.implicit_str("guid", &h.guid));
+        }
+        w.out
+    }
+}
+
+impl AdbServerStatus {
+    /// C++ `TextFormat::PrintToString` output (AOSP `adb server-status`).
+    pub fn to_text_format(&self) -> String {
+        let usb = match UsbBackend::try_from(self.usb_backend) {
+            Ok(UsbBackend::UnknownUsb) | Err(_) => None,
+            Ok(UsbBackend::Native) => Some("NATIVE"),
+            Ok(UsbBackend::Libusb) => Some("LIBUSB"),
+            Ok(UsbBackend::UsbDisabled) => Some("USB_DISABLED"),
+        };
+        let mdns = match MdnsBackend::try_from(self.mdns_backend) {
+            Ok(MdnsBackend::UnknownMdns) | Err(_) => None,
+            Ok(MdnsBackend::Bonjour) => Some("BONJOUR"),
+            Ok(MdnsBackend::Openscreen) => Some("OPENSCREEN"),
+            Ok(MdnsBackend::Libadbmdns) => Some("LIBADBMDNS"),
+            Ok(MdnsBackend::MdnsDisabled) => Some("MDNS_DISABLED"),
+        };
+        let mut w = TextWriter::default();
+        if let Some(u) = usb {
+            w.line(&format!("usb_backend: {u}"));
+        }
+        w.scalar("usb_backend_forced", self.usb_backend_forced);
+        if let Some(m) = mdns {
+            w.line(&format!("mdns_backend: {m}"));
+        }
+        w.scalar("mdns_backend_forced", self.mdns_backend_forced);
+        w.implicit_str("version", &self.version);
+        w.implicit_str("build", &self.build);
+        w.implicit_str("executable_absolute_path", &self.executable_absolute_path);
+        w.implicit_str("log_absolute_path", &self.log_absolute_path);
+        w.implicit_str("os", &self.os);
+        w.opt_str("trace_level", &self.trace_level);
+        w.opt_scalar("burst_mode", &self.burst_mode);
+        w.opt_scalar("mdns_enabled", &self.mdns_enabled);
+        w.opt_str("keystore_path", &self.keystore_path);
+        w.opt_str("known_hosts_path", &self.known_hosts_path);
+        w.out
+    }
+}
+
+impl AppProcesses {
+    /// C++ `TextFormat::PrintToString` output.
+    pub fn to_text_format(&self) -> String {
+        let mut w = TextWriter::default();
+        for p in &self.process {
+            w.message("process", |w| {
+                w.scalar("pid", p.pid);
+                w.scalar("debuggable", p.debuggable);
+                w.scalar("profileable", p.profileable);
+                w.implicit_str("architecture", &p.architecture);
+                w.opt_scalar("user_id", &p.user_id);
+                w.opt_str("process_name", &p.process_name);
+                for n in &p.package_names {
+                    w.str_field("package_names", n);
+                }
+                w.opt_scalar("waiting_for_debugger", &p.waiting_for_debugger);
+                w.opt_scalar("uid", &p.uid);
+            });
+        }
+        w.out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +556,70 @@ mod tests {
         let encoded = procs.encode_to_vec();
         let decoded = AppProcesses::decode(encoded.as_slice()).unwrap();
         assert_eq!(procs, decoded);
+    }
+
+    #[test]
+    fn android17_text_formats() {
+        let procs = AppProcesses {
+            process: vec![ProcessEntry {
+                pid: 42,
+                debuggable: true,
+                profileable: false,
+                architecture: "arm64".into(),
+                user_id: Some(0),
+                process_name: Some("com.example".into()),
+                package_names: vec!["com.example".into()],
+                waiting_for_debugger: Some(false),
+                uid: None,
+            }],
+        };
+        assert_eq!(
+            procs.to_text_format(),
+            "process {\n  pid: 42\n  debuggable: true\n  architecture: \"arm64\"\n  user_id: 0\n  \
+             process_name: \"com.example\"\n  package_names: \"com.example\"\n  \
+             waiting_for_debugger: false\n}\n"
+        );
+        let svcs = MdnsServices {
+            tls: vec![ServiceAdbTls {
+                service: Some(MdnsService {
+                    instance: "adb-X-abc".into(),
+                    service: "_adb-tls-connect._tcp".into(),
+                    ipv4: Some("10.0.0.2".into()),
+                    port: 37000,
+                    mdns_service_version: Some("1".into()),
+                    ..Default::default()
+                }),
+                known_device: true,
+            }],
+            ..Default::default()
+        };
+        let bin = svcs.encode_to_vec();
+        assert_eq!(MdnsServices::decode(bin.as_slice()).unwrap(), svcs);
+        assert_eq!(
+            svcs.to_text_format(),
+            "tls {\n  service {\n    instance: \"adb-X-abc\"\n    service: \"_adb-tls-connect._tcp\"\n    \
+             ipv4: \"10.0.0.2\"\n    port: 37000\n    mdns_service_version: \"1\"\n  }\n  \
+             known_device: true\n}\n"
+        );
+        let kh = AdbKnownHosts { host_infos: vec![HostInfo { guid: "adb-X-abc".into() }] };
+        assert_eq!(kh.to_text_format(), "host_infos {\n  guid: \"adb-X-abc\"\n}\n");
+    }
+
+    #[test]
+    fn server_status_text_format() {
+        let st = AdbServerStatus {
+            usb_backend: UsbBackend::UsbDisabled as i32,
+            mdns_backend: MdnsBackend::Libadbmdns as i32,
+            version: "1.0.41".into(),
+            os: "linux".into(),
+            burst_mode: Some(false),
+            known_hosts_path: Some("/h/.android/adb_known_hosts.pb".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            st.to_text_format(),
+            "usb_backend: USB_DISABLED\nmdns_backend: LIBADBMDNS\nversion: \"1.0.41\"\nos: \"linux\"\n\
+             burst_mode: false\nknown_hosts_path: \"/h/.android/adb_known_hosts.pb\"\n"
+        );
     }
 }

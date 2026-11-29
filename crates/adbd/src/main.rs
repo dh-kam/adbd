@@ -105,6 +105,10 @@ struct Cli {
     #[arg(long)]
     vsock: bool,
 
+    /// Testing only: accept vsock connections from this machine (Android 17 adbd rejects them)
+    #[arg(long = "allow-local-vsock", hide = true)]
+    allow_local_vsock: bool,
+
     /// Produce synthetic responses for Android services when run off-device (testing only)
     #[arg(long = "mock-android-services")]
     mock_android_services: bool,
@@ -369,27 +373,6 @@ fn main() {
     }
 }
 
-fn mdns_instance_name(model: &str) -> String {
-    // AOSP: the framework-owned wireless-debugging GUID names the device on mDNS / in pairing.
-    if let Some(guid) = adbd::android_os::get_android_property_sync("persist.adb.wifi.guid")
-        .filter(|g| !g.is_empty())
-    {
-        return guid;
-    }
-    let serial = adbd::android_os::get_android_property_sync("ro.serialno")
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| model.to_string());
-    let clean: String = serial
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
-        .collect();
-    let mut rnd = [0u8; 3];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
-    format!("adb-{clean}-{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2])
-}
-
 async fn async_main(
     cli: Cli,
     prepared: PreparedRuntime,
@@ -403,10 +386,13 @@ async fn async_main(
     } = prepared;
     let model = config.product_model.clone();
     let tls = config.tls_enabled;
+    let cli_allow_local_vsock = cli.allow_local_vsock;
 
     let (daemon, listener) = AdbDaemon::bind_optional(bind_target.as_deref(), config).await?;
     let loopback_only = listener.is_some() && daemon.local_addr().ip().is_loopback();
-    let instance = mdns_instance_name(&model);
+    let instance = adbd::mdns::read_device_guid();
+    let txt = adbd::mdns::adb_txt_record(&model);
+    let txt_props: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
     let mut mdns_adv = if cli.mdns && !loopback_only && listener.is_some() {
         match adbd::mdns::MdnsAdvertiser::new() {
@@ -420,7 +406,7 @@ async fn async_main(
                     svc_type,
                     &instance,
                     daemon.local_addr().port(),
-                    &[("v", "2"), ("name", model.as_str())],
+                    &txt_props,
                 ) {
                     tracing::warn!("mDNS advertise failed: {e}");
                 }
@@ -467,7 +453,7 @@ async fn async_main(
                 adbd::mdns::MDNS_ADB_TLS_PAIRING,
                 &instance,
                 actual_pair_port,
-                &[("v", "2"), ("name", model.as_str())],
+                &txt_props,
             );
         }
         println!("* adbd pairing service on {pair_addr}");
@@ -496,7 +482,7 @@ async fn async_main(
     let vsock = async {
         match vsock_port {
             Some(p) => {
-                if let Err(e) = daemon.serve_vsock(p).await {
+                if let Err(e) = daemon.serve_vsock(p, cli_allow_local_vsock).await {
                     // No vsock transport in this kernel: TCP/USB keep working (AOSP logs too).
                     tracing::info!("vsock listener unavailable: {e}");
                 }

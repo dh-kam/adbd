@@ -23,7 +23,10 @@ pub mod track_app;
 pub mod usb_ffs;
 pub mod usb_link;
 
-pub use abb::{clear_last_abb_streamed_bytes, get_last_abb_streamed_bytes, handle_abb_service};
+pub use abb::{
+    clear_last_abb_streamed_bytes, get_last_abb_streamed_bytes, get_last_unsigned_incremental_bytes,
+    handle_abb_service,
+};
 pub use http_proxy::{
     HttpProxyPolicy, handle_proxy_client, handle_proxy_client_with_policy, run_http_proxy_listener,
     run_http_proxy_listener_with_policy,

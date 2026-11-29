@@ -7,6 +7,7 @@ use tracing::debug;
 use crate::stream::DeviceStream;
 
 static LAST_ABB_STREAMED_BYTES: Mutex<usize> = Mutex::const_new(0);
+static LAST_UNSIGNED_INCREMENTAL_BYTES: Mutex<usize> = Mutex::const_new(0);
 
 /// Path of the AOSP binder-bridge helper spawned (once) by `adbd`.
 const ABB_DAEMON_PATH: &str = "/system/bin/abb";
@@ -145,6 +146,12 @@ async fn pump_abb_service_fd(fd: std::os::fd::OwnedFd, stream: DeviceStream) {
 /// Return the total number of bytes streamed during the last simulated `package install-write` session.
 pub async fn get_last_abb_streamed_bytes() -> usize {
     *LAST_ABB_STREAMED_BYTES.lock().await
+}
+
+/// Bytes of unsigned files (no V4 signature) received on stdin by the last simulated
+/// `package install-incremental` (Android 17).
+pub async fn get_last_unsigned_incremental_bytes() -> usize {
+    *LAST_UNSIGNED_INCREMENTAL_BYTES.lock().await
 }
 
 /// Reset the ABB streamed bytes counter (for testing).
@@ -547,32 +554,50 @@ async fn handle_incfs_verification_harness(
     const REQ_BLOCK_MISSING: u16 = 1;
     const COMP_LZ4: u8 = 1;
 
-    // Parse file specs: `<name>:<size>:<file_id>:<base64_sig>`
+    // Parse file specs like the Package Manager: `<name>:<size>:<file_id>:<base64_sig>[:<ver>]`
+    // for streamed (V4-signed) files, `<name>:<size>:<file_id>` for unsigned ones whose bytes
+    // arrive on stdin before streaming starts (Android 17).
     let mut specs: Vec<(i16, usize, Vec<u8>)> = Vec::new();
+    let mut unsigned_bytes: usize = 0;
     for arg in raw_args {
         if arg.starts_with('-') {
             continue;
         }
-        let parts: Vec<&str> = arg.splitn(4, ':').collect();
-        if parts.len() == 4
-            && let (Ok(size), Ok(fid), Ok(sig_bytes)) = (
-                parts[1].parse::<usize>(),
-                parts[2].parse::<i16>(),
-                base64::engine::general_purpose::STANDARD.decode(parts[3]),
-            )
-        {
-            specs.push((fid, size, sig_bytes));
+        let parts: Vec<&str> = arg.splitn(5, ':').collect();
+        let (Some(Ok(size)), Some(Ok(fid))) = (
+            parts.get(1).map(|p| p.parse::<usize>()),
+            parts.get(2).map(|p| p.parse::<i16>()),
+        ) else {
+            continue;
+        };
+        match parts.get(3) {
+            None => unsigned_bytes = unsigned_bytes.saturating_add(size),
+            Some(sig) => {
+                if let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig) {
+                    specs.push((fid, size, sig_bytes));
+                }
+            }
         }
     }
-    if specs.is_empty() {
-        return "Failure [INVALID_INCREMENTAL_SPEC]\n".to_string();
+    if specs.is_empty() && unsigned_bytes == 0 {
+        return "Failure [BAD_SPEC]\n".to_string();
     }
 
     // Bound per-file size from the untrusted spec (no unbounded `Vec::with_capacity` OOM).
     const MAX_HARNESS_FILE: usize = 64 * 1024 * 1024;
-    if specs.iter().any(|(_, sz, _)| *sz > MAX_HARNESS_FILE) {
-        return "Failure [INCREMENTAL_FILE_TOO_LARGE]\n".to_string();
+    if unsigned_bytes > MAX_HARNESS_FILE || specs.iter().any(|(_, sz, _)| *sz > MAX_HARNESS_FILE) {
+        return "Failure [FILE_TOO_LARGE]\n".to_string();
     }
+    // Unsigned files: consumed from stdin first (PM `onPrepareImage`).
+    let mut rx_buf: Vec<u8> = Vec::new();
+    while rx_buf.len() < unsigned_bytes {
+        match stream_r.recv().await {
+            Some(c) => rx_buf.extend_from_slice(&c),
+            None => return "Failure [UNEXPECTED_EOF_UNSIGNED]\n".to_string(),
+        }
+    }
+    rx_buf.drain(..unsigned_bytes);
+    *LAST_UNSIGNED_INCREMENTAL_BYTES.lock().await = unsigned_bytes;
 
     // incfs-like model: the host may stream data + tree blocks proactively in ANY order; we only
     // request the lowest missing data block when no request is outstanding.
@@ -584,7 +609,6 @@ async fn handle_incfs_verification_harness(
         num_blocks.iter().map(|&n| vec![None; n]).collect();
     let mut remaining: usize = num_blocks.iter().sum();
     let mut outstanding: Option<(usize, usize)> = None;
-    let mut rx_buf: Vec<u8> = Vec::new();
 
     let next_missing = |blocks: &Vec<Vec<Option<Vec<u8>>>>| -> Option<(usize, usize)> {
         for (fi, file_blocks) in blocks.iter().enumerate() {

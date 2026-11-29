@@ -171,7 +171,7 @@ impl DeviceManager {
                     let should_connect = match svc.service_type.as_str() {
                         // Secure connect only to devices we paired with (AOSP known hosts).
                         "_adb-tls-connect._tcp" => {
-                            allow_tls && known.iter().any(|g| g == &svc.instance_name)
+                            allow_tls && crate::mdns::is_known_host(&known, &svc.instance_name)
                         }
                         "_adb._tcp" => allow_legacy,
                         _ => false,
@@ -192,7 +192,14 @@ impl DeviceManager {
                     backoff.insert(addr_str.clone(), std::time::Instant::now());
                     let m = mgr.clone();
                     tokio::spawn(async move {
-                        let _ = m.connect_tcp_device(&addr_str).await;
+                        if m.connect_tcp_device(&addr_str).await.is_ok() {
+                            // Android 17 (8f522bf9 / transport_emulator.cpp): transports found via
+                            // mDNS are not reconnected; mDNS rediscovery reconnects them instead.
+                            m.reconnect_targets
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&addr_str);
+                        }
                     });
                 }
             }

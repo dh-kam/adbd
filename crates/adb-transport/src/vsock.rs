@@ -11,6 +11,29 @@ use tokio::net::TcpStream;
 pub const AF_VSOCK: libc::c_int = 40;
 /// `VMADDR_CID_ANY`.
 pub const VMADDR_CID_ANY: u32 = u32::MAX;
+/// `VMADDR_CID_LOCAL` (loopback within the same machine).
+pub const VMADDR_CID_LOCAL: u32 = 1;
+/// `VMADDR_CID_HOST`.
+pub const VMADDR_CID_HOST: u32 = 2;
+
+/// Accepted vsock connection addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsockPeer {
+    /// CID of the connecting peer.
+    pub peer_cid: u32,
+    /// CID of our side of the accepted socket (`getsockname`).
+    pub local_cid: u32,
+}
+
+impl VsockPeer {
+    /// AOSP `is_local_vsock_connection` (Android 17 `transport_socket_server.cpp`): the connection
+    /// comes from a process on this machine rather than from a VM / its host.
+    pub fn is_local(&self) -> bool {
+        self.local_cid == VMADDR_CID_LOCAL
+            || self.peer_cid == VMADDR_CID_LOCAL
+            || self.local_cid == self.peer_cid
+    }
+}
 
 #[repr(C)]
 struct SockAddrVm {
@@ -72,8 +95,8 @@ impl VsockListener {
         }
     }
 
-    /// Accept one connection; returns the stream and the peer CID.
-    pub async fn accept(&self) -> io::Result<(TcpStream, u32)> {
+    /// Accept one connection; returns the stream and the peer/local CIDs.
+    pub async fn accept(&self) -> io::Result<(TcpStream, VsockPeer)> {
         loop {
             let mut guard = self.fd.readable().await?;
             let mut peer = addr(0, 0);
@@ -90,7 +113,21 @@ impl VsockListener {
             if rc >= 0 {
                 // SAFETY: freshly accepted descriptor.
                 let fd = unsafe { OwnedFd::from_raw_fd(rc) };
-                return Ok((into_tokio_stream(fd)?, peer.svm_cid));
+                let mut local = addr(0, 0);
+                let mut llen = std::mem::size_of::<SockAddrVm>() as libc::socklen_t;
+                // SAFETY: valid out-pointers for getsockname(2) on the accepted descriptor.
+                cvt(unsafe {
+                    libc::getsockname(
+                        fd.as_raw_fd(),
+                        (&mut local as *mut SockAddrVm).cast(),
+                        &mut llen,
+                    )
+                })?;
+                if i32::from(peer.svm_family) != AF_VSOCK || i32::from(local.svm_family) != AF_VSOCK {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid vsock address"));
+                }
+                let who = VsockPeer { peer_cid: peer.svm_cid, local_cid: local.svm_cid };
+                return Ok((into_tokio_stream(fd)?, who));
             }
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::WouldBlock {
@@ -128,4 +165,19 @@ pub fn parse_vsock_serial(s: &str) -> Option<(u32, u32)> {
     let rest = s.strip_prefix("vsock:")?;
     let (cid, port) = rest.split_once(':')?;
     Some((cid.parse().ok()?, port.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_connection_detection_matches_aosp() {
+        let p = |peer_cid, local_cid| VsockPeer { peer_cid, local_cid };
+        assert!(p(VMADDR_CID_LOCAL, 3).is_local());
+        assert!(p(3, VMADDR_CID_LOCAL).is_local());
+        assert!(p(3, 3).is_local());
+        assert!(!p(VMADDR_CID_HOST, 3).is_local());
+        assert!(!p(5, 3).is_local());
+    }
 }

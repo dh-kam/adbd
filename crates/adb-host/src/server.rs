@@ -325,10 +325,21 @@ async fn handle_host_command(
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            // Android 17: USB_DISABLED when `ADB_USB=0`, MDNS_DISABLED when discovery is off.
+            let usb_backend = if std::env::var("ADB_USB").as_deref() == Ok("0") {
+                adb_proto::proto::UsbBackend::UsbDisabled
+            } else {
+                adb_proto::proto::UsbBackend::Native
+            };
+            let mdns_backend = if manager.mdns().is_available() {
+                adb_proto::proto::MdnsBackend::Libadbmdns
+            } else {
+                adb_proto::proto::MdnsBackend::MdnsDisabled
+            };
             let status = adb_proto::proto::AdbServerStatus {
-                usb_backend: adb_proto::proto::UsbBackend::Native as i32,
+                usb_backend: usb_backend as i32,
                 usb_backend_forced: false,
-                mdns_backend: adb_proto::proto::MdnsBackend::Openscreen as i32,
+                mdns_backend: mdns_backend as i32,
                 mdns_backend_forced: false,
                 version: format!("1.0.{ADB_SERVER_VERSION}"),
                 build: env!("CARGO_PKG_VERSION").to_string(),
@@ -341,7 +352,8 @@ async fn handle_host_command(
                 keystore_path: adb_proto::auth::default_adbkey_path()
                     .ok()
                     .map(|p| p.display().to_string()),
-                known_hosts_path: None,
+                known_hosts_path: crate::pairing::known_hosts_path()
+                    .map(|p| p.display().to_string()),
             };
             let bytes = status.encode_to_vec();
             write_okay(stream).await?;
@@ -657,6 +669,44 @@ async fn handle_host_command(
         "mdns:services" => {
             write_okay(stream).await?;
             write_protocol_string(stream, &manager.mdns().format_services()).await?;
+            Ok(HostAction::Close)
+        }
+        // Android 17 `host:list-mdns-known-hosts`: the raw `adb_known_hosts.pb` as one
+        // length-prefixed frame.
+        "list-mdns-known-hosts" => {
+            let bytes = crate::pairing::known_hosts_file_bytes();
+            write_okay(stream).await?;
+            let n = bytes.len().min(0xffff);
+            stream.write_all(format!("{n:04x}").as_bytes()).await?;
+            stream.write_all(&bytes[..n]).await?;
+            stream.flush().await?;
+            Ok(HostAction::Close)
+        }
+        // Android 17 `host:track-mdns-services`: an `MdnsServices` frame now and on every change.
+        "track-mdns-services" => {
+            use prost::Message;
+            write_okay(stream).await?;
+            let mut rx = manager.mdns().subscribe_changes();
+            loop {
+                let known = crate::pairing::known_hosts();
+                let bytes = manager.mdns().services_proto(&known).encode_to_vec();
+                let n = bytes.len().min(0xffff);
+                if stream.write_all(format!("{n:04x}").as_bytes()).await.is_err()
+                    || stream.write_all(&bytes[..n]).await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+                let mut probe_buf = [0u8; 1];
+                tokio::select! {
+                    r = rx.recv() => match r {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = wait_shutdown(shutdown) => break,
+                    r = stream.read(&mut probe_buf) => if matches!(r, Ok(0) | Err(_)) { break },
+                }
+            }
             Ok(HostAction::Close)
         }
         _ if subcmd.starts_with("pair:") => {

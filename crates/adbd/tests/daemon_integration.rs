@@ -3253,6 +3253,22 @@ async fn test_phase4_install_incremental_v4_and_uninstall() {
     assert!(stats.lz4_blocks_served > 0, "expected compressible blocks to use LZ4");
     assert_eq!(adbd::get_last_abb_streamed_bytes().await, apk_bytes.len());
 
+    // 4b. Android 17: a `.dm` (no V4 signature) is sent whole over stdin before streaming, with
+    // descriptor `<name>:<size>:<id>` after the signed files.
+    let dm = base.join("base.dm");
+    tokio::fs::write(&dm, vec![0x5au8; 3000]).await.unwrap();
+    let (inc_dm_out, _) = adb_host::install::install_incremental(
+        &env.host_client,
+        &TransportTarget::Any,
+        &[apk1.clone(), dm.clone()],
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(inc_dm_out.contains("Success"), "incremental with .dm failed: {inc_dm_out}");
+    assert_eq!(adbd::get_last_unsigned_incremental_bytes().await, 3000);
+    assert_eq!(adbd::get_last_abb_streamed_bytes().await, apk_bytes.len());
+
     // 5. Uninstall
     let uninst = adb_host::install::uninstall(
         &env.host_client,

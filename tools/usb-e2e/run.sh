@@ -75,7 +75,7 @@ for c in "${CLIENTS[@]}"; do
     else
       ok=$(grep -cE "^NET OK " <<<"$out" || true)
       fails=$((fails + $(grep -cE "^NET FAIL " <<<"$out" || true)))
-      want=7
+      want=8
     fi
     if [ "$fails" -eq 0 ] && [ "$ok" -ge "$want" ]; then
       echo "PASS  $c $mode"
