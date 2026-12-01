@@ -63,7 +63,8 @@ for c in "${CLIENTS[@]}"; do
     log="$W/$c-$mode.log"
     timeout 2400 qemu-system-aarch64 -M virt -cpu max -smp 4 -m 2048 -nographic -no-reboot \
       -kernel "$W/Image" -initrd "$W/initrd.gz" \
-      -append "console=ttyAMA0 rdinit=/init quiet loglevel=3 clients=$c mode=$mode" > "$log" 2>&1 || true
+      -append "console=ttyAMA0 rdinit=/init quiet loglevel=3 clients=$c mode=$mode" \
+      < /dev/null > "$log" 2>&1 || true
     out=$(tr -d '\r' < "$log")
     fails=$(grep -cE "INTEGRITY FAIL|FUSE PACKAGE FAIL" <<<"$out" || true)
     if [ "$mode" = full ]; then

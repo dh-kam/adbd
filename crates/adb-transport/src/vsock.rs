@@ -489,22 +489,44 @@ pub async fn connect(cid: u32, port: u32) -> io::Result<VsockStream> {
         return Err(err);
     }
     // Wait asynchronously until the non-blocking connect completes (cancellable on drop/timeout).
+    // Tokio `AsyncFd` starts speculatively ready on first poll, so verify `getpeername()` after
+    // checking `SO_ERROR` and clear readiness if the handshake is still `ENOTCONN`.
     // SAFETY: `fd` is owned by `afd` until `into_inner()`.
     let afd = unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE)? };
-    let _guard = afd.writable().await?;
-    let mut so_err: libc::c_int = 0;
-    let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    cvt(unsafe {
-        libc::getsockopt(
-            afd.get_ref().as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut so_err as *mut libc::c_int).cast(),
-            &mut so_len,
-        )
-    })?;
-    if so_err != 0 {
-        return Err(io::Error::from_raw_os_error(so_err));
+    loop {
+        let mut guard = afd.writable().await?;
+        let mut so_err: libc::c_int = 0;
+        let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        cvt(unsafe {
+            libc::getsockopt(
+                afd.get_ref().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast(),
+                &mut so_len,
+            )
+        })?;
+        if so_err != 0 {
+            return Err(io::Error::from_raw_os_error(so_err));
+        }
+        let mut peer = addr(0, 0);
+        let mut plen = std::mem::size_of::<SockAddrVm>() as libc::socklen_t;
+        let prc = unsafe {
+            libc::getpeername(
+                afd.get_ref().as_raw_fd(),
+                (&mut peer as *mut SockAddrVm).cast(),
+                &mut plen,
+            )
+        };
+        if prc == 0 {
+            break;
+        }
+        let perr = io::Error::last_os_error();
+        if perr.raw_os_error() == Some(libc::ENOTCONN) {
+            guard.clear_ready();
+            continue;
+        }
+        return Err(perr);
     }
     let owned = afd.into_inner();
     VsockStream::from_nonblocking_fd(owned)

@@ -104,6 +104,12 @@ mod linux_aio {
         res2: i64,
     }
 
+    #[cfg(target_endian = "little")]
+    const _: () = {
+        assert!(std::mem::size_of::<IoCb>() == 64);
+        assert!(std::mem::size_of::<IoEvent>() == 32);
+    };
+
     /// Kernel legacy `timespec` expected by `SYS_io_getevents` across both 32-bit and 64-bit Linux.
     #[repr(C)]
     struct KernelTimespec {
@@ -152,6 +158,9 @@ mod linux_aio {
             len: usize,
             cancel_rd: RawFd,
         ) -> AioOutcome {
+            if self.ctx == 0 {
+                return AioOutcome::Cancelled;
+            }
             // Drain any stale eventfd counter from a prior operation.
             let mut drain_cnt: u64 = 0;
             unsafe {
@@ -260,6 +269,9 @@ mod linux_aio {
         /// Cancel an in-flight IOCB and reap its completion event so the kernel releases `aio_buf`
         /// before the caller drops the buffer.
         fn cancel_and_reap(&mut self, cb: &mut IoCb) {
+            if self.ctx == 0 {
+                return;
+            }
             let mut ev = IoEvent::default();
             let crc = unsafe {
                 libc::syscall(
@@ -274,11 +286,12 @@ mod linux_aio {
             }
             // Linux `f_fs.c` `ffs_aio_cancel` commonly returns `-EINPROGRESS` (or `-EAGAIN` if
             // completion raced cancellation). Reap synchronously with a bounded timeout.
-            let mut ts = KernelTimespec {
-                tv_sec: 0,
-                tv_nsec: 500_000_000,
-            };
+            let mut reaped = false;
             for _ in 0..4 {
+                let mut ts = KernelTimespec {
+                    tv_sec: 0,
+                    tv_nsec: 500_000_000,
+                };
                 let grc = unsafe {
                     libc::syscall(
                         libc::SYS_io_getevents,
@@ -289,12 +302,24 @@ mod linux_aio {
                         &mut ts as *mut KernelTimespec,
                     )
                 };
-                if grc >= 0 {
+                if grc == 1 {
+                    reaped = true;
                     break;
                 }
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::Interrupted {
-                    break;
+                if grc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+            }
+            // If `io_getevents` timed out or failed before reaping the cancelled IOCB, destroy the
+            // AIO context synchronously now (`kill_ioctx` blocks until the kernel releases `aio_buf`).
+            if !reaped {
+                let ctx = self.ctx;
+                self.ctx = 0;
+                unsafe {
+                    let _ = libc::syscall(libc::SYS_io_destroy, ctx);
                 }
             }
         }
@@ -302,8 +327,11 @@ mod linux_aio {
 
     impl Drop for AioSlot {
         fn drop(&mut self) {
-            unsafe {
-                let _ = libc::syscall(libc::SYS_io_destroy, self.ctx);
+            if self.ctx != 0 {
+                unsafe {
+                    let _ = libc::syscall(libc::SYS_io_destroy, self.ctx);
+                }
+                self.ctx = 0;
             }
         }
     }
@@ -629,6 +657,8 @@ impl Drop for UsbFfsReader {
         #[cfg(unix)]
         drop(self.cancel_wr.take());
         self.rx.close();
+        // Drain any buffered items so a worker parked in `tx.blocking_send()` releases immediately.
+        while self.rx.try_recv().is_ok() {}
         // Both Linux AIO (real FunctionFS) and poll(2) (pipes) wake deterministically on
         // `cancel_wr` close, so joining guarantees `ep1_out` is closed before `UNBIND` re-opens `ep0`.
         if let Some(t) = self.thread.take() {
