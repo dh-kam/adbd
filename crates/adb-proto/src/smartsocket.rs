@@ -67,9 +67,21 @@ pub async fn write_okay<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
 }
 
 /// Write `FAIL` followed by 4-hex-digit length-prefixed error message.
+/// Truncates overly long error messages safely on a UTF-8 char boundary (`<= 0xffff` bytes)
+/// BEFORE writing `"FAIL"` so the wire frame can never be left half-written.
 pub async fn write_fail<W: AsyncWrite + Unpin>(writer: &mut W, msg: &str) -> Result<()> {
-    writer.write_all(b"FAIL").await?;
-    write_protocol_string(writer, msg).await
+    let mut end = msg.len().min(0xffff);
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    let safe_msg = &msg[..end];
+    let mut frame = Vec::with_capacity(4 + 4 + safe_msg.len());
+    frame.extend_from_slice(b"FAIL");
+    frame.extend_from_slice(format!("{:04x}", safe_msg.len()).as_bytes());
+    frame.extend_from_slice(safe_msg.as_bytes());
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Read `OKAY` or `FAIL<len><msg>` from an ADB server or reverse stream.
@@ -107,39 +119,49 @@ pub enum ForwardSpec {
     HttpProxy(String),
 }
 
+fn parse_ascii_u16(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+}
+
+fn has_forbidden_forward_chars(s: &str) -> bool {
+    s.is_empty() || s.contains(';') || s.chars().any(|c| c == '\0' || c.is_control())
+}
+
 impl ForwardSpec {
     pub fn parse(s: &str) -> Result<Self> {
         if let Some(rest) = s.strip_prefix("tcp:") {
             if let Some((port_str, host)) = rest.split_once(':') {
-                if host.is_empty()
-                    || host.contains(';')
-                    || host.contains('\0')
-                    || host.chars().any(char::is_whitespace)
-                {
+                if has_forbidden_forward_chars(host) || host.chars().any(char::is_whitespace) {
                     return Err(ProtoError::InvalidForwardSpec(s.to_string()));
                 }
-                let port: u16 = port_str
-                    .parse()
-                    .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
+                let port = parse_ascii_u16(port_str)
+                    .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
                 Ok(Self::TcpHost(port, host.to_string()))
             } else {
-                let port: u16 = rest
-                    .parse()
-                    .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
+                let port = parse_ascii_u16(rest)
+                    .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
                 Ok(Self::Tcp(port))
             }
         } else if let Some(name) = s.strip_prefix("localabstract:") {
-            if name.is_empty() || name.contains('\0') {
+            if has_forbidden_forward_chars(name) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::LocalAbstract(name.to_string()))
         } else if let Some(name) = s.strip_prefix("localreserved:") {
-            if name.is_empty() || name.contains('\0') {
+            if has_forbidden_forward_chars(name) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::LocalReserved(name.to_string()))
         } else if let Some(path) = s.strip_prefix("localfilesystem:") {
-            if path.is_empty() || path.contains('\0') {
+            if has_forbidden_forward_chars(path) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::LocalFilesystem(path.to_string()))
@@ -147,37 +169,33 @@ impl ForwardSpec {
             let (cid_s, port_s) = rest
                 .split_once(':')
                 .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
-            let cid: u32 = cid_s
-                .parse()
-                .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
-            let port: u32 = port_s
-                .parse()
-                .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            let cid = parse_ascii_u32(cid_s)
+                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            let port = parse_ascii_u32(port_s)
+                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
             Ok(Self::Vsock(cid, port))
         } else if let Some(path) = s.strip_prefix("dev-raw:") {
-            if path.is_empty() || path.contains('\0') {
+            if has_forbidden_forward_chars(path) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::DevRaw(path.to_string()))
         } else if let Some(path) = s.strip_prefix("dev:") {
-            if path.is_empty() || path.contains('\0') {
+            if has_forbidden_forward_chars(path) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::Dev(path.to_string()))
         } else if let Some(pid_str) = s.strip_prefix("jdwp:") {
-            let pid: u32 = pid_str
-                .parse()
-                .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            let pid = parse_ascii_u32(pid_str)
+                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
             Ok(Self::Jdwp(pid))
         } else if let Some(opts) = s.strip_prefix("http-proxy:") {
-            if opts.contains('\0') || opts.contains(';') {
+            if opts.contains(';') || opts.chars().any(|c| c == '\0' || c.is_control()) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
             }
             Ok(Self::HttpProxy(opts.to_string()))
         } else if let Some(fd_str) = s.strip_prefix("acceptfd:") {
-            let fd: u32 = fd_str
-                .parse()
-                .map_err(|_| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            let fd = parse_ascii_u32(fd_str)
+                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
             Ok(Self::AcceptFd(fd))
         } else {
             Err(ProtoError::InvalidForwardSpec(s.to_string()))
@@ -231,7 +249,7 @@ pub fn parse_host_prefix(service: &str) -> Option<(TransportTarget, &str)> {
     }
     if let Some(rest) = service.strip_prefix("host-transport-id:")
         && let Some((id_str, cmd)) = rest.split_once(':')
-        && let Ok(id) = id_str.parse::<u64>()
+        && let Some(id) = parse_ascii_u64(id_str)
     {
         return Some((TransportTarget::TransportId(id), cmd));
     }
@@ -246,8 +264,7 @@ fn split_serial_and_subcommand(rest: &str) -> Option<(&str, &str)> {
         let after = &rest[close_bracket + 1..];
         if let Some(after_colon) = after.strip_prefix(':') {
             if let Some((maybe_port, cmd)) = after_colon.split_once(':')
-                && !maybe_port.is_empty()
-                && maybe_port.parse::<u16>().is_ok()
+                && parse_ascii_u16(maybe_port).is_some()
             {
                 let serial_len = close_bracket + 1 + 1 + maybe_port.len();
                 return Some((&rest[..serial_len], cmd));
@@ -256,21 +273,38 @@ fn split_serial_and_subcommand(rest: &str) -> Option<(&str, &str)> {
         }
     }
 
-    // 2. USB devpath serial: `usb:<devpath>:<cmd>`
-    if let Some(after_usb) = rest.strip_prefix("usb:")
-        && let Some((devpath, cmd)) = after_usb.split_once(':')
-        && !devpath.is_empty()
+    // 2. VSOCK serial: `vsock:<cid>:<port>:<cmd>`
+    if let Some(after_vsock) = rest.strip_prefix("vsock:")
+        && let Some((cid_s, rem1)) = after_vsock.split_once(':')
+        && let Some((port_s, cmd)) = rem1.split_once(':')
+        && parse_ascii_u32(cid_s).is_some()
+        && parse_ascii_u32(port_s).is_some()
     {
-        let serial_len = 4 + devpath.len();
+        let serial_len = 6 + cid_s.len() + 1 + port_s.len();
         return Some((&rest[..serial_len], cmd));
     }
 
-    // 3. IPv4 / hostname with numeric TCP port: `127.0.0.1:5555:<cmd>`
+    // 3. USB devpath serial: `usb:<bus>:<addr>:<cmd>` (legacy/fallback) or `usb:<devpath>:<cmd>`
+    if let Some(after_usb) = rest.strip_prefix("usb:")
+        && let Some((dev1, rem1)) = after_usb.split_once(':')
+        && !dev1.is_empty()
+    {
+        if parse_ascii_u16(dev1).is_some()
+            && let Some((dev2, cmd)) = rem1.split_once(':')
+            && parse_ascii_u16(dev2).is_some()
+        {
+            let serial_len = 4 + dev1.len() + 1 + dev2.len();
+            return Some((&rest[..serial_len], cmd));
+        }
+        let serial_len = 4 + dev1.len();
+        return Some((&rest[..serial_len], rem1));
+    }
+
+    // 4. IPv4 / hostname with numeric TCP port: `127.0.0.1:5555:<cmd>`
     if let Some((first, remainder)) = rest.split_once(':') {
         if let Some((second, cmd)) = remainder.split_once(':')
             && !first.is_empty()
-            && !second.is_empty()
-            && second.parse::<u16>().is_ok()
+            && parse_ascii_u16(second).is_some()
         {
             let serial_len = first.len() + 1 + second.len();
             return Some((&rest[..serial_len], cmd));
@@ -336,11 +370,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_host_prefix_handles_ip_port_serial() {
+    fn parse_host_prefix_handles_ip_port_vsock_and_usb_serials() {
         let (target, cmd) =
             parse_host_prefix("host-serial:127.0.0.1:5555:forward:tcp:8080;tcp:9090").unwrap();
         assert_eq!(target, TransportTarget::Serial("127.0.0.1:5555".into()));
         assert_eq!(cmd, "forward:tcp:8080;tcp:9090");
+
+        let (target, cmd) = parse_host_prefix("host-serial:vsock:3:5555:get-state").unwrap();
+        assert_eq!(target, TransportTarget::Serial("vsock:3:5555".into()));
+        assert_eq!(cmd, "get-state");
+
+        let (target, cmd) = parse_host_prefix("host-serial:usb:1:12:get-state").unwrap();
+        assert_eq!(target, TransportTarget::Serial("usb:1:12".into()));
+        assert_eq!(cmd, "get-state");
     }
 
     #[test]
@@ -351,5 +393,8 @@ mod tests {
             ForwardSpec::LocalAbstract("my_sock".into())
         );
         assert!(ForwardSpec::parse("tcp:notaport").is_err());
+        assert!(ForwardSpec::parse("tcp:+8080").is_err());
+        assert!(ForwardSpec::parse("localabstract:bad;inject").is_err());
+        assert!(ForwardSpec::parse("dev:/dev/null;x").is_err());
     }
 }

@@ -70,6 +70,10 @@ pub fn load_android_authorized_keys() -> Vec<AdbPublicKey> {
 
 /// Maximum size of a single framework message (AOSP uses a 4 KiB buffer; be generous).
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+/// Capacity of the `DD<pubkey>` revocation broadcast channel (defeats lag on bulk revocations).
+const REVOCATIONS_CHANNEL_CAPACITY: usize = 256;
+/// Maximum number of queued interactive prompts (defeats pre-auth memory DoS).
+const MAX_PENDING_PROMPTS: usize = 32;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
@@ -133,13 +137,17 @@ fn register_fd(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
 }
 
 fn bind_seqpacket_listener(path: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()
     {
         let _ = std::fs::remove_file(path);
     }
     let fd = new_seqpacket_socket()?;
+    // On Linux `unix_bind_bsd` uses `SOCK_INODE(sock)->i_mode & ~umask`, so `fchmod(fd, 0o660)`
+    // BEFORE `bind()` prevents any world-writable `0o777` window even under `umask(0)`, without
+    // mutating process-global umask on a multi-threaded runtime.
+    let fchmod_ok = unsafe { libc::fchmod(fd.as_raw_fd(), 0o660) } == 0;
     let (addr, len) = sockaddr_un_for(path)?;
     // SAFETY: `addr` is a properly initialised sockaddr_un of length `len`.
     cvt(unsafe {
@@ -149,8 +157,61 @@ fn bind_seqpacket_listener(path: &Path) -> io::Result<OwnedFd> {
             len,
         )
     })?;
+    if !fchmod_ok
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && (meta.mode() & 0o007) != 0
+        && let Ok(cpath) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+            path.as_os_str(),
+        ))
+    {
+        let _ = unsafe { libc::chmod(cpath.as_ptr(), 0o660) };
+    }
     cvt(unsafe { libc::listen(fd.as_raw_fd(), 4) })?;
     Ok(fd)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_framework_peer_cred(fd: RawFd, is_system_socket: bool) -> io::Result<()> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: valid out-pointers for SO_PEERCRED.
+    cvt(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    })?;
+    if (len as usize) < std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "short SO_PEERCRED from adbd_auth peer",
+        ));
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    let allowed = if crate::android_os::is_android() && is_system_socket {
+        // On Android `/dev/socket/adbd`, only root (0) or system_server (AID_SYSTEM = 1000)
+        // is authorized to control ADB authentication.
+        cred.uid == crate::android_os::AID_ROOT || cred.uid == crate::android_os::AID_SYSTEM
+    } else {
+        // Off-device / test sockets also permit our own effective UID.
+        cred.uid == crate::android_os::AID_ROOT
+            || cred.uid == crate::android_os::AID_SYSTEM
+            || cred.uid == my_uid
+    };
+    if !allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unauthorized adbd_auth peer uid={} pid={}",
+                cred.uid, cred.pid
+            ),
+        ));
+    }
+    Ok(())
 }
 
 static INIT_SOCKET_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -364,62 +425,65 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn install_connection(self: &Arc<Self>, fd: OwnedFd) -> io::Result<()> {
+    async fn install_connection(self: &Arc<Self>, fd: OwnedFd) -> io::Result<()> {
         let conn = Arc::new(register_fd(fd)?);
-        let mut st = self.lock();
-        st.generation += 1;
-        let generation = st.generation;
-        if st.conn.is_some() {
-            info!("new adbd_auth framework connection replaces the previous one");
-        } else {
-            info!("adbd_auth framework (system_server) connected");
+        {
+            let mut st = self.lock();
+            st.generation += 1;
+            let generation = st.generation;
+            if st.conn.is_some() {
+                info!("new adbd_auth framework connection replaces the previous one");
+            } else {
+                info!("adbd_auth framework (system_server) connected");
+            }
+            st.conn = Some(conn.clone());
+            // Only the prompt already dispatched to the previous framework instance can never be
+            // answered; keep live queued prompts in `st.pending` and dispatch the next one now.
+            st.dispatched = None;
+            st.pending.retain(|p| !p.reply.is_closed());
+            if let Some(h) = st.reader_task.take() {
+                h.abort();
+            }
+            st.reader_task = Some(tokio::spawn(reader_loop(
+                Arc::downgrade(self),
+                conn,
+                generation,
+            )));
         }
-        st.conn = Some(conn.clone());
-        // Prompts sent to the previous framework can never be answered: fail them.
-        st.pending.clear();
-        st.dispatched = None;
-        if let Some(h) = st.reader_task.take() {
-            h.abort();
-        }
-        st.reader_task = Some(tokio::spawn(reader_loop(
-            Arc::downgrade(self),
-            conn,
-            generation,
-        )));
-        drop(st);
         self.connected_tx.send_replace(true);
+        self.dispatch_next().await;
         Ok(())
     }
 
     /// Send the next live queued prompt if none is outstanding (AOSP `DispatchPendingPrompt`).
     async fn dispatch_next(&self) {
         let _send = self.send_lock.lock().await;
-        loop {
-            let (conn, msg) = {
-                let mut st = self.lock();
-                if st.dispatched.is_some() {
-                    return;
+        let (conn, msg, generation) = {
+            let mut st = self.lock();
+            if st.dispatched.is_some() {
+                return;
+            }
+            let Some(conn) = st.conn.clone() else { return };
+            let generation = st.generation;
+            let next = loop {
+                match st.pending.pop_front() {
+                    None => return,
+                    // Requester timed out / disconnected while queued: never show it.
+                    Some(p) if p.reply.is_closed() => continue,
+                    Some(p) => break p,
                 }
-                let Some(conn) = st.conn.clone() else { return };
-                let next = loop {
-                    match st.pending.pop_front() {
-                        None => return,
-                        // Requester timed out / disconnected while queued: never show it.
-                        Some(p) if p.reply.is_closed() => continue,
-                        Some(p) => break p,
-                    }
-                };
-                let msg = message(b"PK", next.pubkey.as_bytes());
-                st.dispatched = Some(next);
-                (conn, msg)
             };
-            match seq_send(&conn, &msg).await {
-                Ok(()) => return,
-                Err(e) => {
-                    warn!("adbd_auth PK send failed: {e}");
-                    // Fail this prompt (dropping its sender) and try the next one.
-                    self.lock().dispatched = None;
-                }
+            let msg = message(b"PK", next.pubkey.as_bytes());
+            st.dispatched = Some(next);
+            (conn, msg, generation)
+        };
+        if let Err(e) = seq_send(&conn, &msg).await {
+            warn!("adbd_auth PK send failed: {e}");
+            // Fail only the prompt whose send failed and return immediately so remaining queued
+            // prompts stay intact for framework reconnect instead of draining/failing them all.
+            let mut st = self.lock();
+            if st.generation == generation {
+                st.dispatched = None;
             }
         }
     }
@@ -430,8 +494,10 @@ impl Inner {
             return;
         }
         st.conn = None;
-        st.pending.clear();
+        // Clear only the dispatched prompt shown on the lost framework; keep live queued prompts
+        // in `st.pending` so they are dispatched once `system_server` reconnects.
         st.dispatched = None;
+        st.pending.retain(|p| !p.reply.is_closed());
         st.reader_task = None;
         drop(st);
         self.connected_tx.send_replace(false);
@@ -499,12 +565,17 @@ impl Inner {
     }
 }
 
-async fn accept_loop(weak: Weak<Inner>, listener: AsyncFd<OwnedFd>) {
+async fn accept_loop(weak: Weak<Inner>, listener: AsyncFd<OwnedFd>, is_system_socket: bool) {
     loop {
         match seq_accept(&listener).await {
             Ok(fd) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Err(e) = verify_framework_peer_cred(fd.as_raw_fd(), is_system_socket) {
+                    warn!("rejecting unauthorized adbd_auth peer: {e}");
+                    continue;
+                }
                 let Some(inner) = weak.upgrade() else { return };
-                if let Err(e) = inner.install_connection(fd) {
+                if let Err(e) = inner.install_connection(fd).await {
                     warn!("failed to register adbd_auth framework connection: {e}");
                 }
             }
@@ -567,6 +638,7 @@ impl AdbdAuthServer {
             Some(fd) => (fd, None),
             None => (bind_seqpacket_listener(path)?, Some(path.to_path_buf())),
         };
+        let is_system_socket = owned_path.is_none() || path == Path::new(ADBD_AUTH_SOCKET_PATH);
         let listener = match register_fd(listener_fd) {
             Ok(l) => l,
             Err(e) => {
@@ -576,7 +648,7 @@ impl AdbdAuthServer {
                 return Err(e);
             }
         };
-        let (revocations, _) = broadcast::channel(16);
+        let (revocations, _) = broadcast::channel(REVOCATIONS_CHANNEL_CAPACITY);
         let (wifi_lifecycle, _) = broadcast::channel(16);
         let (connected_tx, _) = watch::channel(false);
         let inner = Arc::new(Inner {
@@ -588,7 +660,11 @@ impl AdbdAuthServer {
             connected_tx,
             owned_path,
         });
-        let handle = tokio::spawn(accept_loop(Arc::downgrade(&inner), listener));
+        let handle = tokio::spawn(accept_loop(
+            Arc::downgrade(&inner),
+            listener,
+            is_system_socket,
+        ));
         inner.lock().accept_task = Some(handle);
         info!(path = %path.display(), "adbd_auth framework socket listening (SOCK_SEQPACKET)");
         Ok(Self { inner })
@@ -619,6 +695,13 @@ impl AdbdAuthServer {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "adbd_auth framework not connected",
+                ));
+            }
+            st.pending.retain(|p| !p.reply.is_closed());
+            if st.pending.len() >= MAX_PENDING_PROMPTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "adbd_auth pending prompt queue full",
                 ));
             }
             st.next_prompt_id += 1;
@@ -926,5 +1009,102 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(5), lifecycle.recv()).await.unwrap().unwrap());
         client.send(b"W0").await.unwrap();
         assert!(!tokio::time::timeout(Duration::from_secs(5), lifecycle.recv()).await.unwrap().unwrap());
+    }
+
+    /// Regression for M-12: live queued prompts survive framework disconnect/reconnect and are
+    /// automatically dispatched inside `install_connection`.
+    #[tokio::test]
+    async fn pending_prompts_survive_framework_reconnect_and_dispatch() {
+        let path = temp_sock("reconnect_pending");
+        let server = AdbdAuthServer::start(&path, Arc::new(RwLock::new(Vec::new()))).unwrap();
+        let client1 = connect_retry(&path, &server).await;
+
+        let s1 = server.clone();
+        let first = tokio::spawn(async move { s1.prompt_user_approval("key1").await });
+        assert_eq!(client1.recv().await.unwrap(), b"PKkey1");
+
+        // Second prompt sits in `st.pending` while `key1` is dispatched.
+        let s2 = server.clone();
+        let second = tokio::spawn(async move { s2.prompt_user_approval("key2").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Framework crashes/disconnects: `key1` fails, `key2` stays live in `st.pending`.
+        drop(client1);
+        assert!(first.await.unwrap().is_err());
+
+        // New framework reconnects: `install_connection` dispatches `PKkey2` immediately!
+        let client2 = connect_retry(&path, &server).await;
+        let msg = tokio::time::timeout(Duration::from_secs(2), client2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg, b"PKkey2");
+        client2.send(b"OK").await.unwrap();
+        assert!(second.await.unwrap().unwrap());
+    }
+
+    /// Regression for H-08 (bounded pending queue), C-08 (256-slot revocation channel),
+    /// and L-08 (restricted non-init socket permissions).
+    #[tokio::test]
+    async fn bounded_pending_queue_revocation_burst_and_socket_mode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = temp_sock("bounds");
+        let server = AdbdAuthServer::start(&path, Arc::new(RwLock::new(Vec::new()))).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            meta.mode() & 0o007,
+            0,
+            "non-init auth socket must not grant world permissions (mode={:o})",
+            meta.mode() & 0o777
+        );
+
+        let mut rev = server.subscribe_revocations();
+        let client = connect_retry(&path, &server).await;
+
+        // 1. C-08: 64 bulk DD revocations must not lag a subscriber (capacity 256).
+        for i in 0..64u32 {
+            client
+                .send(format!("DDkey_{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+        for i in 0..64u32 {
+            let got = tokio::time::timeout(Duration::from_secs(5), rev.recv())
+                .await
+                .unwrap()
+                .expect("revocations broadcast must not lag on 64-key burst");
+            assert_eq!(got, format!("key_{i}"));
+        }
+
+        // 2. H-08: fill `dispatched` (1) + `pending` (MAX_PENDING_PROMPTS = 32), then verify the
+        // next prompt is rejected immediately instead of growing memory unboundedly.
+        let s_disp = server.clone();
+        let h_disp = tokio::spawn(async move { s_disp.prompt_user_approval("disp").await });
+        assert_eq!(client.recv().await.unwrap(), b"PKdisp");
+
+        let mut queued = Vec::new();
+        for i in 0..MAX_PENDING_PROMPTS {
+            let s = server.clone();
+            queued.push(tokio::spawn(async move {
+                s.prompt_user_approval(&format!("q{i}")).await
+            }));
+        }
+        // Wait briefly until all MAX_PENDING_PROMPTS tasks have enqueued.
+        for _ in 0..40 {
+            if server.inner.lock().pending.len() == MAX_PENDING_PROMPTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.inner.lock().pending.len(), MAX_PENDING_PROMPTS);
+
+        let overflow = server.prompt_user_approval("overflow").await;
+        assert!(overflow.is_err(), "queue above MAX_PENDING_PROMPTS must be rejected");
+
+        for h in queued {
+            h.abort();
+        }
+        h_disp.abort();
     }
 }

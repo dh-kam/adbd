@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::sync::OnceLock;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -6,6 +7,8 @@ use tracing::{debug, info, warn};
 const PROPERTY_SOCKET_PATH: &str = "/dev/socket/property_service";
 /// Bionic `sys/_system_properties.h`: `#define PROP_MSG_SETPROP2 0x00020001`.
 const PROP_MSG_SETPROP2: u32 = 0x0002_0001;
+/// Bionic `PROP_VALUE_MAX` (92 bytes including trailing NUL -> max 91 payload bytes for non-`ro.*`).
+const PROP_VALUE_MAX: usize = 92;
 /// Bionic enforces a 2s send/recv timeout on the property_service socket.
 const PROPERTY_SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -29,10 +32,50 @@ fn record_simulated(map: &mut HashMap<String, String>, name: &str, value: &str) 
     map.insert(name.to_string(), value.to_string());
 }
 
+/// Pre-validate property name and value before hitting `property_service` (matches Bionic /
+/// `init` `property_service.cpp`: non-empty name, no NUL bytes, and `< PROP_VALUE_MAX` (92)
+/// bytes including NUL terminator for non-`ro.*` properties).
+fn validate_property(name: &str, value: &str) -> io::Result<()> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "property name must be non-empty and contain no NUL bytes",
+        ));
+    }
+    if value.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "property value must not contain NUL bytes",
+        ));
+    }
+    if !name.starts_with("ro.") && value.len() >= PROP_VALUE_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "non-ro.* property value too long ({} bytes; max {} bytes + NUL)",
+                value.len(),
+                PROP_VALUE_MAX - 1
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn connect_unix_retry(path: &str) -> io::Result<std::os::unix::net::UnixStream> {
+    loop {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Blocking `PROP_MSG_SETPROP2` request to `init`'s property_service (safe before any runtime).
-pub fn set_property_sync(name: &str, value: &str) -> Result<(), std::io::Error> {
+pub fn set_property_sync(name: &str, value: &str) -> io::Result<()> {
     use std::io::{Read, Write};
-    let mut s = std::os::unix::net::UnixStream::connect(PROPERTY_SOCKET_PATH)?;
+    validate_property(name, value)?;
+    let mut s = connect_unix_retry(PROPERTY_SOCKET_PATH)?;
     s.set_read_timeout(Some(PROPERTY_SERVICE_TIMEOUT))?;
     s.set_write_timeout(Some(PROPERTY_SERVICE_TIMEOUT))?;
     // uint32 cmd | uint32 name_len | name | uint32 val_len | val  (all LE)
@@ -47,7 +90,7 @@ pub fn set_property_sync(name: &str, value: &str) -> Result<(), std::io::Error> 
     s.read_exact(&mut resp)?;
     let status = u32::from_le_bytes(resp);
     if status != 0 {
-        return Err(std::io::Error::other(format!(
+        return Err(io::Error::other(format!(
             "property_service rejected property {name}: status=0x{status:x}"
         )));
     }
@@ -58,7 +101,8 @@ pub fn set_property_sync(name: &str, value: &str) -> Result<(), std::io::Error> 
 /// `PROP_MSG_SETPROP2` protocol). Off-device (no Android runtime and no property_service socket)
 /// the value is recorded in a bounded simulated store for tests. On Android, failures are
 /// PROPAGATED — nothing is ever simulated there.
-pub async fn set_property(name: &str, value: &str) -> Result<(), std::io::Error> {
+pub async fn set_property(name: &str, value: &str) -> io::Result<()> {
+    validate_property(name, value)?;
     info!(name, value, "setting system property");
 
     let on_android = crate::android_os::is_android();
@@ -75,7 +119,7 @@ pub async fn set_property(name: &str, value: &str) -> Result<(), std::io::Error>
             warn!(%e, name, "property_service request failed");
             return Err(e);
         }
-        Err(e) => return Err(std::io::Error::other(e)),
+        Err(e) => return Err(io::Error::other(e)),
     }
     if !on_android {
         record_simulated(&mut *get_simulated_map().lock().await, name, value);
@@ -89,4 +133,20 @@ pub async fn get_simulated_property(name: &str) -> Option<String> {
         return None;
     }
     get_simulated_map().lock().await.get(name).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_prevalidation_matches_bionic_limits() {
+        assert!(validate_property("", "1").is_err());
+        assert!(validate_property("foo\0bar", "1").is_err());
+        assert!(validate_property("service.adb.root", "1\0").is_err());
+        assert!(validate_property("service.adb.tcp.port", &"x".repeat(91)).is_ok());
+        assert!(validate_property("service.adb.tcp.port", &"x".repeat(92)).is_err());
+        // `ro.*` properties allow values >= 92 bytes (Android API 26+ long properties).
+        assert!(validate_property("ro.build.fingerprint", &"x".repeat(160)).is_ok());
+    }
 }

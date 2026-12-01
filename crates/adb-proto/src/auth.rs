@@ -9,10 +9,15 @@ use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::{ProtoError, Result};
 
 const RSA_KEY_BITS: usize = 2048;
+const MAX_RSA_KEY_BITS: usize = 4096;
+const MAX_PEM_FILE_BYTES: u64 = 64 * 1024;
+const MAX_PEM_BLOCK_LINES: usize = 64;
+const MAX_PEM_BLOCK_BYTES: usize = 16 * 1024;
 const MODULUS_BYTES: usize = RSA_KEY_BITS / 8; // 256
 const ANDROID_PUBKEY_BYTES: usize = 4 + 4 + MODULUS_BYTES + MODULUS_BYTES + 4; // 524
 /// Upstream AOSP `TOKEN_SIZE` (20-byte random SHA-1-sized auth challenge).
@@ -71,9 +76,16 @@ impl AdbPublicKey {
     }
 
     /// Parse AOSP Base64 `RSAPublicKey` line (as found in `adbkey.pub` or `AUTH_RSAPUBLICKEY`).
+    /// Strictly rejects embedded newlines, NULs, and ASCII control characters to prevent
+    /// multi-key injection into `adb_keys`.
     pub fn from_android_pubkey_str(line: &str) -> Result<Self> {
         let trimmed = line.trim_end_matches('\0').trim();
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control()) {
+            return Err(ProtoError::Auth(
+                "invalid control character or newline in android pubkey line".into(),
+            ));
+        }
+        let mut parts = trimmed.splitn(2, [' ', '\t']);
         let b64 = parts
             .next()
             .filter(|s| !s.is_empty())
@@ -90,26 +102,64 @@ impl AdbPublicKey {
         })
     }
 
+    /// Strictly parse a single-line AOSP wire `AUTH_RSAPUBLICKEY` payload (rejects PEM and
+    /// any newlines/control characters).
+    pub fn parse_android_wire(input: &str) -> Result<Self> {
+        Self::from_android_pubkey_str(input)
+    }
+
     /// Parse all valid public keys from an `adb_keys` file (supports both single-line AOSP
     /// base64 keys and multi-line PEM public key blocks; ignores blanks & `#` comments).
+    /// Truncated/unclosed PEM blocks never swallow subsequent valid keys.
     pub fn parse_authorized_keys_file(content: &str) -> Vec<Self> {
         let mut out = Vec::new();
         let mut in_pem = false;
         let mut pem_buf = String::new();
+        let mut pem_lines = 0usize;
 
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if in_pem {
-                pem_buf.push_str(line);
-                pem_buf.push('\n');
+                if line.starts_with("-----BEGIN") {
+                    // Previous PEM block was never closed; restart with this header.
+                    pem_buf.clear();
+                    pem_lines = 1;
+                    pem_buf.push_str(line);
+                    pem_buf.push('\n');
+                    continue;
+                }
                 if line.starts_with("-----END") {
+                    pem_buf.push_str(line);
+                    pem_buf.push('\n');
                     in_pem = false;
                     if let Ok(pk) = Self::parse(&pem_buf) {
                         out.push(pk);
                     }
                     pem_buf.clear();
+                    pem_lines = 0;
+                    continue;
                 }
-                continue;
+                // Check if this line looks like PEM base64 body; if not (e.g. a subsequent
+                // single-line AOSP pubkey or `#` comment after a truncated header), abort the
+                // unclosed PEM block and fall through to parse this line normally.
+                let valid_pem_body = !line.is_empty()
+                    && line.len() <= 80
+                    && line
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
+                if valid_pem_body
+                    && pem_lines < MAX_PEM_BLOCK_LINES
+                    && pem_buf.len() + line.len() < MAX_PEM_BLOCK_BYTES
+                {
+                    pem_buf.push_str(line);
+                    pem_buf.push('\n');
+                    pem_lines += 1;
+                    continue;
+                }
+                // Unclosed / oversized PEM block: discard and process current line normally.
+                in_pem = false;
+                pem_buf.clear();
+                pem_lines = 0;
             }
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -117,6 +167,7 @@ impl AdbPublicKey {
             if line.starts_with("-----BEGIN") {
                 in_pem = true;
                 pem_buf.clear();
+                pem_lines = 1;
                 pem_buf.push_str(line);
                 pem_buf.push('\n');
                 continue;
@@ -187,63 +238,105 @@ impl AdbKeyPair {
     }
 
     /// Load a PEM-encoded RSA private key (supports both PKCS#1 and PKCS#8, matching AOSP).
+    /// Enforces RSA modulus bounds (`2048..=4096` bits) to reject weak keys and CPU-DoS keys.
     pub fn from_pem(pem: &str) -> Result<Self> {
         let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
             .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
             .map_err(|e| ProtoError::Auth(format!("failed to parse ADB private key PEM: {e}")))?;
+        let bits = private_key.n().bits();
+        if !(RSA_KEY_BITS..=MAX_RSA_KEY_BITS).contains(&bits) {
+            return Err(ProtoError::Auth(format!(
+                "unsupported RSA private key size: {bits} bits (expected {RSA_KEY_BITS}..={MAX_RSA_KEY_BITS})"
+            )));
+        }
         Ok(Self { private_key })
     }
 
-    /// Load from file path (e.g. `~/.android/adbkey`).
+    /// Load from file path (e.g. `~/.android/adbkey`), bounding file size to 64 KiB and
+    /// zeroizing the PEM buffer on drop.
     pub fn from_file(path: &Path) -> Result<Self> {
-        let pem = std::fs::read_to_string(path)?;
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_PEM_FILE_BYTES {
+            return Err(ProtoError::Auth(format!(
+                "private key file too large: {} bytes (max {MAX_PEM_FILE_BYTES})",
+                meta.len()
+            )));
+        }
+        let pem = Zeroizing::new(std::fs::read_to_string(path)?);
         Self::from_pem(&pem)
     }
 
     /// Save private key atomically with `0o600` permissions (no world-readable window) and
-    /// write companion `<path>.pub` public key file.
+    /// atomically write companion `<path>.pub` public key file (never following symlinks).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_private_parent_dir(path)?;
         let pem = self
             .private_key
             .to_pkcs1_pem(LineEnding::LF)
             .map_err(|e| ProtoError::Auth(format!("failed to encode PEM: {e}")))?;
 
-        write_private_key_secure(path, pem.as_bytes())?;
+        write_file_secure(path, pem.as_bytes(), 0o600, false)?;
 
-        // Also generate companion `.pub` file matching official `adb keygen`.
+        // Also generate companion `.pub` file matching official `adb keygen` (atomic, O_NOFOLLOW).
         let pub_path = PathBuf::from(format!("{}.pub", path.display()));
         if let Ok(pub_line) = self.to_public_key(&default_user_host()).to_android_pubkey_line() {
-            let _ = std::fs::write(&pub_path, format!("{pub_line}\n"));
+            let line = format!("{pub_line}\n");
+            let _ = write_file_secure(&pub_path, line.as_bytes(), 0o644, false);
         }
         Ok(())
     }
 
     /// Load `~/.android/adbkey`, generating (strict `0o600`) ONLY when it does not exist — like
-    /// AOSP `load_userkey` (`stat()` == ENOENT). Any other failure (EACCES after `sudo adb`, I/O
-    /// error, unsupported format) is reported and never silently replaces the user's identity.
+    /// AOSP `load_userkey` (`stat()` == ENOENT). Uses atomic non-clobbering creation (`link`) so
+    /// concurrent first-run invocations never overwrite each other's newly generated identity.
     pub fn load_or_create_default() -> Result<Self> {
         let path = default_adbkey_path()?;
         match std::fs::symlink_metadata(&path) {
             Ok(_) => Self::from_file(&path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let key = Self::generate()?;
-                key.save_to_file(&path)?;
-                Ok(key)
+                ensure_private_parent_dir(&path)?;
+                let pem = key
+                    .private_key
+                    .to_pkcs1_pem(LineEnding::LF)
+                    .map_err(|e| ProtoError::Auth(format!("failed to encode PEM: {e}")))?;
+                match write_file_secure(&path, pem.as_bytes(), 0o600, true) {
+                    Ok(()) => {
+                        let pub_path = PathBuf::from(format!("{}.pub", path.display()));
+                        if let Ok(pub_line) =
+                            key.to_public_key(&default_user_host()).to_android_pubkey_line()
+                        {
+                            let line = format!("{pub_line}\n");
+                            let _ = write_file_secure(&pub_path, line.as_bytes(), 0o644, false);
+                        }
+                        Ok(key)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // Another process won the race to create `~/.android/adbkey`; use theirs.
+                        Self::from_file(&path)
+                    }
+                    Err(e) => Err(e.into()),
+                }
             }
             Err(e) => Err(ProtoError::Auth(format!("cannot stat {}: {e}", path.display()))),
         }
     }
 
     /// Load default `~/.android/adbkey` plus any extra keys configured via `ADB_VENDOR_KEYS`.
+    /// Matches AOSP directory filtering (`.adb_key` files only) and deduplicates identical keys.
     pub fn load_all_host_keys() -> Vec<Self> {
-        let mut keys = Vec::new();
+        let mut keys: Vec<Self> = Vec::new();
+        let mut seen: Vec<(BigUint, BigUint)> = Vec::new();
+        let mut push_unique = |k: Self| {
+            let pubk = k.public_key();
+            let id = (pubk.n().clone(), pubk.e().clone());
+            if !seen.contains(&id) {
+                seen.push(id);
+                keys.push(k);
+            }
+        };
         if let Ok(default_key) = Self::load_or_create_default() {
-            keys.push(default_key);
+            push_unique(default_key);
         }
         if let Ok(vendor) = std::env::var("ADB_VENDOR_KEYS") {
             let sep = if cfg!(windows) { ';' } else { ':' };
@@ -251,7 +344,7 @@ impl AdbKeyPair {
                 let p = Path::new(raw_entry);
                 if p.is_file() {
                     if let Ok(k) = Self::from_file(p) {
-                        keys.push(k);
+                        push_unique(k);
                     }
                 } else if p.is_dir()
                     && let Ok(rd) = std::fs::read_dir(p)
@@ -262,11 +355,11 @@ impl AdbKeyPair {
                         .collect();
                     paths.sort();
                     for f in paths {
-                        if f.extension().and_then(|e| e.to_str()) == Some("pub") {
+                        if f.extension().and_then(|e| e.to_str()) != Some("adb_key") {
                             continue;
                         }
                         if let Ok(k) = Self::from_file(&f) {
-                            keys.push(k);
+                            push_unique(k);
                         }
                     }
                 }
@@ -346,7 +439,28 @@ fn sanitize_key_comment(s: &str) -> String {
         .to_string()
 }
 
-fn write_private_key_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_file_secure(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    create_only: bool,
+) -> std::io::Result<()> {
     use rand::RngCore;
     use std::io::Write;
 
@@ -368,14 +482,14 @@ fn write_private_key_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(&tmp_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -385,11 +499,25 @@ fn write_private_key_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     drop(file);
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    if create_only {
+        // Atomic non-clobbering install: fails with AlreadyExists if target already exists.
+        match std::fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(e)
+            }
+        }
+    } else {
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn compute_n0inv_and_rr(n: &BigUint, modulus_bytes: usize) -> Result<(u32, Vec<u8>)> {
@@ -423,7 +551,8 @@ fn compute_n0inv_and_rr(n: &BigUint, modulus_bytes: usize) -> Result<(u32, Vec<u
 }
 
 /// Decode AOSP's 524-byte (2048-bit) or 1036-byte (4096-bit) `RSAPublicKey` struct into `RsaPublicKey`.
-/// Strictly validates minimum 2048-bit key size, exact modulus bit-width, `n0inv`, and `rr`.
+/// Strictly validates minimum 2048-bit key size, exact modulus bit-width, and public exponent;
+/// ignores precomputed Montgomery fields (`n0inv`, `rr`) to match AOSP `android_pubkey_decode`.
 pub fn decode_android_pubkey_raw(raw: &[u8]) -> Result<RsaPublicKey> {
     if raw.len() < 12 {
         return Err(ProtoError::Auth(format!(
@@ -611,5 +740,35 @@ mod tests {
         assert!(dir.join("adbkey.pub").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_android_wire_rejects_newline_and_control_injection() {
+        let kp = AdbKeyPair::generate().unwrap();
+        let valid = kp.to_public_key("ok@host").to_android_pubkey_line().unwrap();
+        assert!(AdbPublicKey::parse_android_wire(&valid).is_ok());
+
+        // C-07: newline/CR/embedded-NUL/control bytes in comment MUST be rejected.
+        let injected_nl = format!("{valid}\nEVILKEY attacker@evil\0");
+        assert!(AdbPublicKey::parse_android_wire(&injected_nl).is_err());
+        assert!(AdbPublicKey::parse(&injected_nl).is_err());
+
+        let injected_cr = format!("{valid}\rEVIL");
+        assert!(AdbPublicKey::parse_android_wire(&injected_cr).is_err());
+
+        let embedded_nul = format!("{valid}\0extra");
+        assert!(AdbPublicKey::parse_android_wire(&embedded_nul).is_err());
+    }
+
+    #[test]
+    fn authorized_keys_recovers_after_unclosed_pem_block() {
+        let k1 = AdbKeyPair::generate().unwrap();
+        let line1 = k1.to_public_key("after@pem").to_android_pubkey_line().unwrap();
+        let content = format!(
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n{line1}\n"
+        );
+        let parsed = AdbPublicKey::parse_authorized_keys_file(&content);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].comment(), "after@pem");
     }
 }

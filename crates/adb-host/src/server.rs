@@ -19,13 +19,34 @@ pub struct AdbServer {
     addr: SocketAddr,
     manager: Arc<DeviceManager>,
     shutdown: Arc<watch::Sender<bool>>,
+    extra_listener: Option<TcpListener>,
 }
 
 impl AdbServer {
+    /// Bind the smartsocket TCP listener(s) ahead of slow setup (dual-stack loopback `127.0.0.1`
+    /// + `[::1]` with `IPV6_V6ONLY` when binding `127.0.0.1` or `localhost`).
+    pub async fn bind_tcp_listeners(
+        bind_host: &str,
+        port: u16,
+    ) -> Result<(TcpListener, Option<TcpListener>)> {
+        let host = bind_host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+            let (v4, v6, _) = crate::forward::bind_loopback_dual_stack(port).await?;
+            return Ok((v4, v6));
+        }
+        let bind_addr = crate::client::format_host_port(host, port);
+        let listener = TcpListener::bind(&bind_addr).await?;
+        Ok((listener, None))
+    }
+
     pub async fn bind(
         bind_addr: &str,
         manager: Arc<DeviceManager>,
     ) -> Result<(Self, TcpListener)> {
+        if let Some(port) = parse_ipv4_loopback_bind_port(bind_addr) {
+            let (v4, v6, _) = crate::forward::bind_loopback_dual_stack(port).await?;
+            return Self::from_listeners(v4, v6, manager);
+        }
         let listener = TcpListener::bind(bind_addr).await?;
         Self::from_listener(listener, manager)
     }
@@ -36,12 +57,28 @@ impl AdbServer {
         listener: TcpListener,
         manager: Arc<DeviceManager>,
     ) -> Result<(Self, TcpListener)> {
+        Self::from_listeners(listener, None, manager)
+    }
+
+    /// Wrap a primary listener plus an optional secondary dual-stack loopback listener (`[::1]`).
+    pub fn from_listeners(
+        listener: TcpListener,
+        extra_listener: Option<TcpListener>,
+        manager: Arc<DeviceManager>,
+    ) -> Result<(Self, TcpListener)> {
         let addr = listener.local_addr()?;
-        info!(%addr, "radb server listening");
+        if let Some(ref extra) = extra_listener
+            && let Ok(extra_addr) = extra.local_addr()
+        {
+            info!(%addr, %extra_addr, "radb server listening (dual-stack)");
+        } else {
+            info!(%addr, "radb server listening");
+        }
         let server = Self {
             addr,
             manager,
             shutdown: Arc::new(watch::channel(false).0),
+            extra_listener,
         };
         Ok((server, listener))
     }
@@ -63,6 +100,7 @@ impl AdbServer {
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
         let manager = self.manager;
         let shutdown = self.shutdown;
+        let extra_listener = self.extra_listener;
         let mut shutdown_rx = shutdown.subscribe();
 
         loop {
@@ -70,33 +108,47 @@ impl AdbServer {
                 info!("radb server shutting down");
                 break;
             }
-            tokio::select! {
+            let accept_res = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     info!("radb server shutting down");
                     break;
                 }
-                res = listener.accept() => {
-                    match res {
-                        Ok((stream, peer)) => {
-                            let _ = stream.set_nodelay(true);
-                            trace!(%peer, "accepted 5037 client");
-                            let mgr = manager.clone();
-                            let sd = shutdown.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_client(stream, mgr, sd).await {
-                                    debug!(%peer, "client connection ended: {e}");
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            warn!("5037 accept error: {e}");
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
+                res = listener.accept() => res,
+                res = async {
+                    match extra_listener.as_ref() {
+                        Some(l) => l.accept().await,
+                        None => std::future::pending().await,
                     }
+                } => res,
+            };
+            match accept_res {
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nodelay(true);
+                    trace!(%peer, "accepted 5037 client");
+                    let mgr = manager.clone();
+                    let sd = shutdown.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_client(stream, mgr, sd).await {
+                            debug!(%peer, "client connection ended: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("5037 accept error: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn parse_ipv4_loopback_bind_port(bind_addr: &str) -> Option<u16> {
+    let (host, port_str) = bind_addr.rsplit_once(':')?;
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        port_str.parse::<u16>().ok()
+    } else {
+        None
     }
 }
 
@@ -293,11 +345,8 @@ async fn handle_host_command(
                 } else {
                     devices_proto.to_text_format().into_bytes()
                 };
-                let hdr = format!("{:04x}", bytes.len().min(0xffff));
-                if stream.write_all(hdr.as_bytes()).await.is_err()
-                    || stream.write_all(&bytes[..bytes.len().min(0xffff)]).await.is_err()
-                    || stream.flush().await.is_err()
-                {
+                if let Err(e) = adb_proto::write_protocol_bytes(stream, &bytes).await {
+                    warn!("failed writing {subcmd} frame ({} bytes): {e}", bytes.len());
                     break;
                 }
 
@@ -325,8 +374,8 @@ async fn handle_host_command(
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            // Android 17: USB_DISABLED when `ADB_USB=0`, MDNS_DISABLED when discovery is off.
-            let usb_backend = if std::env::var("ADB_USB").as_deref() == Ok("0") {
+            // Android 17: USB_DISABLED when `ADB_USB=0` or `--no-usb`, MDNS_DISABLED when discovery is off.
+            let usb_backend = if !manager.is_usb_enabled() {
                 adb_proto::proto::UsbBackend::UsbDisabled
             } else {
                 adb_proto::proto::UsbBackend::Native
@@ -356,24 +405,26 @@ async fn handle_host_command(
                     .map(|p| p.display().to_string()),
             };
             let bytes = status.encode_to_vec();
+            if bytes.len() > 0xffff {
+                write_fail(stream, "server-status payload exceeds 64 KiB frame limit").await?;
+                return Ok(HostAction::Close);
+            }
             write_okay(stream).await?;
-            let hdr = format!("{:04x}", bytes.len().min(0xffff));
-            stream.write_all(hdr.as_bytes()).await?;
-            stream.write_all(&bytes[..bytes.len().min(0xffff)]).await?;
-            stream.flush().await?;
+            adb_proto::write_protocol_bytes(stream, &bytes).await?;
             Ok(HostAction::Close)
         }
         "features" => match manager.resolve_device(&target).await {
             Ok(dev) => {
+                let enable_da = manager.handshake_config().enable_delayed_ack;
+                let host_feats: Vec<&str> = adb_proto::HOST_FEATURES
+                    .iter()
+                    .copied()
+                    .filter(|&f| enable_da || f != adb_proto::FEATURE_DELAYED_ACK)
+                    .collect();
                 let feats: Vec<&str> = dev
                     .session
                     .as_ref()
-                    .map(|s| {
-                        adb_proto::intersect_features(
-                            adb_proto::HOST_FEATURES,
-                            &s.banner().features,
-                        )
-                    })
+                    .map(|s| adb_proto::intersect_features(&host_feats, &s.banner().features))
                     .unwrap_or_default();
                 write_okay(stream).await?;
                 write_protocol_string(stream, &feats.join(",")).await?;
@@ -450,23 +501,21 @@ async fn handle_host_command(
             let mut rx = manager.subscribe_device_changes();
             let mut probe_buf = [0u8; 1];
             loop {
-                let resolved = manager.resolve_device_any_state(&effective_target).await;
+                let resolved = manager
+                    .resolve_device_for_wait(&effective_target, desired_state, is_disconnect)
+                    .await;
                 let condition_met = match resolved {
                     Err(crate::error::HostError::DeviceNotFound(_)) => is_disconnect,
-                    Err(crate::error::HostError::AmbiguousDevice(_)) => {
+                    Err(e @ crate::error::HostError::AmbiguousDevice(_)) => {
                         if is_disconnect {
                             false
                         } else {
-                            write_fail(stream, "more than one device/emulator").await?;
+                            write_fail(stream, &e.to_string()).await?;
                             return Ok(HostAction::Close);
                         }
                     }
                     Err(_) => false,
-                    Ok(d) => {
-                        !is_disconnect
-                            && (wait_state == "any"
-                                || Some(d.state) == desired_state)
-                    }
+                    Ok(_) => !is_disconnect,
                 };
 
                 if condition_met {
@@ -475,7 +524,12 @@ async fn handle_host_command(
                 }
 
                 tokio::select! {
-                    _ = rx.recv() => {}
+                    change_res = rx.recv() => {
+                        match change_res {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                     _ = wait_shutdown(shutdown) => break,
                     read_res = stream.read(&mut probe_buf) => {
                         match read_res {
@@ -530,9 +584,12 @@ async fn handle_host_command(
             let port_str = &subcmd["emulator:".len()..];
             match port_str.parse::<u16>() {
                 Ok(port) => {
+                    // Register in the shared emulator registry so retries & post-`adb root`
+                    // reconnects keep working even if the initial probe races emulator startup.
+                    manager.emulator_registry().register_port(port);
                     let mgr = manager.clone();
                     tokio::spawn(async move {
-                        let _ = mgr.connect_emulator_port(port).await;
+                        let _ = crate::emulator::probe_port(&mgr, port).await;
                     });
                     write_okay(stream).await?;
                 }
@@ -566,19 +623,20 @@ async fn handle_host_command(
             Ok(HostAction::Close)
         }
         // Unlike list-forward, AOSP `killforward-all` is scoped to the selected transport
-        // (`adb forward --remove-all` with two devices fails with "more than one device").
+        // (`adb forward --remove-all` with two devices fails with "more than one device"),
+        // while still allowing 0-device orphan cleanup when `target == Any`.
         "killforward-all" => {
-            let serial_filter = match forward_serial_filter(manager, &target).await {
+            let tid_filter = match forward_transport_filter(manager, &target).await {
                 Ok(f) => f,
                 Err(e) => {
                     write_fail(stream, &e.to_string()).await?;
                     return Ok(HostAction::Close);
                 }
             };
-            manager
-                .forwards()
-                .remove_all_for_serial(serial_filter.as_deref())
-                .await;
+            match tid_filter {
+                Some(tid) => manager.forwards().remove_all_for_transport(tid).await,
+                None => manager.forwards().remove_all_for_serial(None).await,
+            }
             // Official adb protocol sends OKAY (request accepted) + OKAY (operation succeeded).
             write_okay(stream).await?;
             write_okay(stream).await?;
@@ -590,7 +648,7 @@ async fn handle_host_command(
         }
         _ if subcmd.starts_with("killforward:") => {
             let local_spec = &subcmd["killforward:".len()..];
-            let serial_filter = match forward_serial_filter(manager, &target).await {
+            let tid_filter = match forward_transport_filter(manager, &target).await {
                 Ok(f) => f,
                 Err(e) => {
                     write_fail(stream, &e.to_string()).await?;
@@ -600,7 +658,7 @@ async fn handle_host_command(
             write_okay(stream).await?;
             match manager
                 .forwards()
-                .remove_forward(serial_filter.as_deref(), local_spec)
+                .remove_forward_for_transport(tid_filter, local_spec)
                 .await
             {
                 Ok(()) => write_okay(stream).await?,
@@ -674,12 +732,15 @@ async fn handle_host_command(
         // Android 17 `host:list-mdns-known-hosts`: the raw `adb_known_hosts.pb` as one
         // length-prefixed frame.
         "list-mdns-known-hosts" => {
-            let bytes = crate::pairing::known_hosts_file_bytes();
+            let bytes = tokio::task::spawn_blocking(crate::pairing::known_hosts_file_bytes)
+                .await
+                .unwrap_or_default();
+            if bytes.len() > 0xffff {
+                write_fail(stream, "known hosts payload exceeds 64 KiB frame limit").await?;
+                return Ok(HostAction::Close);
+            }
             write_okay(stream).await?;
-            let n = bytes.len().min(0xffff);
-            stream.write_all(format!("{n:04x}").as_bytes()).await?;
-            stream.write_all(&bytes[..n]).await?;
-            stream.flush().await?;
+            adb_proto::write_protocol_bytes(stream, &bytes).await?;
             Ok(HostAction::Close)
         }
         // Android 17 `host:track-mdns-services`: an `MdnsServices` frame now and on every change.
@@ -688,13 +749,12 @@ async fn handle_host_command(
             write_okay(stream).await?;
             let mut rx = manager.mdns().subscribe_changes();
             loop {
-                let known = crate::pairing::known_hosts();
+                let known = tokio::task::spawn_blocking(crate::pairing::known_hosts)
+                    .await
+                    .unwrap_or_default();
                 let bytes = manager.mdns().services_proto(&known).encode_to_vec();
-                let n = bytes.len().min(0xffff);
-                if stream.write_all(format!("{n:04x}").as_bytes()).await.is_err()
-                    || stream.write_all(&bytes[..n]).await.is_err()
-                    || stream.flush().await.is_err()
-                {
+                if let Err(e) = adb_proto::write_protocol_bytes(stream, &bytes).await {
+                    warn!("failed writing track-mdns-services frame ({} bytes): {e}", bytes.len());
                     break;
                 }
                 let mut probe_buf = [0u8; 1];
@@ -912,14 +972,21 @@ async fn wait_shutdown(shutdown: &Arc<watch::Sender<bool>>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
-/// Resolve `TransportTarget` to an owning serial filter for forward list/kill (None = all devices).
-async fn forward_serial_filter(
+/// Resolve `TransportTarget` to an owning `transport_id` filter for forward kill commands.
+///
+/// Matches AOSP `adb 34`: multi-device ambiguity is an error, while `TransportTarget::Any` with
+/// zero connected devices returns `Ok(None)` so orphaned forwards can still be cleaned up.
+async fn forward_transport_filter(
     manager: &Arc<DeviceManager>,
     target: &TransportTarget,
-) -> std::result::Result<Option<String>, crate::error::HostError> {
-    // AOSP acquires a transport for these too: an ambiguous "any" target is an error.
-    manager
-        .resolve_device_any_state(target)
-        .await
-        .map(|d| Some(d.serial.clone()))
+) -> std::result::Result<Option<u64>, crate::error::HostError> {
+    match manager.resolve_device_any_state(target).await {
+        Ok(d) => Ok(Some(d.transport_id)),
+        Err(crate::error::HostError::DeviceNotFound(_))
+            if matches!(target, TransportTarget::Any) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }

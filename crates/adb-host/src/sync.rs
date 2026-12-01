@@ -53,6 +53,8 @@ pub struct TransferStats {
     pub files_transferred: u64,
     pub files_skipped: u64,
     pub total_bytes: u64,
+    /// True if any top-level pulled source resolved to a directory (following symlinks).
+    pub source_is_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +75,8 @@ impl RemoteStat {
 const MAX_DEFERRED_ACKS: usize = 64;
 
 pub struct SyncClient {
+    client: HostClient,
+    target: TransportTarget,
     stream: TcpStream,
     /// AOSP `deferred_acknowledgements`: remote paths whose SEND was written but whose OKAY/FAIL
     /// has not been read yet (pushes are pipelined instead of one round trip per file).
@@ -115,6 +119,8 @@ impl SyncClient {
             supports_v2 && features_set.contains(FEATURE_SENDRECV_V2_DRY_RUN_SEND);
 
         Ok(Self {
+            client: client.clone(),
+            target: target.clone(),
             stream,
             pending_acks: std::collections::VecDeque::new(),
             supports_stat_v2,
@@ -276,7 +282,9 @@ impl SyncClient {
             }
             let mut name_buf = vec![0u8; namelen];
             self.stream.read_exact(&mut name_buf).await?;
-            entries.push(SyncDentV1::decode(&header, &name_buf));
+            let dent = SyncDentV1::try_decode(&header, &name_buf)
+                .ok_or_else(|| HostError::Other("invalid list_v1 DENT entry".into()))?;
+            entries.push(dent);
         }
 
         Ok(entries)
@@ -313,7 +321,9 @@ impl SyncClient {
             }
             let mut name_buf = vec![0u8; namelen];
             self.stream.read_exact(&mut name_buf).await?;
-            entries.push(SyncDentV2::decode(&header, &name_buf));
+            let dent = SyncDentV2::try_decode(&header, &name_buf)
+                .ok_or_else(|| HostError::Other("invalid list_v2 DNT2 entry".into()))?;
+            entries.push(dent);
         }
 
         Ok(entries)
@@ -336,15 +346,35 @@ impl SyncClient {
         }
     }
 
-    async fn write_data_chunks(&mut self, bytes: &[u8]) -> Result<()> {
+    /// Write bytes for an in-progress push; if writing fails (e.g. `BrokenPipe` because the
+    /// device already sent `ID_FAIL` like `Read-only file system` and closed the stream), drain
+    /// pending acknowledgements to surface the real remote `ID_FAIL` error verbatim.
+    async fn write_push_bytes(&mut self, bytes: &[u8], current_path: &str) -> Result<()> {
+        match self.stream.write_all(bytes).await {
+            Ok(()) => Ok(()),
+            Err(io_err) => {
+                self.pending_acks.push_back(current_path.to_string());
+                while !self.pending_acks.is_empty() {
+                    match self.read_one_ack().await {
+                        Ok(()) => continue,
+                        Err(e @ HostError::Other(_)) => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                Err(io_err.into())
+            }
+        }
+    }
+
+    async fn write_data_chunks(&mut self, bytes: &[u8], current_path: &str) -> Result<()> {
         let mut rem = bytes;
         while !rem.is_empty() {
             let n = rem.len().min(SYNC_DATA_MAX);
             let mut hdr = [0u8; 8];
             hdr[0..4].copy_from_slice(&ID_DATA);
             hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            self.stream.write_all(&hdr).await?;
-            self.stream.write_all(&rem[..n]).await?;
+            self.write_push_bytes(&hdr, current_path).await?;
+            self.write_push_bytes(&rem[..n], current_path).await?;
             rem = &rem[n..];
         }
         Ok(())
@@ -453,19 +483,19 @@ impl SyncClient {
             };
             if data.len() > SYNC_DATA_MAX {
                 // Grew since stat(): fall back to chunked writes.
-                self.stream.write_all(&req).await?;
-                self.write_data_chunks(&data).await?;
-                self.stream.write_all(&done).await?;
+                self.write_push_bytes(&req, remote_path).await?;
+                self.write_data_chunks(&data, remote_path).await?;
+                self.write_push_bytes(&done, remote_path).await?;
             } else {
                 if !data.is_empty() {
                     push_data(&mut req, &data);
                 }
                 req.extend_from_slice(&done);
-                self.stream.write_all(&req).await?;
+                self.write_push_bytes(&req, remote_path).await?;
             }
             data.len() as u64
         } else {
-            self.stream.write_all(&req).await?;
+            self.write_push_bytes(&req, remote_path).await?;
             let mut file = File::open(local_path).await?;
             let mut encoder = SyncStreamEncoder::new(effective_comp)
                 .map_err(|e| HostError::Other(format!("encoder init failed: {e}")))?;
@@ -484,7 +514,7 @@ impl SyncClient {
                     .push_chunk(&raw_buf[..n], &mut enc_buf)
                     .map_err(|e| HostError::Other(format!("compression failed: {e}")))?;
                 if !enc_buf.is_empty() {
-                    self.write_data_chunks(&enc_buf).await?;
+                    self.write_data_chunks(&enc_buf, remote_path).await?;
                 }
             }
             enc_buf.clear();
@@ -492,9 +522,9 @@ impl SyncClient {
                 .finish(&mut enc_buf)
                 .map_err(|e| HostError::Other(format!("compression finalize failed: {e}")))?;
             if !enc_buf.is_empty() {
-                self.write_data_chunks(&enc_buf).await?;
+                self.write_data_chunks(&enc_buf, remote_path).await?;
             }
-            self.stream.write_all(&done).await?;
+            self.write_push_bytes(&done, remote_path).await?;
             total_raw
         };
 
@@ -617,6 +647,51 @@ impl SyncClient {
         Ok(stats)
     }
 
+    async fn create_remote_dirs(&self, dirs: &[String]) -> Result<()> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        // Batch remote `mkdir -p` invocations so each command stays well under smartsocket 64 KiB.
+        const MAX_CMD_BYTES: usize = 16 * 1024;
+        let mut batch = String::from("mkdir -p");
+        let mut count = 0usize;
+        for dir in dirs {
+            let escaped = crate::client::escape_shell_arg(dir);
+            if count > 0 && batch.len() + 1 + escaped.len() > MAX_CMD_BYTES {
+                self.run_mkdir_batch(&batch).await?;
+                batch.clear();
+                batch.push_str("mkdir -p");
+                count = 0;
+            }
+            batch.push(' ');
+            batch.push_str(&escaped);
+            count += 1;
+        }
+        if count > 0 {
+            self.run_mkdir_batch(&batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_mkdir_batch(&self, cmd: &str) -> Result<()> {
+        let stream_res = match self
+            .client
+            .open_device_service(&self.target, &format!("exec:{cmd}"))
+            .await
+        {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                self.client
+                    .open_device_service(&self.target, &format!("shell:{cmd}"))
+                    .await
+            }
+        };
+        let mut s = stream_res?;
+        let mut sink = Vec::new();
+        let _ = s.read_to_end(&mut sink).await;
+        Ok(())
+    }
+
     async fn push_dir_recursive(
         &mut self,
         local_dir: &Path,
@@ -626,11 +701,16 @@ impl SyncClient {
         stats: &mut TransferStats,
     ) -> Result<()> {
         let mut stack = vec![(local_dir.to_path_buf(), remote_dir.to_string())];
+        let mut empty_dirs = Vec::new();
         while let Some((cur_local, cur_remote)) = stack.pop() {
             let mut rd = tokio::fs::read_dir(&cur_local).await?;
             let mut children = Vec::new();
             while let Some(entry) = rd.next_entry().await? {
                 children.push(entry.path());
+            }
+            if children.is_empty() {
+                empty_dirs.push(cur_remote);
+                continue;
             }
             children.sort();
             for child in children {
@@ -654,6 +734,15 @@ impl SyncClient {
                     )
                     .await?;
                 }
+            }
+        }
+        if !empty_dirs.is_empty() {
+            if opts.list_only {
+                for d in &empty_dirs {
+                    println!("would mkdir: {d}");
+                }
+            } else if !opts.dry_run {
+                self.create_remote_dirs(&empty_dirs).await?;
             }
         }
         Ok(())
@@ -795,13 +884,7 @@ impl SyncClient {
                 self.stream.read_exact(&mut chunk).await?;
 
                 if local_file.is_none() {
-                    local_file = Some(
-                        std::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(local_path)?,
-                    );
+                    local_file = Some(open_pull_output_file(local_path)?);
                 }
                 // Stream decoded slices (each <= 64 KiB) straight to disk: O(1) RAM even for
                 // highly-compressible / sparse files.
@@ -818,13 +901,7 @@ impl SyncClient {
                 total_written += written_now;
             } else if id == ID_DONE {
                 if local_file.is_none() {
-                    local_file = Some(
-                        std::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(local_path)?,
-                    );
+                    local_file = Some(open_pull_output_file(local_path)?);
                 }
                 let f = local_file.as_mut().unwrap();
                 let mut written_now = 0u64;
@@ -915,12 +992,18 @@ impl SyncClient {
             }
             let local_target = if dst_is_dir {
                 let base = remote_basename(remote_src);
+                if !is_safe_entry_name(base) {
+                    return Err(HostError::Other(format!(
+                        "refusing unsafe remote path basename {base:?} from '{remote_src}' (path traversal)"
+                    )));
+                }
                 local_dst.join(base)
             } else {
                 local_dst.to_path_buf()
             };
 
             if rstat.is_dir() {
+                stats.source_is_dir = true;
                 self.pull_dir_recursive(remote_src, &local_target, compression, opts, &mut stats)
                     .await?;
             } else {
@@ -1035,8 +1118,29 @@ impl SyncClient {
     }
 }
 
+/// Unlink any pre-existing symlink or read-only file before opening `local_path` for writing
+/// (with `O_NOFOLLOW` on Unix), so pulling over a `0444` file succeeds and pre-existing local
+/// symlinks are never followed into unintended locations.
+pub(crate) fn open_pull_output_file(local_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(local_path) {
+        let is_symlink = meta.file_type().is_symlink();
+        let is_readonly = meta.permissions().readonly();
+        if is_symlink || is_readonly {
+            std::fs::remove_file(local_path)?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(local_path)
+}
+
 /// Reject remote dentry names that could escape the local destination directory.
-fn is_safe_entry_name(name: &str) -> bool {
+pub(crate) fn is_safe_entry_name(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return false;
     }

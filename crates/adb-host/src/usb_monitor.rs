@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use adb_transport::discover_adb_usb_devices;
@@ -11,6 +11,21 @@ use tracing::{debug, trace, warn};
 use crate::manager::DeviceManager;
 
 const UNAUTHORIZED_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+
+/// RAII guard that removes `usb_path` from `in_flight` when the USB attach task completes or aborts.
+struct InFlightGuard {
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    usb_path: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.usb_path);
+    }
+}
 
 /// Spawn a background USB monitor using `nusb::watch_devices()` + initial scan & periodic resync.
 pub fn spawn_usb_monitor(manager: Arc<DeviceManager>) -> JoinHandle<()> {
@@ -26,8 +41,16 @@ pub fn spawn_usb_monitor_filtered(
     tokio::spawn(async move {
         let last_attempt: Arc<Mutex<HashMap<String, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let in_flight: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
 
-        scan_once(&manager, &last_attempt, true, one_device.as_deref()).await;
+        scan_once(
+            &manager,
+            &last_attempt,
+            &in_flight,
+            true,
+            one_device.as_deref(),
+        )
+        .await;
 
         let watcher = nusb::watch_devices();
         match watcher {
@@ -39,8 +62,31 @@ pub fn spawn_usb_monitor_filtered(
                         ev = events.next() => {
                             match ev {
                                 Some(_event) => {
+                                    // Debounce and coalesce burst udev events into one bus scan.
                                     tokio::time::sleep(Duration::from_millis(150)).await;
-                                    scan_once(&manager, &last_attempt, true, one_device.as_deref()).await;
+                                    let mut ended = false;
+                                    for _ in 0..64 {
+                                        match futures_lite::future::poll_once(events.next()).await {
+                                            Some(Some(_)) => continue,
+                                            Some(None) => {
+                                                ended = true;
+                                                break;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    scan_once(
+                                        &manager,
+                                        &last_attempt,
+                                        &in_flight,
+                                        true,
+                                        one_device.as_deref(),
+                                    )
+                                    .await;
+                                    if ended {
+                                        warn!("USB hotplug stream ended; falling back to polling");
+                                        break;
+                                    }
                                 }
                                 None => {
                                     warn!("USB hotplug stream ended; falling back to polling");
@@ -49,7 +95,14 @@ pub fn spawn_usb_monitor_filtered(
                             }
                         }
                         _ = resync.tick() => {
-                            scan_once(&manager, &last_attempt, false, one_device.as_deref()).await;
+                            scan_once(
+                                &manager,
+                                &last_attempt,
+                                &in_flight,
+                                false,
+                                one_device.as_deref(),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -62,7 +115,14 @@ pub fn spawn_usb_monitor_filtered(
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            scan_once(&manager, &last_attempt, false, one_device.as_deref()).await;
+            scan_once(
+                &manager,
+                &last_attempt,
+                &in_flight,
+                false,
+                one_device.as_deref(),
+            )
+            .await;
         }
     })
 }
@@ -76,6 +136,7 @@ fn matches_one_device(info: &adb_transport::UsbAdbDeviceInfo, filter: &str) -> b
 async fn scan_once(
     manager: &Arc<DeviceManager>,
     last_attempt: &Arc<Mutex<HashMap<String, Instant>>>,
+    in_flight: &Arc<StdMutex<HashSet<String>>>,
     force_retry: bool,
     one_device: Option<&str>,
 ) {
@@ -115,8 +176,10 @@ async fn scan_once(
 
         {
             let mut attempts = last_attempt.lock().await;
-            // Hotplug `force_retry` still honours a short 2s in-flight guard so rapid udev bursts
-            // never spawn duplicate concurrent `open()` + handshake attempts on the same device.
+            let mut active = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if active.contains(&usb_path) {
+                continue;
+            }
             let backoff = if force_retry {
                 Duration::from_secs(2)
             } else {
@@ -127,7 +190,8 @@ async fn scan_once(
             {
                 continue;
             }
-            attempts.insert(usb_path, now);
+            attempts.insert(usb_path.clone(), now);
+            active.insert(usb_path.clone());
         }
 
         debug!(
@@ -137,7 +201,12 @@ async fn scan_once(
             "found ADB USB device"
         );
         let mgr = manager.clone();
+        let guard = InFlightGuard {
+            in_flight: in_flight.clone(),
+            usb_path,
+        };
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err(e) = mgr.connect_usb_device(&info).await {
                 debug!(serial = %info.serial, "failed to attach USB device: {e}");
             }

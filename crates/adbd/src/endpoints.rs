@@ -145,11 +145,17 @@ pub async fn connect_endpoint(dest: &str) -> io::Result<Box<dyn AsyncEndpoint>> 
     }
 
     if let Some(path) = dest.strip_prefix("dev-raw:") {
-        return open_dev_endpoint(path, true);
+        let owned = path.to_string();
+        return tokio::task::spawn_blocking(move || open_dev_endpoint(&owned, true))
+            .await
+            .map_err(io::Error::other)?;
     }
 
     if let Some(path) = dest.strip_prefix("dev:") {
-        return open_dev_endpoint(path, false);
+        let owned = path.to_string();
+        return tokio::task::spawn_blocking(move || open_dev_endpoint(&owned, false))
+            .await
+            .map_err(io::Error::other)?;
     }
 
     Err(io::Error::new(
@@ -390,72 +396,77 @@ fn bind_v6_loopback_only(port: u16) -> io::Result<TcpListener> {
     }
 }
 
-/// Bind a filesystem Unix socket, refusing to replace non-socket files. Records the
-/// `(st_dev, st_ino)` of the new socket node for TOCTOU-safe cleanup, and sets mode 0660.
+/// Bind a filesystem Unix socket without any `0777` exposure window under Android's `umask(0)`,
+/// refusing to replace non-socket files and never following symlinks during `chmod`.
+///
+/// Strategy: create a private `0o700` sibling staging directory, bind the socket inside it,
+/// `chmod` the staged socket to `0o660`, atomically `rename()` it onto `path`, and remove the
+/// staging directory — eliminating both the world-writable bind window and any TOCTOU `chmod` race.
 fn bind_fs_unix(path: &str) -> io::Result<(UnixListener, SocketFileId)> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+
+    // Refuse to clobber any existing non-socket file or symlink.
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && !meta.file_type().is_socket()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to remove non-socket file '{path}'"),
+        ));
+    }
+
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".radbd_sock_stage_{}_{seq}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)?;
+    // Explicitly enforce 0o700 even under umask(0).
+    if let Err(e) = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700)) {
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(e);
+    }
+
+    let staged_sock = stage_dir.join("s");
+    let res = (|| -> io::Result<(UnixListener, SocketFileId)> {
+        let listener = UnixListener::bind(&staged_sock)?;
+        std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o660))?;
+        let meta = std::fs::symlink_metadata(&staged_sock)?;
         if !meta.file_type().is_socket() {
+            return Err(io::Error::other("staged path is not a socket"));
+        }
+        // Re-check target right before atomic rename (still refuses replacing non-sockets).
+        if let Ok(existing) = std::fs::symlink_metadata(target)
+            && !existing.file_type().is_socket()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("refusing to remove non-socket file '{path}'"),
+                format!("refusing to replace non-socket file '{path}'"),
             ));
         }
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-
-    // Identify the node we just created without following symlinks: open it with
-    // O_PATH|O_NOFOLLOW and fstat the resulting fd.
-    let id = (|| -> io::Result<SocketFileId> {
-        let cpath = std::ffi::CString::new(path)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let node = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(node.as_raw_fd(), &mut st) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
-            return Err(io::Error::other(format!(
-                "'{path}' was replaced by a non-socket right after bind"
-            )));
-        }
-        // chmod the exact inode via the O_PATH magic link (no symlink race on `path`).
-        let proc_path = format!("/proc/self/fd/{}", node.as_raw_fd());
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&proc_path, std::fs::Permissions::from_mode(0o660)).is_err() {
-            // Fallback (no /proc): re-verify identity, then chmod by path.
-            let meta = std::fs::symlink_metadata(path)?;
-            if meta.file_type().is_socket()
-                && meta.dev() == st.st_dev as u64
-                && meta.ino() == st.st_ino as u64
-            {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-            }
-        }
-        Ok(SocketFileId {
-            path: path.to_string(),
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-        })
+        std::fs::rename(&staged_sock, target)?;
+        Ok((
+            listener,
+            SocketFileId {
+                path: path.to_string(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+        ))
     })();
 
-    match id {
-        Ok(id) => Ok((listener, id)),
-        Err(e) => {
-            drop(listener);
-            Err(e)
-        }
-    }
+    let _ = std::fs::remove_file(&staged_sock);
+    let _ = std::fs::remove_dir(&stage_dir);
+    res
 }
 
 /// Build an abstract-namespace `sockaddr_un` for `name` (returns `(addr, len)`).
@@ -620,7 +631,7 @@ impl AsyncRead for AsyncRawFdStream {
                 Poll::Pending => return Poll::Pending,
             };
             let dst = buf.initialize_unfilled();
-            match guard.try_io(|inner| {
+            match guard.try_io(|inner| loop {
                 let n = unsafe {
                     libc::read(
                         inner.as_raw_fd(),
@@ -629,9 +640,13 @@ impl AsyncRead for AsyncRawFdStream {
                     )
                 };
                 if n < 0 {
-                    Err(io::Error::last_os_error())
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 } else {
-                    Ok(n as usize)
+                    return Ok(n as usize);
                 }
             }) {
                 Ok(Ok(n)) => {
@@ -657,7 +672,7 @@ impl AsyncWrite for AsyncRawFdStream {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             };
-            match guard.try_io(|inner| {
+            match guard.try_io(|inner| loop {
                 let n = unsafe {
                     libc::write(
                         inner.as_raw_fd(),
@@ -666,9 +681,13 @@ impl AsyncWrite for AsyncRawFdStream {
                     )
                 };
                 if n < 0 {
-                    Err(io::Error::last_os_error())
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 } else {
-                    Ok(n as usize)
+                    return Ok(n as usize);
                 }
             }) {
                 Ok(res) => return Poll::Ready(res),
@@ -745,6 +764,25 @@ fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpo
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "dev endpoint must be under /dev/",
+        ));
+    }
+    // Reject dangerous hardware/memory/watchdog character devices that should never be opened
+    // via ADB `dev:` forwarding.
+    const BLOCKED_DEV_PREFIXES: &[&str] = &[
+        "/dev/mem",
+        "/dev/kmem",
+        "/dev/port",
+        "/dev/watchdog",
+        "/dev/nvram",
+        "/dev/kmsg",
+    ];
+    if BLOCKED_DEV_PREFIXES
+        .iter()
+        .any(|p| canonical_str == *p || canonical_str.starts_with(p))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to open restricted device '{canonical_str}'"),
         ));
     }
     let cpath =

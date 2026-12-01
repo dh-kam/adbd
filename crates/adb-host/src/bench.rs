@@ -56,6 +56,7 @@ pub struct BenchSuite {
     #[allow(dead_code)]
     target: TransportTarget,
     fwd_port: u16,
+    is_mock: bool,
     _cleanup: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -114,7 +115,10 @@ impl BenchSuite {
                     if external_server {
                         tokio::spawn(async move {
                             let _ = client
-                                .forward_command(&format!("host:killforward:tcp:{port}"), false)
+                                .forward_command_no_autostart(
+                                    &format!("host:killforward:tcp:{port}"),
+                                    false,
+                                )
                                 .await;
                         });
                     }
@@ -125,6 +129,7 @@ impl BenchSuite {
                 client: effective_client.clone(),
                 target,
                 fwd_port,
+                is_mock: true,
                 _cleanup: Some(Box::new(CleanGuard {
                     fwd_port,
                     client: effective_client,
@@ -151,6 +156,7 @@ impl BenchSuite {
                 client,
                 target,
                 fwd_port,
+                is_mock: false,
                 _cleanup: None,
             })
         }
@@ -328,10 +334,19 @@ impl BenchSuite {
     pub async fn teardown(mut self) {
         let port = self.fwd_port;
         let client = self.client.clone();
+        let is_mock = self.is_mock;
         self._cleanup.take();
-        let _ = client
-            .forward_command(&format!("{}killforward:tcp:{port}", crate::client::host_prefix(&self.target)), false)
-            .await;
+        if !is_mock {
+            let _ = client
+                .forward_command_no_autostart(
+                    &format!(
+                        "{}killforward:tcp:{port}",
+                        crate::client::host_prefix(&self.target)
+                    ),
+                    false,
+                )
+                .await;
+        }
     }
 }
 

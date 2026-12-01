@@ -19,6 +19,8 @@ use tracing::{debug, error, info, warn};
 
 /// Default ports permitted as `CONNECT` destinations.
 pub const DEFAULT_CONNECT_PORTS: &[u16] = &[443, 8443];
+/// Default ports permitted as plain HTTP proxy destinations.
+pub const DEFAULT_HTTP_PORTS: &[u16] = &[80, 443, 8000, 8080, 8443, 8888];
 /// Maximum number of concurrently served proxy connections (listener + `http-proxy:` service).
 pub const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 64;
 /// Timeout for receiving the complete request header block.
@@ -27,6 +29,10 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for establishing the upstream TCP connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle timeout for relayed proxy tunnels (prevents 64 idle sockets permanently DoS'ing the proxy).
+pub const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded write timeout for error/status replies to slowloris clients.
+const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 static PROXY_CONNECTION_LIMIT: LazyLock<Semaphore> =
@@ -47,6 +53,9 @@ pub struct HttpProxyPolicy {
     /// Ports allowed as `CONNECT` tunnel destinations. `None` allows any non-zero port
     /// (only intended for local test policies). Default: `Some(&[443, 8443])`.
     pub connect_allowed_ports: Option<&'static [u16]>,
+    /// Ports allowed for plain HTTP proxy requests. `None` allows any non-zero port
+    /// (local test policies only). Default: `Some(DEFAULT_HTTP_PORTS)`.
+    pub http_allowed_ports: Option<&'static [u16]>,
 }
 
 impl Default for HttpProxyPolicy {
@@ -56,6 +65,7 @@ impl Default for HttpProxyPolicy {
             block_loopback: true,
             block_private: true,
             connect_allowed_ports: Some(DEFAULT_CONNECT_PORTS),
+            http_allowed_ports: Some(DEFAULT_HTTP_PORTS),
         }
     }
 }
@@ -69,6 +79,7 @@ impl HttpProxyPolicy {
             block_loopback: false,
             block_private: true,
             connect_allowed_ports: None,
+            http_allowed_ports: None,
         }
     }
 
@@ -78,6 +89,17 @@ impl HttpProxyPolicy {
             return false;
         }
         match self.connect_allowed_ports {
+            Some(ports) => ports.contains(&port),
+            None => true,
+        }
+    }
+
+    /// Whether `port` is an allowed plain HTTP destination port under this policy.
+    pub fn is_http_port_allowed(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        match self.http_allowed_ports {
             Some(ports) => ports.contains(&port),
             None => true,
         }
@@ -111,9 +133,7 @@ pub async fn run_http_proxy_listener_with_policy(
             }
             Err(e) => {
                 error!("http proxy accept error: {e}");
-                if matches!(e.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE)) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
@@ -140,6 +160,60 @@ const RESP_503: &[u8] =
 const RESP_504: &[u8] =
     b"HTTP/1.1 504 Gateway Timeout\r\nProxy-Agent: RustAdbd-Proxy/1.0\r\nConnection: close\r\n\r\n";
 
+async fn write_bounded<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(ERROR_WRITE_TIMEOUT, w.write_all(data)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Relay bytes bidirectionally with an inactivity timeout so idle clients cannot hold concurrency
+/// permits forever.
+async fn relay_with_idle_timeout<A, B>(a: &mut A, b: &mut B, idle: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut a_buf = [0u8; 16 * 1024];
+    let mut b_buf = [0u8; 16 * 1024];
+    let mut a_eof = false;
+    let mut b_eof = false;
+
+    while !(a_eof && b_eof) {
+        let step = tokio::time::timeout(idle, async {
+            tokio::select! {
+                r = a.read(&mut a_buf), if !a_eof => {
+                    match r {
+                        Ok(0) => {
+                            a_eof = true;
+                            let _ = b.shutdown().await;
+                            true
+                        }
+                        Ok(n) => b.write_all(&a_buf[..n]).await.is_ok(),
+                        Err(_) => false,
+                    }
+                }
+                r = b.read(&mut b_buf), if !b_eof => {
+                    match r {
+                        Ok(0) => {
+                            b_eof = true;
+                            let _ = a.shutdown().await;
+                            true
+                        }
+                        Ok(n) => a.write_all(&b_buf[..n]).await.is_ok(),
+                        Err(_) => false,
+                    }
+                }
+            }
+        })
+        .await;
+        match step {
+            Ok(true) => {}
+            _ => break,
+        }
+    }
+}
+
 /// Handle a single proxy client connection with an explicit SSRF policy.
 pub async fn handle_proxy_client_with_policy<S>(
     mut client: S,
@@ -151,7 +225,7 @@ where
     // Global concurrency cap shared by the standalone listener and the `http-proxy:` service.
     let Ok(_permit) = PROXY_CONNECTION_LIMIT.try_acquire() else {
         warn!("HTTP PROXY: concurrency limit reached; rejecting connection");
-        let _ = client.write_all(RESP_503).await;
+        let _ = write_bounded(&mut client, RESP_503).await;
         return Ok(());
     };
 
@@ -165,13 +239,13 @@ where
         Ok(Ok(HeaderRead::Complete(end))) => end,
         Ok(Ok(HeaderRead::Eof)) => return Ok(()),
         Ok(Ok(HeaderRead::TooLarge)) => {
-            let _ = client.write_all(RESP_431).await;
+            let _ = write_bounded(&mut client, RESP_431).await;
             return Ok(());
         }
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             debug!("HTTP PROXY: timed out reading request headers");
-            let _ = client.write_all(RESP_408).await;
+            let _ = write_bounded(&mut client, RESP_408).await;
             return Ok(());
         }
     };
@@ -181,7 +255,7 @@ where
         Ok(r) => r,
         Err(reason) => {
             debug!("HTTP PROXY: bad request: {reason}");
-            let _ = client.write_all(RESP_400).await;
+            let _ = write_bounded(&mut client, RESP_400).await;
             return Ok(());
         }
     };
@@ -191,7 +265,15 @@ where
             "HTTP PROXY: CONNECT to disallowed port {}:{}",
             req.host, req.port
         );
-        let _ = client.write_all(RESP_403).await;
+        let _ = write_bounded(&mut client, RESP_403).await;
+        return Ok(());
+    }
+    if !req.is_connect && !policy.is_http_port_allowed(req.port) {
+        debug!(
+            "HTTP PROXY: HTTP request to disallowed port {}:{}",
+            req.host, req.port
+        );
+        let _ = write_bounded(&mut client, RESP_403).await;
         return Ok(());
     }
 
@@ -202,17 +284,17 @@ where
                 "HTTP PROXY: blocked forbidden destination {}:{}",
                 req.host, req.port
             );
-            let _ = client.write_all(RESP_403).await;
+            let _ = write_bounded(&mut client, RESP_403).await;
             return Ok(());
         }
         Err(ResolveError::LookupFailed(e)) => {
             debug!("HTTP PROXY: failed to resolve {}:{}: {e}", req.host, req.port);
-            let _ = client.write_all(RESP_502).await;
+            let _ = write_bounded(&mut client, RESP_502).await;
             return Ok(());
         }
         Err(ResolveError::Timeout) => {
             debug!("HTTP PROXY: DNS timeout for {}:{}", req.host, req.port);
-            let _ = client.write_all(RESP_504).await;
+            let _ = write_bounded(&mut client, RESP_504).await;
             return Ok(());
         }
     };
@@ -226,12 +308,12 @@ where
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 debug!("HTTP PROXY: failed to connect to {resolved_addr}: {e}");
-                let _ = client.write_all(RESP_502).await;
+                let _ = write_bounded(&mut client, RESP_502).await;
                 return Ok(());
             }
             Err(_) => {
                 debug!("HTTP PROXY: connect timeout to {resolved_addr}");
-                let _ = client.write_all(RESP_504).await;
+                let _ = write_bounded(&mut client, RESP_504).await;
                 return Ok(());
             }
         };
@@ -239,29 +321,78 @@ where
 
     if req.is_connect {
         let resp = b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: RustAdbd-Proxy/1.0\r\n\r\n";
-        if client.write_all(resp).await.is_err() {
+        if !write_bounded(&mut client, resp).await {
             return Ok(());
         }
-    } else {
-        // Reconstruct the request with an origin-form target, stripped hop-by-hop headers and
-        // a forced `Connection: close` so a keep-alive client cannot reuse the upstream socket.
-        let mut rewritten = format!("{} {} {}\r\n", req.method, req.path, req.version);
-        for (name, value) in &req.headers {
-            rewritten.push_str(name);
-            rewritten.push_str(": ");
-            rewritten.push_str(value);
-            rewritten.push_str("\r\n");
-        }
-        rewritten.push_str("Connection: close\r\n\r\n");
-        if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+        if !leftover.is_empty() && !write_bounded(&mut upstream, &leftover).await {
             return Ok(());
         }
-    }
-
-    if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+        relay_with_idle_timeout(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
         return Ok(());
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+
+    // Plain HTTP: enforce single-request framing so pipelined unvalidated requests after the first
+    // body can NEVER be smuggled through to upstream.
+    let mut rewritten = format!("{} {} {}\r\n", req.method, req.path, req.version);
+    for (name, value) in &req.headers {
+        rewritten.push_str(name);
+        rewritten.push_str(": ");
+        rewritten.push_str(value);
+        rewritten.push_str("\r\n");
+    }
+    rewritten.push_str("Connection: close\r\n\r\n");
+    if !write_bounded(&mut upstream, rewritten.as_bytes()).await {
+        return Ok(());
+    }
+
+    if req.has_transfer_encoding {
+        // Chunked request body: relay with idle timeout (upstream `Connection: close` still stops
+        // reuse after the first request, and we reject any Transfer-Encoding other than chunked).
+        if !leftover.is_empty() && !write_bounded(&mut upstream, &leftover).await {
+            return Ok(());
+        }
+        relay_with_idle_timeout(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
+        return Ok(());
+    }
+
+    let expected_body = req.content_length.unwrap_or(0);
+    if (leftover.len() as u64) > expected_body {
+        // Client pipelined extra bytes past Content-Length: refuse smuggling attempt.
+        let _ = write_bounded(&mut client, RESP_400).await;
+        return Ok(());
+    }
+    if !leftover.is_empty() && !write_bounded(&mut upstream, &leftover).await {
+        return Ok(());
+    }
+    let mut remaining = expected_body - (leftover.len() as u64);
+    let mut body_buf = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(body_buf.len());
+        match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, client.read(&mut body_buf[..want])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                if !write_bounded(&mut upstream, &body_buf[..n]).await {
+                    return Ok(());
+                }
+                remaining -= n as u64;
+            }
+        }
+    }
+    let _ = upstream.shutdown().await;
+
+    // Stream upstream response back to client with idle timeout (no further client->upstream bytes).
+    let mut resp_buf = [0u8; 16 * 1024];
+    loop {
+        match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, upstream.read(&mut resp_buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                if !write_bounded(&mut client, &resp_buf[..n]).await {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = client.shutdown().await;
     Ok(())
 }
 
@@ -307,6 +438,10 @@ struct ProxyRequest {
     port: u16,
     /// Origin-form path (empty for CONNECT).
     path: String,
+    /// Validated `Content-Length` if present.
+    content_length: Option<u64>,
+    /// Whether `Transfer-Encoding` is present.
+    has_transfer_encoding: bool,
     /// Forwardable end-to-end headers (hop-by-hop already removed).
     headers: Vec<(String, String)>,
 }
@@ -408,20 +543,28 @@ fn parse_request(header: &[u8]) -> Result<ProxyRequest, &'static str> {
     if has_transfer_encoding && !content_lengths.is_empty() {
         return Err("both Transfer-Encoding and Content-Length present");
     }
-    if let Some(first) = content_lengths.first() {
+    if content_lengths.len() > 1 {
+        return Err("duplicate Content-Length headers");
+    }
+    let parsed_content_length = if let Some(first) = content_lengths.first() {
         if !first.bytes().all(|b| b.is_ascii_digit()) || first.is_empty() {
             return Err("invalid Content-Length");
         }
-        if content_lengths.iter().any(|v| v != first) {
-            return Err("conflicting Content-Length headers");
-        }
-    }
+        let cl = first
+            .parse::<u64>()
+            .map_err(|_| "Content-Length overflows u64")?;
+        Some(cl)
+    } else {
+        None
+    };
     // Drop headers nominated as hop-by-hop by the `Connection` header (RFC 9110 §7.6.1),
-    // but never let a client strip `Host`.
+    // but NEVER let a client strip framing or authority headers (`Host`, `Content-Length`,
+    // `Transfer-Encoding`).
     if !connection_tokens.is_empty() {
         headers.retain(|(n, _)| {
             let l = n.to_ascii_lowercase();
-            l == "host" || !connection_tokens.contains(&l)
+            matches!(l.as_str(), "host" | "content-length" | "transfer-encoding")
+                || !connection_tokens.contains(&l)
         });
     }
 
@@ -435,6 +578,8 @@ fn parse_request(header: &[u8]) -> Result<ProxyRequest, &'static str> {
             host,
             port,
             path: String::new(),
+            content_length: parsed_content_length,
+            has_transfer_encoding,
             headers,
         });
     }
@@ -477,6 +622,8 @@ fn parse_request(header: &[u8]) -> Result<ProxyRequest, &'static str> {
         host,
         port,
         path,
+        content_length: parsed_content_length,
+        has_transfer_encoding,
         headers,
     })
 }
@@ -661,9 +808,12 @@ fn is_ipv6_allowed(v6: Ipv6Addr, policy: HttpProxyPolicy) -> bool {
     }
     if policy.block_private {
         let site_local = (s[0] & 0xffc0) == 0xfec0;
-        let documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+        let documentation = (s[0] == 0x2001 && s[1] == 0x0db8)
+            || (s[0] == 0x3fff && (s[1] & 0xf000) == 0); // RFC 9637 3fff::/20
         let benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
-        if is_ipv6_ula(v6) || site_local || documentation || benchmarking {
+        let orchid = s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020);
+        let srv6_sid = s[0] == 0x5f00; // RFC 9602 5f00::/16
+        if is_ipv6_ula(v6) || site_local || documentation || benchmarking || orchid || srv6_sid {
             return false;
         }
     }
@@ -894,6 +1044,7 @@ mod tests {
             block_loopback: false,
             block_private: false,
             connect_allowed_ports: None,
+            http_allowed_ports: None,
         };
         assert!(is_ip_allowed("fec0::1".parse().unwrap(), open));
         assert!(!is_ip_allowed("2001::1".parse().unwrap(), open));
@@ -927,6 +1078,7 @@ mod tests {
             block_loopback: false,
             block_private: false,
             connect_allowed_ports: None,
+            http_allowed_ports: None,
         };
         assert!(!is_ip_allowed("100.100.100.200".parse().unwrap(), meta_only));
         assert!(is_ip_allowed("100.64.0.1".parse().unwrap(), meta_only));

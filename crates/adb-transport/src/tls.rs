@@ -19,6 +19,10 @@ enum TlsWriteInner {
 pub struct TlsReader {
     inner: TlsReadInner,
     max_payload: usize,
+    raw_hdr: [u8; HEADER_SIZE],
+    hdr_filled: usize,
+    pending_header: Option<PacketHeader>,
+    payload_buf: BytesMut,
 }
 
 pub struct TlsWriter {
@@ -30,14 +34,22 @@ impl TlsReader {
     pub fn from_client(reader: ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>) -> Self {
         Self {
             inner: TlsReadInner::Client(reader),
-            max_payload: adb_proto::MAX_PAYLOAD_LIMIT,
+            max_payload: adb_proto::MAX_PAYLOAD as usize,
+            raw_hdr: [0u8; HEADER_SIZE],
+            hdr_filled: 0,
+            pending_header: None,
+            payload_buf: BytesMut::new(),
         }
     }
 
     pub fn from_server(reader: ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>) -> Self {
         Self {
             inner: TlsReadInner::Server(reader),
-            max_payload: adb_proto::MAX_PAYLOAD_LIMIT,
+            max_payload: adb_proto::MAX_PAYLOAD as usize,
+            raw_hdr: [0u8; HEADER_SIZE],
+            hdr_filled: 0,
+            pending_header: None,
+            payload_buf: BytesMut::new(),
         }
     }
 
@@ -45,47 +57,71 @@ impl TlsReader {
         self.max_payload = max_payload.min(adb_proto::MAX_PAYLOAD_LIMIT);
     }
 
-    async fn read_exact_buf(&mut self, buf: &mut [u8]) -> Result<()> {
-        match &mut self.inner {
-            TlsReadInner::Client(r) => {
-                r.read_exact(buf).await?;
-            }
-            TlsReadInner::Server(r) => {
-                r.read_exact(buf).await?;
-            }
-        }
-        Ok(())
+    async fn read_slice(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let n = match &mut self.inner {
+            TlsReadInner::Client(r) => r.read(buf).await?,
+            TlsReadInner::Server(r) => r.read(buf).await?,
+        };
+        Ok(n)
     }
 
+    /// Cancel-safe packet read: partial header/payload progress is persisted in `self`.
     pub async fn read_packet(&mut self) -> Result<Packet> {
-        let mut raw_hdr = [0u8; HEADER_SIZE];
-        self.read_exact_buf(&mut raw_hdr).await?;
-        let header = PacketHeader::decode(&raw_hdr)?;
-        let len = header.data_length as usize;
-        if len > self.max_payload {
-            return Err(adb_proto::ProtoError::PayloadTooLarge {
-                len,
-                max: self.max_payload,
+        let header = match self.pending_header {
+            Some(h) => h,
+            None => {
+                while self.hdr_filled < HEADER_SIZE {
+                    let mut tmp = [0u8; HEADER_SIZE];
+                    let rem = HEADER_SIZE - self.hdr_filled;
+                    let n = self.read_slice(&mut tmp[..rem]).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "EOF while reading ADB TLS packet header",
+                        )
+                        .into());
+                    }
+                    self.raw_hdr[self.hdr_filled..self.hdr_filled + n].copy_from_slice(&tmp[..n]);
+                    self.hdr_filled += n;
+                }
+                self.hdr_filled = 0;
+                let header = PacketHeader::decode(&self.raw_hdr)?;
+                let len = header.data_length as usize;
+                if len > self.max_payload {
+                    return Err(adb_proto::ProtoError::PayloadTooLarge {
+                        len,
+                        max: self.max_payload,
+                    }
+                    .into());
+                }
+                if len == 0 {
+                    return Ok(Packet {
+                        header,
+                        payload: bytes::Bytes::new(),
+                    });
+                }
+                const INITIAL_CAP: usize = 64 * 1024;
+                self.payload_buf = BytesMut::with_capacity(len.min(INITIAL_CAP));
+                self.pending_header = Some(header);
+                header
             }
-            .into());
-        }
-        if len == 0 {
-            return Ok(Packet {
-                header,
-                payload: bytes::Bytes::new(),
-            });
-        }
+        };
+
+        let len = header.data_length as usize;
         const INITIAL_CAP: usize = 64 * 1024;
-        let mut buf = BytesMut::with_capacity(len.min(INITIAL_CAP));
-        while buf.len() < len {
-            let remaining = len - buf.len();
-            if buf.capacity() == buf.len() {
-                let grow = buf.capacity().max(INITIAL_CAP).min(remaining);
-                buf.reserve(grow);
+        while self.payload_buf.len() < len {
+            let remaining = len - self.payload_buf.len();
+            if self.payload_buf.capacity() == self.payload_buf.len() {
+                let grow = self.payload_buf.capacity().max(INITIAL_CAP).min(remaining);
+                self.payload_buf.reserve(grow);
             }
             let n = match &mut self.inner {
-                TlsReadInner::Client(r) => (&mut *r).take(remaining as u64).read_buf(&mut buf).await?,
-                TlsReadInner::Server(r) => (&mut *r).take(remaining as u64).read_buf(&mut buf).await?,
+                TlsReadInner::Client(r) => {
+                    (&mut *r).take(remaining as u64).read_buf(&mut self.payload_buf).await?
+                }
+                TlsReadInner::Server(r) => {
+                    (&mut *r).take(remaining as u64).read_buf(&mut self.payload_buf).await?
+                }
             };
             if n == 0 {
                 return Err(std::io::Error::new(
@@ -95,25 +131,27 @@ impl TlsReader {
                 .into());
             }
         }
-        Ok(Packet {
-            header,
-            payload: buf.freeze(),
-        })
+        self.pending_header = None;
+        let payload = std::mem::take(&mut self.payload_buf).freeze();
+        Ok(Packet { header, payload })
     }
 }
 
 impl TlsWriter {
+    /// RFC 8446 max TLS plaintext record size (16 KiB).
+    const MAX_TLS_RECORD: usize = 16 * 1024;
+
     pub fn from_client(writer: WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>) -> Self {
         Self {
             inner: TlsWriteInner::Client(writer),
-            coalesce_buf: Vec::with_capacity(16 * 1024 + HEADER_SIZE),
+            coalesce_buf: Vec::with_capacity(Self::MAX_TLS_RECORD),
         }
     }
 
     pub fn from_server(writer: WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>) -> Self {
         Self {
             inner: TlsWriteInner::Server(writer),
-            coalesce_buf: Vec::with_capacity(16 * 1024 + HEADER_SIZE),
+            coalesce_buf: Vec::with_capacity(Self::MAX_TLS_RECORD),
         }
     }
 
@@ -134,10 +172,10 @@ impl TlsWriter {
         if packet.payload.is_empty() {
             return self.write_all_buf(&raw_hdr).await;
         }
-        // Coalesce 24-byte header + small/medium payload (<= 16 KiB) into a single TLS record
-        // to halve AEAD framing overhead and avoid dedicated 24-byte header records.
-        const COALESCE_LIMIT: usize = 16 * 1024;
-        if packet.payload.len() <= COALESCE_LIMIT {
+        // Coalesce 24-byte header + payload within RFC 8446's 16,384-byte TLS record boundary
+        // so payloads of `16,361..=16,384` bytes never spill an extra 24-byte record.
+        let max_inline_payload = Self::MAX_TLS_RECORD - HEADER_SIZE;
+        if packet.payload.len() <= max_inline_payload {
             self.coalesce_buf.clear();
             self.coalesce_buf.extend_from_slice(&raw_hdr);
             self.coalesce_buf.extend_from_slice(&packet.payload);
@@ -146,16 +184,14 @@ impl TlsWriter {
             self.coalesce_buf = buf;
             res
         } else {
-            // Coalesce header + first 16 KiB - HEADER_SIZE into one full TLS record, then write rest.
-            let first_len = COALESCE_LIMIT - HEADER_SIZE;
             self.coalesce_buf.clear();
             self.coalesce_buf.extend_from_slice(&raw_hdr);
-            self.coalesce_buf.extend_from_slice(&packet.payload[..first_len]);
+            self.coalesce_buf.extend_from_slice(&packet.payload[..max_inline_payload]);
             let buf = std::mem::take(&mut self.coalesce_buf);
             let first_res = self.write_all_buf(&buf).await;
             self.coalesce_buf = buf;
             first_res?;
-            self.write_all_buf(&packet.payload[first_len..]).await
+            self.write_all_buf(&packet.payload[max_inline_payload..]).await
         }
     }
 
@@ -163,6 +199,15 @@ impl TlsWriter {
         match &mut self.inner {
             TlsWriteInner::Client(w) => w.flush().await?,
             TlsWriteInner::Server(w) => w.flush().await?,
+        }
+        Ok(())
+    }
+
+    /// Gracefully send a TLS `close_notify` alert and shut down the write half.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        match &mut self.inner {
+            TlsWriteInner::Client(w) => w.shutdown().await?,
+            TlsWriteInner::Server(w) => w.shutdown().await?,
         }
         Ok(())
     }

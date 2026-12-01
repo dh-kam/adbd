@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use adb_proto::AdbPublicKey;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 use adbd::http_proxy::HttpProxyPolicy;
 use adbd::{AdbDaemon, DaemonConfig};
@@ -118,14 +119,30 @@ struct Cli {
     device_banner: Option<String>,
 }
 
+/// Returns `true` only for literal loopback IP addresses (`127.0.0.0/8`, `::1`).
+/// Hostnames such as `"localhost"` are NOT trusted pre-bind because `/etc/hosts` or DNS
+/// could resolve them to a non-loopback address (L-10).
 fn is_loopback(addr: &str) -> bool {
-    addr == "localhost"
-        || addr
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+    addr.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Extract the host portion of a `host:port` or `[ipv6]:port` bind address.
+fn extract_bind_host(addr_port: &str) -> Option<&str> {
+    if let Some(rest) = addr_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        if after.starts_with(':') {
+            Some(&rest[..end])
+        } else {
+            None
+        }
+    } else {
+        addr_port.rsplit_once(':').map(|(h, _)| h)
+    }
 }
 
 fn fatal(msg: impl std::fmt::Display) -> ! {
@@ -135,14 +152,20 @@ fn fatal(msg: impl std::fmt::Display) -> ! {
 
 /// Everything that must happen while the process is still single-threaded.
 struct PreparedRuntime {
+    android_init: bool,
     vsock_port: Option<u32>,
     config: DaemonConfig,
     bind_addr: String,
     bind_target: Option<String>,
-    pair_pin: Option<String>,
+    pair_pin: Option<Zeroizing<String>>,
+    pair_keys_file: Option<PathBuf>,
 }
 
 fn prepare(cli: &Cli) -> PreparedRuntime {
+    // Unconditionally mark any inherited ANDROID_SOCKET_adbd FD close-on-exec before
+    // spawning any child processes or threads (H-16).
+    adbd::android_os::cloexec_android_init_sockets();
+
     // Runtime detection: works for the zero-NDK static build launched by Android init too.
     let on_android = adbd::android_os::is_android();
     let android_init = cli.android_init || adbd::android_os::is_managed_by_android_init();
@@ -203,6 +226,18 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
                 .iter()
                 .map(PathBuf::from),
         );
+    }
+    // Always include `--pair-keys-file` (or Android's `/data/misc/adb/adb_keys` when pairing
+    // is enabled) in `authorized_key_files` so newly paired keys are dynamically reloaded
+    // and can be revoked immediately by removing them from disk (C-08 / M-08).
+    let pair_keys_file = cli.pair_keys_file.clone().or_else(|| {
+        (cli.pair_port.is_some() && (android_init || on_android))
+            .then(|| PathBuf::from("/data/misc/adb/adb_keys"))
+    });
+    if let Some(ref path) = pair_keys_file
+        && !authorized_key_files.contains(path)
+    {
+        authorized_key_files.push(path.clone());
     }
 
     // --- authentication policy (fail closed)
@@ -271,6 +306,18 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
             format!("127.0.0.1:{p}")
         }
     });
+    if let Some(ref proxy_addr) = http_proxy_bind
+        && !cli.insecure_no_auth
+    {
+        let host = extract_bind_host(proxy_addr).unwrap_or("");
+        if !is_loopback(host) {
+            fatal(format!(
+                "refusing to bind unauthenticated --http-proxy on non-loopback {proxy_addr} \
+                 (bind to 127.0.0.1:<port> / [::1]:<port>, or pass --insecure-no-auth to override)"
+            ));
+        }
+    }
+
     let adbd_auth_socket = cli.adbd_auth_socket.clone().or_else(|| {
         android_init.then(|| PathBuf::from(adbd::android_auth::ADBD_AUTH_SOCKET_PATH))
     });
@@ -303,25 +350,33 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
         ..defaults
     };
 
+    // Read & immediately scrub `ADBD_PAIR_PIN` while single-threaded so it never leaks
+    // into `adb shell` / `abb` child environments (M-08).
+    let env_pair_pin = std::env::var("ADBD_PAIR_PIN").ok().map(Zeroizing::new);
+    // SAFETY: `prepare()` runs strictly before the Tokio runtime or any worker thread starts.
+    unsafe { std::env::remove_var("ADBD_PAIR_PIN") };
     let pair_pin = cli
         .pair_pin
         .clone()
-        .or_else(|| std::env::var("ADBD_PAIR_PIN").ok())
+        .map(Zeroizing::new)
+        .or(env_pair_pin)
         .or_else(|| {
             cli.pair_pin_file
                 .as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|s| s.trim().to_string())
+                .map(|s| Zeroizing::new(s.trim().to_string()))
         });
 
     // AOSP: every `tcp:<port>` listener has a `vsock:<port>` sibling.
     let vsock_port = port.filter(|_| android_init || cli.vsock).map(u32::from);
     PreparedRuntime {
+        android_init,
         vsock_port,
         config,
         bind_addr,
         bind_target,
         pair_pin,
+        pair_keys_file,
     }
 }
 
@@ -335,10 +390,10 @@ fn main() {
             EnvFilter::new(if verbose { "debug" } else { "info" })
         })
     };
-    // Under Android init stderr is /dev/null: log to logcat (tag `adbd`) like AOSP.
+    // Under Android init stderr is /dev/null: log to logcat (tag `adbd`) like AOSP,
+    // lazily reconnecting if `logd` starts late or restarts (M-14).
     let logd = (adbd::android_os::is_android() && std::env::var_os("ADBD_LOG_STDERR").is_none())
-        .then(|| adbd::logd::LogdWriter::connect("adbd").ok())
-        .flatten();
+        .then(|| adbd::logd::LogdWriter::connect_lazy("adbd"));
     match logd {
         Some(w) => tracing_subscriber::fmt()
             .with_env_filter(filter())
@@ -378,36 +433,57 @@ async fn async_main(
     prepared: PreparedRuntime,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let PreparedRuntime {
+        android_init,
         vsock_port,
         config,
         bind_addr,
         bind_target,
         pair_pin,
+        pair_keys_file,
     } = prepared;
     let model = config.product_model.clone();
     let tls = config.tls_enabled;
+    let auth_required = config.auth_required;
     let cli_allow_local_vsock = cli.allow_local_vsock;
 
     let (daemon, listener) = AdbDaemon::bind_optional(bind_target.as_deref(), config).await?;
     let loopback_only = listener.is_some() && daemon.local_addr().ip().is_loopback();
-    let instance = adbd::mdns::read_device_guid();
-    let txt = adbd::mdns::adb_txt_record(&model);
+    if !android_init
+        && listener.is_some()
+        && !loopback_only
+        && !auth_required
+        && !cli.insecure_no_auth
+    {
+        return Err(format!(
+            "refusing to listen on non-loopback {} without authentication",
+            daemon.local_addr()
+        )
+        .into());
+    }
+    // `read_device_guid_async` / `adb_txt_record_async` offload property I/O off Tokio workers (M-15).
+    let instance = adbd::mdns::read_device_guid_async().await;
+    let txt = adbd::mdns::adb_txt_record_async(model.clone()).await;
     let txt_props: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
     let mut mdns_adv = if cli.mdns && !loopback_only && listener.is_some() {
-        match adbd::mdns::MdnsAdvertiser::new() {
+        let port = daemon.local_addr().port();
+        let instance_clone = instance.clone();
+        let txt_owned: Vec<(String, String)> = txt
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        tokio::task::spawn_blocking(move || match adbd::mdns::MdnsAdvertiser::new() {
             Ok(mut adv) => {
                 let svc_type = if tls {
                     adbd::mdns::MDNS_ADB_TLS_CONNECT
                 } else {
                     adbd::mdns::MDNS_ADB_LEGACY
                 };
-                if let Err(e) = adv.advertise(
-                    svc_type,
-                    &instance,
-                    daemon.local_addr().port(),
-                    &txt_props,
-                ) {
+                let props: Vec<(&str, &str)> = txt_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if let Err(e) = adv.advertise(svc_type, &instance_clone, port, &props) {
                     tracing::warn!("mDNS advertise failed: {e}");
                 }
                 Some(adv)
@@ -416,7 +492,9 @@ async fn async_main(
                 tracing::warn!("mDNS advertising unavailable: {e}");
                 None
             }
-        }
+        })
+        .await
+        .unwrap_or(None)
     } else {
         if cli.mdns {
             tracing::info!("mDNS disabled: adbd is bound to loopback or USB-only");
@@ -439,13 +517,9 @@ async fn async_main(
             instance.clone(),
         );
         if let Some(pin) = pair_pin {
-            mgr.set_pin(pin).await;
+            mgr.set_pin(pin.as_str()).await;
         }
-        // Persist paired keys (AOSP stores them in /data/misc/adb/adb_keys on devices).
-        let keys_file = cli.pair_keys_file.clone().or_else(|| {
-            adbd::android_os::is_android().then(|| PathBuf::from("/data/misc/adb/adb_keys"))
-        });
-        if let Some(path) = keys_file {
+        if let Some(path) = pair_keys_file {
             mgr = mgr.with_keys_file(path);
         }
         if let Some(ref mut adv) = mdns_adv {
@@ -497,6 +571,8 @@ async fn async_main(
         _ = tokio::signal::ctrl_c() => tracing::info!("adbd: SIGINT received, shutting down"),
         _ = term => tracing::info!("adbd: SIGTERM received, shutting down"),
     }
-    drop(mdns_adv);
+    if let Some(adv) = mdns_adv.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(adv)).await;
+    }
     Ok(())
 }

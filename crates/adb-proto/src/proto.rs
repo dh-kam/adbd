@@ -129,8 +129,11 @@ impl Devices {
                     escape_proto_text_string(&d.serial)
                 ));
             }
-            if let Ok(st) = ConnectionState::try_from(d.state) {
-                out.push_str(&format!("  state: {}\n", st.text_name()));
+            match ConnectionState::try_from(d.state) {
+                Ok(ConnectionState::Any) => {}
+                Ok(st) => out.push_str(&format!("  state: {}\n", st.text_name())),
+                Err(_) if d.state != 0 => out.push_str(&format!("  state: {}\n", d.state)),
+                Err(_) => {}
             }
             if !d.bus_address.is_empty() {
                 out.push_str(&format!(
@@ -156,10 +159,13 @@ impl Devices {
                     escape_proto_text_string(&d.device)
                 ));
             }
-            if let Ok(ct) = ConnectionType::try_from(d.connection_type)
-                && ct != ConnectionType::Unknown
-            {
-                out.push_str(&format!("  connection_type: {}\n", ct.text_name()));
+            match ConnectionType::try_from(d.connection_type) {
+                Ok(ConnectionType::Unknown) => {}
+                Ok(ct) => out.push_str(&format!("  connection_type: {}\n", ct.text_name())),
+                Err(_) if d.connection_type != 0 => {
+                    out.push_str(&format!("  connection_type: {}\n", d.connection_type));
+                }
+                Err(_) => {}
             }
             if d.negotiated_speed != 0 {
                 out.push_str(&format!("  negotiated_speed: {}\n", d.negotiated_speed));
@@ -451,17 +457,21 @@ impl AdbServerStatus {
     /// C++ `TextFormat::PrintToString` output (AOSP `adb server-status`).
     pub fn to_text_format(&self) -> String {
         let usb = match UsbBackend::try_from(self.usb_backend) {
-            Ok(UsbBackend::UnknownUsb) | Err(_) => None,
-            Ok(UsbBackend::Native) => Some("NATIVE"),
-            Ok(UsbBackend::Libusb) => Some("LIBUSB"),
-            Ok(UsbBackend::UsbDisabled) => Some("USB_DISABLED"),
+            Ok(UsbBackend::UnknownUsb) => None,
+            Ok(UsbBackend::Native) => Some("NATIVE".to_string()),
+            Ok(UsbBackend::Libusb) => Some("LIBUSB".to_string()),
+            Ok(UsbBackend::UsbDisabled) => Some("USB_DISABLED".to_string()),
+            Err(_) if self.usb_backend != 0 => Some(self.usb_backend.to_string()),
+            Err(_) => None,
         };
         let mdns = match MdnsBackend::try_from(self.mdns_backend) {
-            Ok(MdnsBackend::UnknownMdns) | Err(_) => None,
-            Ok(MdnsBackend::Bonjour) => Some("BONJOUR"),
-            Ok(MdnsBackend::Openscreen) => Some("OPENSCREEN"),
-            Ok(MdnsBackend::Libadbmdns) => Some("LIBADBMDNS"),
-            Ok(MdnsBackend::MdnsDisabled) => Some("MDNS_DISABLED"),
+            Ok(MdnsBackend::UnknownMdns) => None,
+            Ok(MdnsBackend::Bonjour) => Some("BONJOUR".to_string()),
+            Ok(MdnsBackend::Openscreen) => Some("OPENSCREEN".to_string()),
+            Ok(MdnsBackend::Libadbmdns) => Some("LIBADBMDNS".to_string()),
+            Ok(MdnsBackend::MdnsDisabled) => Some("MDNS_DISABLED".to_string()),
+            Err(_) if self.mdns_backend != 0 => Some(self.mdns_backend.to_string()),
+            Err(_) => None,
         };
         let mut w = TextWriter::default();
         if let Some(u) = usb {

@@ -10,6 +10,7 @@
 //!   for the next `CNXN`, unless `keep_going` says the session result ends the link.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use adb_proto::{Command, Packet};
@@ -31,15 +32,28 @@ pub enum LinkEnd<T> {
     Session(T),
 }
 
-enum SessionEvent<T> {
-    Out(Option<Packet>),
-    Done(Result<T, tokio::task::JoinError>),
+type WriteFuture = Pin<Box<dyn Future<Output = (PacketWriter, bool)> + Send>>;
+
+enum TxState {
+    Idle(Option<PacketWriter>),
+    Writing(WriteFuture),
 }
 
-struct Session<T> {
-    to_session: mpsc::Sender<Packet>,
-    from_session: mpsc::Receiver<Packet>,
-    task: JoinHandle<T>,
+impl TxState {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(Some(_)))
+    }
+
+    fn is_writing(&self) -> bool {
+        matches!(self, Self::Writing(_))
+    }
+
+    fn take_idle(&mut self) -> PacketWriter {
+        match self {
+            Self::Idle(w) => w.take().expect("idle USB writer present"),
+            Self::Writing(_) => unreachable!("take_idle called while USB write in flight"),
+        }
+    }
 }
 
 async fn write_out(writer: &mut PacketWriter, pkt: &Packet, idle: bool) -> bool {
@@ -55,7 +69,7 @@ async fn write_out(writer: &mut PacketWriter, pkt: &Packet, idle: bool) -> bool 
 /// Run a link until cancelled, the transport dies, or a session result ends it.
 pub async fn run_usb_link<T, F, Fut>(
     mut reader: PacketReader,
-    mut writer: PacketWriter,
+    writer: PacketWriter,
     mut cancel: oneshot::Receiver<()>,
     mut spawn_session: F,
     keep_going: impl Fn(&T) -> bool,
@@ -65,11 +79,17 @@ where
     F: FnMut(PacketReader, PacketWriter) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let mut cur: Option<Session<T>> = None;
+    let mut tx = TxState::Idle(Some(writer));
+    let mut sess_in: Option<mpsc::Sender<Packet>> = None;
+    let mut sess_out: Option<mpsc::Receiver<Packet>> = None;
+    let mut sess_task: Option<JoinHandle<T>> = None;
+    let mut pending_in: Option<Packet> = None;
+
     loop {
         tokio::select! {
             _ = &mut cancel => return LinkEnd::Cancelled,
-            pkt = reader.read_packet() => {
+
+            pkt = reader.read_packet(), if pending_in.is_none() => {
                 let pkt = match pkt {
                     Ok(p) => p,
                     Err(e) => {
@@ -78,59 +98,290 @@ where
                     }
                 };
                 if pkt.header.command == Command::Cnxn {
-                    if cur.take().is_some() {
+                    if sess_task.take().is_some() {
                         info!("USB host sent a new CNXN; resetting the ADB session");
                     }
+                    pending_in = None;
+
                     let (to_session, in_rx) = mpsc::channel(SESSION_QUEUE);
                     let (out_tx, from_session) = mpsc::channel(SESSION_QUEUE);
-                    let _ = to_session.send(pkt).await;
+                    // Fresh channel of capacity SESSION_QUEUE always accepts the first packet.
+                    let _ = to_session.try_send(pkt);
                     let task = tokio::spawn(spawn_session(
                         PacketReader::Channel(in_rx),
                         PacketWriter::Channel(out_tx),
                     ));
-                    cur = Some(Session { to_session, from_session, task });
-                } else if let Some(sess) = &cur
-                    && sess.to_session.send(pkt).await.is_err()
-                {
-                    // Session stopped reading; its result is picked up by the task branch.
-                }
-            }
-            ev = async {
-                match cur.as_mut() {
-                    Some(s) => tokio::select! {
-                        biased;
-                        p = s.from_session.recv() => SessionEvent::Out(p),
-                        r = &mut s.task => SessionEvent::Done(r),
-                    },
-                    None => std::future::pending().await,
-                }
-            } => match ev {
-                SessionEvent::Out(Some(pkt)) => {
-                    let idle = cur.as_ref().is_none_or(|s| s.from_session.is_empty());
-                    if !write_out(&mut writer, &pkt, idle).await {
-                        return LinkEnd::TransportClosed;
+                    sess_in = Some(to_session);
+                    sess_out = Some(from_session);
+                    sess_task = Some(task);
+                } else if let Some(tx_in) = sess_in.as_ref() {
+                    match tx_in.try_send(pkt) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(pkt)) => {
+                            // Hold single inbound packet and reserve a slot inside `select!` so
+                            // outbound writes and `cancel` continue making progress (no ABBA deadlock).
+                            pending_in = Some(pkt);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            // Session stopped reading; its result is picked up by the task branch.
+                            sess_in = None;
+                        }
                     }
                 }
-                // The session dropped its writer; its task result follows.
-                SessionEvent::Out(None) => {}
-                SessionEvent::Done(res) => {
-                    let mut sess = cur.take().expect("session present");
-                    // Flush what the session queued before finishing (final OKAY/CLSE/...).
-                    while let Ok(Some(pkt)) =
-                        tokio::time::timeout(Duration::from_secs(2), sess.from_session.recv()).await
-                    {
-                        let idle = sess.from_session.is_empty();
-                        if !write_out(&mut writer, &pkt, idle).await {
+            }
+
+            permit = async {
+                sess_in
+                    .as_ref()
+                    .expect("sess_in present")
+                    .clone()
+                    .reserve_owned()
+                    .await
+            }, if pending_in.is_some() && sess_in.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(pkt) = pending_in.take() {
+                            permit.send(pkt);
+                        }
+                    }
+                    Err(_) => {
+                        pending_in = None;
+                        sess_in = None;
+                    }
+                }
+            }
+
+            (writer, ok) = async {
+                match &mut tx {
+                    TxState::Writing(fut) => fut.await,
+                    TxState::Idle(_) => unreachable!(),
+                }
+            }, if tx.is_writing() => {
+                if !ok {
+                    return LinkEnd::TransportClosed;
+                }
+                tx = TxState::Idle(Some(writer));
+            }
+
+            out = async {
+                sess_out.as_mut().expect("sess_out present").recv().await
+            }, if tx.is_idle() && sess_out.is_some() => {
+                match out {
+                    Some(pkt) => {
+                        let idle = sess_out.as_ref().is_none_or(|rx| rx.is_empty());
+                        let mut writer = tx.take_idle();
+                        tx = TxState::Writing(Box::pin(async move {
+                            let ok = write_out(&mut writer, &pkt, idle).await;
+                            (writer, ok)
+                        }));
+                    }
+                    // The session dropped its writer: disable this branch so `sess_task` is
+                    // polled cleanly instead of livelocking at 100% CPU.
+                    None => {
+                        sess_out = None;
+                    }
+                }
+            }
+
+            res = async {
+                sess_task.as_mut().expect("sess_task present").await
+            }, if sess_task.is_some() => {
+                sess_task = None;
+                sess_in = None;
+                pending_in = None;
+                let remaining_out = sess_out.take();
+
+                // Finish any in-flight write (while still honouring `cancel`) before draining
+                // remaining outbound packets or returning `LinkEnd::Session`.
+                if tx.is_writing() {
+                    let TxState::Writing(fut) = std::mem::replace(&mut tx, TxState::Idle(None)) else {
+                        unreachable!();
+                    };
+                    let (writer, ok) = tokio::select! {
+                        _ = &mut cancel => return LinkEnd::Cancelled,
+                        r = fut => r,
+                    };
+                    if !ok {
+                        return LinkEnd::TransportClosed;
+                    }
+                    tx = TxState::Idle(Some(writer));
+                }
+
+                // Flush what the session queued before finishing (final OKAY/CLSE/...).
+                if let Some(mut rx) = remaining_out {
+                    let mut writer = tx.take_idle();
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let next_pkt = tokio::select! {
+                            _ = &mut cancel => return LinkEnd::Cancelled,
+                            r = tokio::time::timeout_at(drain_deadline, rx.recv()) => match r {
+                                Ok(Some(pkt)) => pkt,
+                                Ok(None) | Err(_) => break,
+                            },
+                        };
+                        let idle = rx.is_empty();
+                        let ok = tokio::select! {
+                            _ = &mut cancel => return LinkEnd::Cancelled,
+                            ok = write_out(&mut writer, &next_pkt, idle) => ok,
+                        };
+                        if !ok {
                             return LinkEnd::TransportClosed;
                         }
                     }
-                    match res {
-                        Ok(v) if !keep_going(&v) => return LinkEnd::Session(v),
-                        Ok(_) => debug!("USB session finished; waiting for the next CNXN"),
-                        Err(e) => debug!("USB session task failed: {e}"),
-                    }
+                    tx = TxState::Idle(Some(writer));
                 }
-            },
+
+                match res {
+                    Ok(v) if !keep_going(&v) => return LinkEnd::Session(v),
+                    Ok(_) => debug!("USB session finished; waiting for the next CNXN"),
+                    Err(e) => debug!("USB session task failed: {e}"),
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn cnxn_pkt() -> Packet {
+        Packet::cnxn(adb_proto::A_VERSION, adb_proto::MAX_PAYLOAD, b"host::\0".to_vec())
+    }
+
+    fn wrte_pkt(seq: u32) -> Packet {
+        Packet::wrte(1, 2, Bytes::copy_from_slice(&seq.to_le_bytes()), true)
+    }
+
+    /// Regression for C-01 (100% CPU livelock): when a session drops its `PacketWriter` and then
+    /// finishes after a brief delay, `run_usb_link` must disable `from_session`, avoid spinning,
+    /// flush queued packets, and observe `sess_task` completion promptly.
+    #[tokio::test]
+    async fn natural_exit_after_writer_drop_does_not_livelock() {
+        let (host_tx, link_in_rx) = mpsc::channel(16);
+        let (link_out_tx, mut host_rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        host_tx.send(cnxn_pkt()).await.unwrap();
+
+        let link = tokio::spawn(run_usb_link(
+            PacketReader::Channel(link_in_rx),
+            PacketWriter::Channel(link_out_tx),
+            cancel_rx,
+            |mut r, mut w| async move {
+                let first = r.read_packet().await.unwrap();
+                assert_eq!(first.header.command, Command::Cnxn);
+                w.write_packet(&wrte_pkt(42)).await.unwrap();
+                w.write_packet(&Packet::clse(1, 2)).await.unwrap();
+                // Explicitly drop the writer before exiting, triggering `from_session -> None`
+                // while `sess_task` is still running.
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                99u32
+            },
+            |_| false,
+        ));
+
+        let end = tokio::time::timeout(Duration::from_secs(2), link)
+            .await
+            .expect("run_usb_link livelocked instead of observing task exit")
+            .unwrap();
+        assert!(matches!(end, LinkEnd::Session(99)));
+
+        let p1 = host_rx.recv().await.unwrap();
+        assert_eq!(p1.header.command, Command::Wrte);
+        let p2 = host_rx.recv().await.unwrap();
+        assert_eq!(p2.header.command, Command::Clse);
+    }
+
+    /// Regression for C-01 (full-duplex ABBA deadlock): simultaneously saturating both inbound
+    /// and outbound bounded channels (> 2 * SESSION_QUEUE packets) must make progress without
+    /// deadlocking.
+    #[tokio::test]
+    async fn full_duplex_backpressure_does_not_deadlock() {
+        const COUNT: u32 = (SESSION_QUEUE as u32) * 2 + 64;
+        let (host_tx, link_in_rx) = mpsc::channel(4);
+        let (link_out_tx, mut host_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let link = tokio::spawn(run_usb_link(
+            PacketReader::Channel(link_in_rx),
+            PacketWriter::Channel(link_out_tx),
+            cancel_rx,
+            |mut r, mut w| async move {
+                let _cnxn = r.read_packet().await.unwrap();
+                // First push more than SESSION_QUEUE packets outbound BEFORE draining inbound,
+                // reproducing the single-task full-duplex ABBA pattern.
+                for i in 0..COUNT {
+                    w.write_packet(&wrte_pkt(i)).await.unwrap();
+                }
+                for i in 0..COUNT {
+                    let p = r.read_packet().await.unwrap();
+                    assert_eq!(p.payload.as_ref(), &i.to_le_bytes());
+                }
+                true
+            },
+            |_| false,
+        ));
+
+        // Concurrently blast COUNT inbound packets while draining COUNT outbound packets.
+        let producer = tokio::spawn(async move {
+            host_tx.send(cnxn_pkt()).await.unwrap();
+            for i in 0..COUNT {
+                host_tx.send(wrte_pkt(i)).await.unwrap();
+            }
+            host_tx
+        });
+        let consumer = tokio::spawn(async move {
+            for i in 0..COUNT {
+                let p = host_rx.recv().await.unwrap();
+                assert_eq!(p.payload.as_ref(), &i.to_le_bytes());
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _keep_tx = producer.await.unwrap();
+            consumer.await.unwrap();
+            let end = link.await.unwrap();
+            assert!(matches!(end, LinkEnd::Session(true)));
+        })
+        .await
+        .expect("full-duplex backpressure deadlocked");
+    }
+
+    /// Regression for C-01 (blocked cancel): firing `cancel` while the outbound writer is stalled
+    /// on a full channel must terminate `run_usb_link` immediately.
+    #[tokio::test]
+    async fn cancel_preempts_stalled_writer() {
+        let (host_tx, link_in_rx) = mpsc::channel(16);
+        // Capacity 1 with nobody reading: the second outbound packet stalls `write_out`.
+        let (link_out_tx, _stalled_host_rx) = mpsc::channel(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        host_tx.send(cnxn_pkt()).await.unwrap();
+
+        let link = tokio::spawn(run_usb_link(
+            PacketReader::Channel(link_in_rx),
+            PacketWriter::Channel(link_out_tx),
+            cancel_rx,
+            |mut r, mut w| async move {
+                let _ = r.read_packet().await;
+                let _ = w.write_packet(&wrte_pkt(1)).await;
+                let _ = w.write_packet(&wrte_pkt(2)).await;
+                let _ = w.write_packet(&wrte_pkt(3)).await;
+                let _ = r.read_packet().await;
+            },
+            |_| true,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = cancel_tx.send(());
+
+        let end = tokio::time::timeout(Duration::from_millis(500), link)
+            .await
+            .expect("cancel blocked behind stalled writer")
+            .unwrap();
+        assert!(matches!(end, LinkEnd::Cancelled));
     }
 }

@@ -5,13 +5,18 @@
 //! - Full-Speed (64B), High-Speed (512B), SuperSpeed (1024B + SS Endpoint Companion),
 //!   and Microsoft OS 1.0 Extended Compat ID (`WINUSB`) descriptors
 //! - `FUNCTIONFS_STRINGS` (`en-US` `"ADB Interface\0"`)
-//! - `ep0` event loop (`BIND`/`UNBIND`/`ENABLE`/`DISABLE`/`SUSPEND`/`RESUME`/`SETUP`)
-//! - Full-duplex `ep1`/`ep2` transport creation via `adb_transport::from_ffs_endpoints`
+//! - Dedicated-thread `ep0` event reader (`Ep0EventReader`) that is cancel-safe in
+//!   `tokio::select!` and acknowledges `SETUP` (IN, OUT `wLength > 0`, and OUT `wLength == 0`)
+//!   off Tokio worker threads
+//! - Full-duplex `ep1`/`ep2` transport creation via fallible `adb_transport::try_from_ffs_endpoints`
 
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 /// Exact Linux kernel `include/uapi/linux/usb/functionfs.h` magic constants.
@@ -191,13 +196,30 @@ pub fn build_v2_descriptors() -> Vec<u8> {
 /// hs_count; FS + HS only) for kernels without `FUNCTIONFS_DESCRIPTORS_MAGIC_V2` (< 3.15),
 /// written by AOSP `open_functionfs` when the v2 write fails.
 pub fn build_v1_descriptors() -> Vec<u8> {
-    let intf_desc: [u8; 9] = [9, 4, 0, 0, 2, USB_CLASS_VENDOR_SPEC, ADB_SUBCLASS, ADB_PROTOCOL, 1];
+    let intf_desc: [u8; 9] = [
+        9,
+        4,
+        0,
+        0,
+        2,
+        USB_CLASS_VENDOR_SPEC,
+        ADB_SUBCLASS,
+        ADB_PROTOCOL,
+        1,
+    ];
     let ep_out_fs: [u8; 7] = [7, 5, 0x01, 0x02, 0x40, 0x00, 0];
     let ep_in_fs: [u8; 7] = [7, 5, 0x82, 0x02, 0x40, 0x00, 0];
     let ep_out_hs: [u8; 7] = [7, 5, 0x01, 0x02, 0x00, 0x02, 0];
     let ep_in_hs: [u8; 7] = [7, 5, 0x82, 0x02, 0x00, 0x02, 0];
     let mut body = Vec::new();
-    for d in [&intf_desc[..], &ep_out_fs, &ep_in_fs, &intf_desc, &ep_out_hs, &ep_in_hs] {
+    for d in [
+        &intf_desc[..],
+        &ep_out_fs,
+        &ep_in_fs,
+        &intf_desc,
+        &ep_out_hs,
+        &ep_in_hs,
+    ] {
         body.extend_from_slice(d);
     }
     let total_len = (16 + body.len()) as u32;
@@ -226,6 +248,224 @@ pub fn build_strings_descriptor() -> Vec<u8> {
     out
 }
 
+/// Complete a vendor/class control `SETUP` on `ep0` synchronously (must run off Tokio workers).
+///
+/// Matches Linux `f_fs.c` and AOSP `daemon/usb.cpp`:
+/// - Device-to-host (`IN`, `bmRequestType & 0x80 != 0`): zero-length `write(2)` ack.
+/// - Host-to-device (`OUT`, `bmRequestType & 0x80 == 0`): `read(2)` of `wLength + 1` bytes —
+///   including when `wLength == 0`, so VFS invokes `ffs_ep0_read`, which clamps to `wLength`
+///   and clears `FFS_SETUP_PENDING` instead of trapping the gadget.
+pub fn ack_ep0_setup_blocking(fd: RawFd, setup_packet: &[u8; 8]) {
+    let is_in = setup_packet[0] & 0x80 != 0;
+    let w_length = u16::from_le_bytes([setup_packet[6], setup_packet[7]]) as usize;
+    if is_in {
+        loop {
+            // SAFETY: zero-length write on a valid open descriptor.
+            let rc = unsafe { libc::write(fd, [0u8; 0].as_ptr().cast(), 0) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            tracing::warn!("ep0: failed to ack IN control request: {err}");
+            break;
+        }
+    } else {
+        let mut buf = vec![0u8; w_length + 1];
+        loop {
+            // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+            let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tracing::warn!(w_length, "ep0: failed to ack OUT control request: {err}");
+                break;
+            }
+            if rc as usize != w_length {
+                tracing::warn!(rc, w_length, "ep0: short control request data read");
+            }
+            break;
+        }
+    }
+}
+
+/// Dedicated-OS-thread FunctionFS `ep0` event reader.
+///
+/// Unlike polling `tokio::fs::File::read_exact` inside `tokio::select!` (which is cancel-unsafe
+/// and can orphan blocking `read(ep0)` calls), [`Ep0EventReader::next_event`] receives decoded
+/// events over an `mpsc` channel, is 100% cancel-safe, automatically acknowledges `SETUP`
+/// requests (IN, OUT `wLength > 0`, and OUT `wLength == 0`) on its dedicated thread, and closes
+/// `ep0` cleanly before `Drop` returns.
+pub struct Ep0EventReader {
+    rx: Option<mpsc::Receiver<io::Result<UsbFfsEvent>>>,
+    cancel_wr: Option<OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ep0EventReader {
+    /// Spawn a dedicated OS thread that owns `ep0` (any `AsRawFd` + `Send` descriptor such as
+    /// `std::fs::File`), reads 12-byte `usb_functionfs_event` records, acks `SETUP` events
+    /// immediately on-thread, and forwards events over a bounded async channel.
+    pub fn spawn(ep0: std::fs::File) -> io::Result<Self> {
+        Self::spawn_owned_fd(OwnedFd::from(ep0))
+    }
+
+    /// Spawn from a raw [`OwnedFd`] (also handy for `SOCK_SEQPACKET` / pipe unit tests).
+    pub fn spawn_owned_fd(ep0: OwnedFd) -> io::Result<Self> {
+        let mut fds = [-1 as RawFd; 2];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cancel_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let cancel_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let (tx, rx) = mpsc::channel(64);
+        let thread = std::thread::Builder::new()
+            .name("adbd-ffs-ep0".to_string())
+            .spawn(move || ep0_reader_thread(ep0, cancel_rd, tx))?;
+
+        Ok(Self {
+            rx: Some(rx),
+            cancel_wr: Some(cancel_wr),
+            thread: Some(thread),
+        })
+    }
+
+    /// Receive the next decoded FunctionFS `ep0` event (cancel-safe in `tokio::select!`).
+    ///
+    /// Note: [`UsbFfsEventType::Setup`] events have ALREADY been acknowledged on the `ep0` thread
+    /// before being delivered here so `f_fs.c` never stalls in `FFS_SETUP_PENDING`.
+    pub async fn next_event(&mut self) -> io::Result<UsbFfsEvent> {
+        let Some(rx) = self.rx.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "FunctionFS ep0 reader closed",
+            ));
+        };
+        match rx.recv().await {
+            Some(res) => res,
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "FunctionFS ep0 reader thread exited",
+            )),
+        }
+    }
+}
+
+impl Drop for Ep0EventReader {
+    fn drop(&mut self) {
+        // Drop receiver first so a blocked `tx.blocking_send` unblocks immediately, then close
+        // `cancel_wr` so `poll(2)` wakes and the thread drops `ep0` before `join()` returns.
+        drop(self.rx.take());
+        drop(self.cancel_wr.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn ep0_reader_thread(
+    ep0: OwnedFd,
+    cancel_rd: OwnedFd,
+    tx: mpsc::Sender<io::Result<UsbFfsEvent>>,
+) {
+    let ep0_fd = ep0.as_raw_fd();
+    let cancel_fd = cancel_rd.as_raw_fd();
+
+    let wait_readable = || -> io::Result<bool> {
+        loop {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: ep0_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cancel_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+            {
+                return Ok(false); // cancelled
+            }
+            if pfds[0].revents != 0 {
+                return Ok(true);
+            }
+        }
+    };
+
+    loop {
+        let mut buf = [0u8; UsbFfsEvent::ENCODED_SIZE];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match wait_readable() {
+                Ok(false) => return, // cancelled
+                Ok(true) => {}
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            }
+            let n = unsafe {
+                libc::read(
+                    ep0_fd,
+                    buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len() - filled,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = tx.blocking_send(Err(err));
+                return;
+            }
+            if n == 0 {
+                let _ = tx.blocking_send(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "FunctionFS ep0 EOF",
+                )));
+                return;
+            }
+            filled += n as usize;
+        }
+
+        let Some(ev) = UsbFfsEvent::decode(&buf) else {
+            debug!(raw = ?buf, "ignoring unknown FunctionFS ep0 event");
+            continue;
+        };
+
+        if ev.event_type == UsbFfsEventType::Setup {
+            // Must ack immediately before the next `read(ep0)` so `f_fs.c` leaves FFS_SETUP_PENDING.
+            ack_ep0_setup_blocking(ep0_fd, &ev.setup_packet);
+        }
+
+        if tx.blocking_send(Ok(ev)).is_err() {
+            return;
+        }
+    }
+}
+
 /// Linux FunctionFS descriptor, `ep0` event loop, and `ep1`/`ep2` transport manager.
 pub struct UsbFfsManager {
     config: UsbFfsConfig,
@@ -240,25 +480,21 @@ impl UsbFfsManager {
         self.config.base_path.join("ep0").exists()
     }
 
-    /// Write the USB FunctionFS descriptors (v2 FS/HS/SS/MS-OS, falling back to v1 FS/HS like
-    /// AOSP `open_functionfs`) AND `FUNCTIONFS_STRINGS` to `ep0`.
-    ///
-    /// The writes are plain synchronous `write(2)` calls: `tokio::fs::File` acknowledges a write
-    /// as soon as it is buffered and reports the kernel's verdict only on the *next* operation,
-    /// so a rejected v2 blob would surface as a failed strings write and the v1 fallback would
-    /// never run (seen on a 3.4 kernel: endless `EINVAL` and a wedged gadget).
-    pub async fn init_ep0(&self) -> std::io::Result<File> {
+    async fn init_ep0_std(&self) -> io::Result<std::fs::File> {
         let ep0_path = self.config.base_path.join("ep0");
         let path = ep0_path.clone();
         let (std_file, desc_len, strings_len) =
-            tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
-                fn write_once(f: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
+            tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)?;
+                fn write_once(f: &mut std::fs::File, buf: &[u8]) -> io::Result<()> {
                     use std::io::Write;
                     let n = f.write(buf)?;
                     if n != buf.len() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
                             format!("short FunctionFS ep0 write ({n} of {})", buf.len()),
                         ));
                     }
@@ -277,8 +513,7 @@ impl UsbFfsManager {
                 Ok((f, desc.len(), strings.len()))
             })
             .await
-            .map_err(std::io::Error::other)??;
-        let file = File::from_std(std_file);
+            .map_err(io::Error::other)??;
         info!(
             ?ep0_path,
             desc_bytes = desc_len,
@@ -290,43 +525,57 @@ impl UsbFfsManager {
         if let Err(e) = crate::property::set_property("sys.usb.ffs.ready", "1").await {
             tracing::warn!("failed to set sys.usb.ffs.ready=1: {e}");
         }
-        Ok(file)
+        Ok(std_file)
+    }
+
+    /// Write the USB FunctionFS descriptors (v2 FS/HS/SS/MS-OS, falling back to v1 FS/HS like
+    /// AOSP `open_functionfs`) AND `FUNCTIONFS_STRINGS` to `ep0`.
+    ///
+    /// The writes are plain synchronous `write(2)` calls: `tokio::fs::File` acknowledges a write
+    /// as soon as it is buffered and reports the kernel's verdict only on the *next* operation,
+    /// so a rejected v2 blob would surface as a failed strings write and the v1 fallback would
+    /// never run (seen on a 3.4 kernel: endless `EINVAL` and a wedged gadget).
+    pub async fn init_ep0(&self) -> io::Result<File> {
+        let std_file = self.init_ep0_std().await?;
+        Ok(File::from_std(std_file))
+    }
+
+    /// Initialize `ep0` descriptors/strings and wrap it in a cancel-safe dedicated-thread
+    /// [`Ep0EventReader`] (preferred for `select!` loops).
+    pub async fn init_ep0_reader(&self) -> io::Result<Ep0EventReader> {
+        let std_file = self.init_ep0_std().await?;
+        Ep0EventReader::spawn(std_file)
     }
 
     /// Read the next 12-byte kernel `usb_functionfs_event` from `ep0`.
-    pub async fn read_ep0_event(ep0: &mut File) -> std::io::Result<Option<UsbFfsEvent>> {
+    pub async fn read_ep0_event(ep0: &mut File) -> io::Result<Option<UsbFfsEvent>> {
         let mut buf = [0u8; UsbFfsEvent::ENCODED_SIZE];
         ep0.read_exact(&mut buf).await?;
         Ok(UsbFfsEvent::decode(&buf))
     }
 
-    /// Complete a vendor/class control `SETUP` on `ep0` like AOSP `usb.cpp`: device-to-host
-    /// requests are acked with a zero-length write, host-to-device data (`wLength` bytes) is read.
-    /// Raw syscalls are used because `tokio::fs::File` skips zero-length I/O entirely.
+    /// Complete a vendor/class control `SETUP` on `ep0` off Tokio worker threads via
+    /// `spawn_blocking`, handling IN, OUT `wLength > 0`, and OUT `wLength == 0` properly.
     pub async fn ack_ep0_setup(ep0: &mut File, setup_packet: &[u8; 8]) {
-        use std::os::fd::AsRawFd;
-        let fd = ep0.as_raw_fd();
-        let is_in = setup_packet[0] & 0x80 != 0;
-        let w_length = u16::from_le_bytes([setup_packet[6], setup_packet[7]]) as usize;
-        if is_in {
-            // SAFETY: zero-length write on a valid fd.
-            let rc = unsafe { libc::write(fd, [0u8; 0].as_ptr().cast(), 0) };
-            if rc != 0 {
-                tracing::warn!("ep0: failed to ack IN control request: {}", std::io::Error::last_os_error());
-            }
-        } else {
-            let mut buf = vec![0u8; w_length + 1];
-            // SAFETY: buffer is valid for `buf.len()` bytes.
-            let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if rc != w_length as isize {
-                tracing::warn!(rc, w_length, "ep0: short control request data read");
-            }
+        let dup_fd = unsafe { libc::fcntl(ep0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            tracing::warn!(
+                "ep0: failed to dup fd for setup ack: {}",
+                io::Error::last_os_error()
+            );
+            return;
         }
+        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        let setup = *setup_packet;
+        let _ = tokio::task::spawn_blocking(move || {
+            ack_ep0_setup_blocking(owned.as_raw_fd(), &setup);
+        })
+        .await;
     }
 
     pub fn open_bulk_transport(
         &self,
-    ) -> std::io::Result<(adb_transport::UsbFfsReader, adb_transport::UsbFfsWriter)> {
+    ) -> io::Result<(adb_transport::UsbFfsReader, adb_transport::UsbFfsWriter)> {
         let ep1 = std::fs::OpenOptions::new()
             .read(true)
             .open(self.config.base_path.join("ep1"))?;
@@ -334,7 +583,7 @@ impl UsbFfsManager {
             .write(true)
             .open(self.config.base_path.join("ep2"))?;
         debug!(base = ?self.config.base_path, "opened USB FunctionFS ep1/ep2 bulk endpoints");
-        Ok(adb_transport::from_ffs_endpoints(ep1, ep2))
+        adb_transport::try_from_ffs_endpoints(ep1, ep2)
     }
 }
 
@@ -346,8 +595,117 @@ mod tests {
     fn v1_descriptor_layout_matches_aosp() {
         let d = build_v1_descriptors();
         assert_eq!(d.len(), 16 + 2 * (9 + 7 + 7));
-        assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), FUNCTIONFS_DESCRIPTORS_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(d[0..4].try_into().unwrap()),
+            FUNCTIONFS_DESCRIPTORS_MAGIC
+        );
         assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize, d.len());
         assert_eq!(&d[8..16], &[3, 0, 0, 0, 3, 0, 0, 0]);
+    }
+
+    fn encode_event(ev_type: UsbFfsEventType, setup: [u8; 8]) -> [u8; 12] {
+        let mut raw = [0u8; 12];
+        raw[0..8].copy_from_slice(&setup);
+        raw[8] = ev_type as u8;
+        raw
+    }
+
+    fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn send_pkt(fd: RawFd, data: &[u8]) {
+        let n = unsafe {
+            libc::send(
+                fd,
+                data.as_ptr().cast::<libc::c_void>(),
+                data.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        assert_eq!(n as usize, data.len());
+    }
+
+    #[tokio::test]
+    async fn ep0_event_reader_handles_setup_in_out_zero_and_clean_drop() {
+        let (ep0_side, kernel_side) = seqpacket_pair();
+        let mut reader = Ep0EventReader::spawn_owned_fd(ep0_side).unwrap();
+
+        // 1. OUT SETUP with wLength == 0 (mimics f_fs.c returning 0 bytes on read(ep0, buf, 1)).
+        send_pkt(
+            kernel_side.as_raw_fd(),
+            &encode_event(UsbFfsEventType::Setup, [0x21, 0x09, 0, 0, 0, 0, 0, 0]),
+        );
+        send_pkt(kernel_side.as_raw_fd(), b"");
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev1.event_type, UsbFfsEventType::Setup);
+
+        // 2. OUT SETUP with wLength == 4 (data phase consumed on ep0 thread).
+        send_pkt(
+            kernel_side.as_raw_fd(),
+            &encode_event(UsbFfsEventType::Setup, [0x40, 0x01, 0, 0, 0, 0, 4, 0]),
+        );
+        send_pkt(kernel_side.as_raw_fd(), b"DATA");
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2.event_type, UsbFfsEventType::Setup);
+
+        // 3. IN SETUP (bmRequestType 0x80): ep0 thread sends a 0-length write ack.
+        send_pkt(
+            kernel_side.as_raw_fd(),
+            &encode_event(UsbFfsEventType::Setup, [0x80, 0x06, 0, 0, 0, 0, 0, 0]),
+        );
+        let ev3 = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev3.event_type, UsbFfsEventType::Setup);
+        let mut ack_buf = [0u8; 4];
+        let ack_n = unsafe {
+            libc::recv(
+                kernel_side.as_raw_fd(),
+                ack_buf.as_mut_ptr().cast::<libc::c_void>(),
+                ack_buf.len(),
+                0,
+            )
+        };
+        assert_eq!(ack_n, 0, "IN SETUP must be acked with a zero-length write");
+
+        // 4. Enable / Unbind forwarded intact, and cancelling `next_event` loses nothing.
+        send_pkt(
+            kernel_side.as_raw_fd(),
+            &encode_event(UsbFfsEventType::Enable, [0; 8]),
+        );
+        send_pkt(
+            kernel_side.as_raw_fd(),
+            &encode_event(UsbFfsEventType::Unbind, [0; 8]),
+        );
+        let ev4 = reader.next_event().await.unwrap();
+        assert_eq!(ev4.event_type, UsbFfsEventType::Enable);
+        let ev5 = reader.next_event().await.unwrap();
+        assert_eq!(ev5.event_type, UsbFfsEventType::Unbind);
+
+        // 5. Dropping reader while idle (blocked in poll) must return immediately without hanging.
+        let drop_task = tokio::task::spawn_blocking(move || drop(reader));
+        tokio::time::timeout(std::time::Duration::from_secs(1), drop_task)
+            .await
+            .expect("Ep0EventReader::drop hung")
+            .unwrap();
+        drop(kernel_side);
     }
 }

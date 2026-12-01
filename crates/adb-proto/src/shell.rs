@@ -60,10 +60,35 @@ pub fn encode_shell_header(id: ShellPacketId, length: u32) -> [u8; SHELL_HEADER_
     [id as u8, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]
 }
 
-/// Decode a shell_v2 header from exactly 5 bytes, returning the packet id and payload length.
+/// Decode a shell_v2 header from exactly 5 bytes, enforcing `SHELL_MAX_PAYLOAD`,
+/// rejecting `ShellPacketId::Invalid`, and validating `Exit` (len == 1) / `CloseStdin` (len == 0).
 pub fn decode_shell_header(raw: &[u8; SHELL_HEADER_SIZE]) -> Result<(ShellPacketId, u32)> {
     let id = ShellPacketId::try_from(raw[0])?;
+    if id == ShellPacketId::Invalid {
+        return Err(ProtoError::InvalidProtocolString(
+            "invalid shell_v2 sentinel packet id (0xFF)".into(),
+        ));
+    }
     let length = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
+    if length > SHELL_MAX_PAYLOAD {
+        return Err(ProtoError::PayloadTooLarge {
+            len: length as usize,
+            max: SHELL_MAX_PAYLOAD as usize,
+        });
+    }
+    match id {
+        ShellPacketId::Exit if length != 1 => {
+            return Err(ProtoError::InvalidProtocolString(format!(
+                "invalid shell_v2 Exit packet length: {length} (expected 1)"
+            )));
+        }
+        ShellPacketId::CloseStdin if length != 0 => {
+            return Err(ProtoError::InvalidProtocolString(format!(
+                "invalid shell_v2 CloseStdin packet length: {length} (expected 0)"
+            )));
+        }
+        _ => {}
+    }
     Ok((id, length))
 }
 
@@ -194,13 +219,23 @@ mod tests {
             (ShellPacketId::Exit, 1),
             (ShellPacketId::CloseStdin, 0),
             (ShellPacketId::WindowSizeChange, 8),
-            (ShellPacketId::Invalid, 0xDEADBEEF),
         ] {
             let encoded = encode_shell_header(id, length);
             let (decoded_id, decoded_len) = decode_shell_header(&encoded).unwrap();
             assert_eq!(decoded_id, id);
             assert_eq!(decoded_len, length);
         }
+        // Invalid sentinel, oversized payload, and bad Exit/CloseStdin lengths must be rejected.
+        assert!(decode_shell_header(&encode_shell_header(ShellPacketId::Invalid, 0)).is_err());
+        assert!(
+            decode_shell_header(&encode_shell_header(
+                ShellPacketId::Stdout,
+                SHELL_MAX_PAYLOAD + 1
+            ))
+            .is_err()
+        );
+        assert!(decode_shell_header(&encode_shell_header(ShellPacketId::Exit, 0)).is_err());
+        assert!(decode_shell_header(&encode_shell_header(ShellPacketId::CloseStdin, 1)).is_err());
     }
 
     #[test]

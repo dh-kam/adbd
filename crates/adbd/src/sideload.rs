@@ -28,14 +28,30 @@ pub async fn clear_last_sideload_data() {
 }
 
 const MAX_SIDELOAD_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MIN_SIDELOAD_BLOCK_SIZE: u64 = 4096; // 4 KiB
 const MAX_SIDELOAD_BLOCK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_SIDELOAD_BLOCKS: u64 = 99_999_999; // fits 8-digit ASCII wire block index
 /// Maximum bytes retained in `LAST_SIDELOAD_DATA` test buffer (16 MiB) to prevent OOM.
 const MAX_IN_MEMORY_CAPTURE: u64 = 16 * 1024 * 1024;
 
-/// Payload sink: bounded RAM capture or a private spill file.
+/// Payload sink: bounded RAM capture or a private spill file (cleaned up automatically on Drop).
 enum Sink {
     Memory(Vec<u8>),
-    Spill { path: PathBuf, file: tokio::fs::File },
+    Spill {
+        path: Option<PathBuf>,
+        file: Option<tokio::fs::File>,
+    },
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if let Sink::Spill { path, file } = self {
+            drop(file.take());
+            if let Some(p) = path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 impl Sink {
@@ -59,7 +75,10 @@ impl Sink {
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).mode(0o600);
         }
         let file = opts.open(&path).await?;
-        Ok(Sink::Spill { path, file })
+        Ok(Sink::Spill {
+            path: Some(path),
+            file: Some(file),
+        })
     }
 
     async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -68,27 +87,34 @@ impl Sink {
                 v.extend_from_slice(data);
                 Ok(())
             }
-            Sink::Spill { file, .. } => file.write_all(data).await,
+            Sink::Spill { file: Some(f), .. } => f.write_all(data).await,
+            Sink::Spill { file: None, .. } => Err(std::io::Error::other("sideload sink closed")),
         }
     }
 
     /// Flush and release the sink, returning the in-memory capture (if any).
-    async fn finish(self) -> std::io::Result<Option<Vec<u8>>> {
-        match self {
-            Sink::Memory(v) => Ok(Some(v)),
-            Sink::Spill { path, mut file } => {
-                let res = file.flush().await;
-                drop(file);
-                let _ = tokio::fs::remove_file(&path).await;
+    async fn finish(mut self) -> std::io::Result<Option<Vec<u8>>> {
+        match &mut self {
+            Sink::Memory(v) => Ok(Some(std::mem::take(v))),
+            Sink::Spill { path, file } => {
+                let res = match file.take() {
+                    Some(mut f) => f.flush().await,
+                    None => Ok(()),
+                };
+                if let Some(p) = path.take() {
+                    let _ = tokio::fs::remove_file(&p).await;
+                }
                 res.map(|_| None)
             }
         }
     }
 
-    async fn abort(self) {
-        if let Sink::Spill { path, file } = self {
-            drop(file);
-            let _ = tokio::fs::remove_file(&path).await;
+    async fn abort(mut self) {
+        if let Sink::Spill { path, file } = &mut self {
+            drop(file.take());
+            if let Some(p) = path.take() {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
         }
     }
 }
@@ -111,8 +137,8 @@ pub async fn handle_sideload_service(service_req: &str, stream: DeviceStream) {
             stream_w.close().await;
             return;
         };
-        if block_size == 0 || block_size > MAX_SIDELOAD_BLOCK_SIZE {
-            error!(block_size, "invalid or oversized sideload block_size");
+        if !(MIN_SIDELOAD_BLOCK_SIZE..=MAX_SIDELOAD_BLOCK_SIZE).contains(&block_size) {
+            error!(block_size, "invalid or out-of-range sideload block_size");
             stream_w.close().await;
             return;
         }
@@ -122,6 +148,11 @@ pub async fn handle_sideload_service(service_req: &str, stream: DeviceStream) {
             return;
         }
         let num_blocks = file_size.div_ceil(block_size);
+        if num_blocks > MAX_SIDELOAD_BLOCKS {
+            error!(num_blocks, "sideload block count exceeds 8-digit protocol limit");
+            stream_w.close().await;
+            return;
+        }
         debug!(file_size, block_size, num_blocks, "starting sideload-host receiver");
 
         let mut sink = match Sink::new(file_size).await {

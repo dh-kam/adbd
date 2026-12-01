@@ -6,7 +6,7 @@ use rcgen::{
     KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, SignatureAlgorithm, SigningKey,
 };
 use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
-use rsa::pkcs8::EncodePrivateKey;
+use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -15,11 +15,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CipherSuite, DigitallySignedStruct, DistinguishedName as RustlsDn, NamedGroup, SignatureScheme,
-    SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite,
+    SupportedCipherSuite, Tls13CipherSuite,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::auth::{AdbKeyPair, AdbPublicKey};
 use crate::error::{ProtoError, Result};
@@ -30,6 +31,10 @@ const AES_GCM_CONFIDENTIALITY_LIMIT: u64 = 1 << 23;
 
 /// OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
 const OID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
+/// OID `1.2.840.10045.2.1` (`id-ecPublicKey`).
+const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+/// OID `1.3.101.112` (`id-Ed25519`).
+const OID_ED25519: &str = "1.3.101.112";
 
 /// Wrapper around `rustls-rustcrypto`'s X25519 key exchange that enforces RFC 7748 §6.1 /
 /// RFC 8446 §7.4.2 contributory shared-secret validation (rejecting all-zero low-order shares).
@@ -69,22 +74,67 @@ impl SupportedKxGroup for HardenedX25519Group {
     }
 }
 
+/// Wrapper around `rustls-rustcrypto`'s NIST EC (P-256 / P-384) key exchange that enforces
+/// RFC 8446 §4.2.8.2 uncompressed SEC1 point encoding (`0x04 || X || Y`, exact expected length).
+#[derive(Debug)]
+struct HardenedNistEcGroup {
+    inner: &'static dyn SupportedKxGroup,
+    expected_uncompressed_len: usize,
+}
+
+struct HardenedNistEcActive {
+    inner: Box<dyn ActiveKeyExchange>,
+    expected_uncompressed_len: usize,
+}
+
+impl ActiveKeyExchange for HardenedNistEcActive {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, rustls::Error> {
+        if peer_pub_key.len() != self.expected_uncompressed_len || peer_pub_key.first() != Some(&0x04)
+        {
+            return Err(rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare));
+        }
+        self.inner.complete(peer_pub_key)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.inner.pub_key()
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.inner.group()
+    }
+}
+
+impl SupportedKxGroup for HardenedNistEcGroup {
+    fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Ok(Box::new(HardenedNistEcActive {
+            inner: self.inner.start()?,
+            expected_uncompressed_len: self.expected_uncompressed_len,
+        }))
+    }
+
+    fn name(&self) -> NamedGroup {
+        self.inner.name()
+    }
+}
+
 fn is_aes_gcm_suite(suite: CipherSuite) -> bool {
     matches!(
         suite,
-        CipherSuite::TLS13_AES_128_GCM_SHA256
-            | CipherSuite::TLS13_AES_256_GCM_SHA384
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384
     )
 }
 
 /// Hardened 100% pure-Rust `rustls::crypto::CryptoProvider` wrapping `rustls-rustcrypto`:
+/// - Restricts cipher suites strictly to **TLS 1.3** (matching AOSP ADB's `TLS1_3_VERSION` and
+///   eliminating `rustls-rustcrypto` TLS 1.2 ChaCha20-Poly1305 underflow exposure).
 /// - Enforces RFC 8446 §5.5 / NIST SP 800-38D AES-GCM `confidentiality_limit = 1 << 23`
 ///   (overriding `rustls-rustcrypto`'s unsafe `u64::MAX`).
-/// - Enforces RFC 7748 §6.1 X25519 contributory (non-zero) shared-secret validation.
+/// - Enforces RFC 7748 §6.1 X25519 contributory (non-zero) shared-secret validation and
+///   RFC 8446 §4.2.8.2 uncompressed-only SEC1 encoding on P-256 / P-384.
 pub fn hardened_rustcrypto_provider() -> CryptoProvider {
     static PROVIDER: OnceLock<CryptoProvider> = OnceLock::new();
     PROVIDER
@@ -94,7 +144,7 @@ pub fn hardened_rustcrypto_provider() -> CryptoProvider {
             let cipher_suites = base
                 .cipher_suites
                 .into_iter()
-                .map(|cs| match cs {
+                .filter_map(|cs| match cs {
                     SupportedCipherSuite::Tls13(s) if is_aes_gcm_suite(s.common.suite) => {
                         let patched = Tls13CipherSuite {
                             common: rustls::crypto::CipherSuiteCommon {
@@ -107,38 +157,41 @@ pub fn hardened_rustcrypto_provider() -> CryptoProvider {
                             quic: s.quic,
                         };
                         let leaked: &'static Tls13CipherSuite = Box::leak(Box::new(patched));
-                        SupportedCipherSuite::Tls13(leaked)
+                        Some(SupportedCipherSuite::Tls13(leaked))
                     }
-                    SupportedCipherSuite::Tls12(s) if is_aes_gcm_suite(s.common.suite) => {
-                        let patched = Tls12CipherSuite {
-                            common: rustls::crypto::CipherSuiteCommon {
-                                suite: s.common.suite,
-                                hash_provider: s.common.hash_provider,
-                                confidentiality_limit: AES_GCM_CONFIDENTIALITY_LIMIT,
-                            },
-                            kx: s.kx,
-                            sign: s.sign,
-                            aead_alg: s.aead_alg,
-                            prf_provider: s.prf_provider,
-                        };
-                        let leaked: &'static Tls12CipherSuite = Box::leak(Box::new(patched));
-                        SupportedCipherSuite::Tls12(leaked)
-                    }
-                    other => other,
+                    SupportedCipherSuite::Tls13(s) => Some(SupportedCipherSuite::Tls13(s)),
+                    // Drop any non-TLS-1.3 suite (defense in depth alongside disabling `tls12`).
+                    #[allow(unreachable_patterns)]
+                    _ => None,
                 })
                 .collect();
 
             let kx_groups = base
                 .kx_groups
                 .into_iter()
-                .map(|g| {
-                    if g.name() == NamedGroup::X25519 {
+                .map(|g| match g.name() {
+                    NamedGroup::X25519 => {
                         let leaked: &'static HardenedX25519Group =
                             Box::leak(Box::new(HardenedX25519Group(g)));
                         leaked as &'static dyn SupportedKxGroup
-                    } else {
-                        g
                     }
+                    NamedGroup::secp256r1 => {
+                        let leaked: &'static HardenedNistEcGroup =
+                            Box::leak(Box::new(HardenedNistEcGroup {
+                                inner: g,
+                                expected_uncompressed_len: 65,
+                            }));
+                        leaked as &'static dyn SupportedKxGroup
+                    }
+                    NamedGroup::secp384r1 => {
+                        let leaked: &'static HardenedNistEcGroup =
+                            Box::leak(Box::new(HardenedNistEcGroup {
+                                inner: g,
+                                expected_uncompressed_len: 97,
+                            }));
+                        leaked as &'static dyn SupportedKxGroup
+                    }
+                    _ => g,
                 })
                 .collect();
 
@@ -173,7 +226,7 @@ fn civil_from_unix_days(z: i64) -> (i32, u8, u8) {
 #[derive(Clone)]
 pub struct AdbTlsIdentity {
     pub cert_der: CertificateDer<'static>,
-    pub key_der: Vec<u8>,
+    key_der: Zeroizing<Vec<u8>>,
     pub cert_pem: String,
     pub sha256_fingerprint: String,
 }
@@ -210,7 +263,11 @@ impl PublicKeyData for PureRustRsaSigningKey {
 impl SigningKey for PureRustRsaSigningKey {
     fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
         let mut rng = rand::thread_rng();
-        Ok(self.signer.sign_with_rng(&mut rng, msg).to_bytes().to_vec())
+        let sig = self
+            .signer
+            .try_sign_with_rng(&mut rng, msg)
+            .map_err(|_| rcgen::Error::RemoteKeyError)?;
+        Ok(sig.to_bytes().to_vec())
     }
 }
 
@@ -271,14 +328,14 @@ impl AdbTlsIdentity {
 
         Ok(Self {
             cert_der,
-            key_der: pkcs8_der.as_bytes().to_vec(),
+            key_der: Zeroizing::new(pkcs8_der.as_bytes().to_vec()),
             cert_pem,
             sha256_fingerprint,
         })
     }
 
     pub fn private_key_der(&self) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from((*self.key_der).clone()))
     }
 }
 
@@ -357,10 +414,35 @@ impl ServerCertVerifier for AdbServerCertVerifier {
                 rustls::CertificateError::BadEncoding,
             ));
         }
-        // Validate certificate is well-formed X.509 DER.
-        if x509_parser::parse_x509_certificate(end_entity.as_ref()).is_err() {
+        // Validate certificate is well-formed X.509 DER with no trailing bytes and a strong key.
+        let (rem, cert) = x509_parser::parse_x509_certificate(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if !rem.is_empty() {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::BadEncoding,
+            ));
+        }
+        let spki = cert.public_key();
+        let alg_oid = spki.algorithm.algorithm.to_id_string();
+        if alg_oid == OID_RSA_ENCRYPTION {
+            if spki.subject_public_key.unused_bits != 0 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadEncoding,
+                ));
+            }
+            let rsa_pub = rsa::RsaPublicKey::from_pkcs1_der(spki.subject_public_key.data.as_ref())
+                .map_err(|_| {
+                    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                })?;
+            if rsa_pub.n().bits() < 2048 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            }
+        } else if alg_oid != OID_EC_PUBLIC_KEY && alg_oid != OID_ED25519 {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
             ));
         }
         if let Some(ref expected) = self.pinned_fingerprint {
@@ -508,10 +590,17 @@ impl ClientCertVerifier for AdbClientCertVerifier {
     }
 }
 
-/// AOSP `adb_ca_list.cpp` key identifier: uppercase hex SHA-256 of the binary `RSAPublicKey`.
+/// AOSP `adb_ca_list.cpp` / `adbd_tls_client_ca_list` key identifier: uppercase hex SHA-256 of
+/// the ASN.1 DER SubjectPublicKeyInfo (`i2d_RSA_PUBKEY`).
 pub fn adb_key_sha256_hex(key: &AdbPublicKey) -> Result<String> {
-    let raw = crate::auth::encode_android_pubkey_vec(key.rsa_public_key())?;
-    Ok(Sha256::digest(&raw).iter().map(|b| format!("{b:02X}")).collect())
+    let spki_der = key
+        .rsa_public_key()
+        .to_public_key_der()
+        .map_err(|e| ProtoError::Auth(format!("failed to encode RSA SPKI DER: {e}")))?;
+    Ok(Sha256::digest(spki_der.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect())
 }
 
 fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -599,11 +688,12 @@ pub fn make_adb_client_tls_config_multi(
         provider: provider.clone(),
         pinned_fingerprint,
     });
-    let versions: &[&rustls::SupportedProtocolVersion] = if tls13_only {
-        &[&rustls::version::TLS13]
-    } else {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    };
+    if !tls13_only {
+        return Err(ProtoError::Auth(
+            "TLS 1.2 is disabled; ADB requires TLS 1.3".into(),
+        ));
+    }
+    let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
         .map_err(|e| ProtoError::Auth(format!("TLS client versions error: {e}")))?
@@ -613,23 +703,24 @@ pub fn make_adb_client_tls_config_multi(
     Ok(Arc::new(config))
 }
 
-/// Build an ADB mTLS `rustls::ClientConfig` (TLS 1.3 recommended / AOSP standard) using `identity`
+/// Build an ADB mTLS `rustls::ClientConfig` (TLS 1.3 only, matching AOSP) using `identity`
 /// for client authentication and real cryptographic signature verification for the server.
 pub fn make_adb_client_tls_config(
     identity: &AdbTlsIdentity,
     pinned_fingerprint: Option<String>,
     tls13_only: bool,
 ) -> Result<Arc<rustls::ClientConfig>> {
+    if !tls13_only {
+        return Err(ProtoError::Auth(
+            "TLS 1.2 is disabled; ADB requires TLS 1.3".into(),
+        ));
+    }
     let provider = hardened_rustcrypto_provider();
     let verifier = Arc::new(AdbServerCertVerifier {
         provider: provider.clone(),
         pinned_fingerprint,
     });
-    let versions: &[&rustls::SupportedProtocolVersion] = if tls13_only {
-        &[&rustls::version::TLS13]
-    } else {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    };
+    let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
@@ -671,6 +762,11 @@ pub fn make_adb_server_tls_config_with_hints(
     authorizer: Option<ClientKeyAuthorizer>,
     hint_keys: &[AdbPublicKey],
 ) -> Result<Arc<rustls::ServerConfig>> {
+    if !tls13_only {
+        return Err(ProtoError::Auth(
+            "TLS 1.2 is disabled; ADB requires TLS 1.3".into(),
+        ));
+    }
     let provider = hardened_rustcrypto_provider();
     let hints = hint_keys
         .iter()
@@ -682,11 +778,7 @@ pub fn make_adb_server_tls_config_with_hints(
         authorizer,
         hints,
     });
-    let versions: &[&rustls::SupportedProtocolVersion] = if tls13_only {
-        &[&rustls::version::TLS13]
-    } else {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    };
+    let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
@@ -735,15 +827,18 @@ mod tests {
     }
 
     #[test]
-    fn hardened_provider_enforces_aes_gcm_limit_and_x25519_contributory() {
+    fn hardened_provider_enforces_tls13_only_aes_gcm_limit_and_ec_checks() {
         let provider = hardened_rustcrypto_provider();
+        assert!(!provider.cipher_suites.is_empty());
         for cs in &provider.cipher_suites {
-            let common = match cs {
-                SupportedCipherSuite::Tls13(s) => &s.common,
-                SupportedCipherSuite::Tls12(s) => &s.common,
-            };
-            if is_aes_gcm_suite(common.suite) {
-                assert_eq!(common.confidentiality_limit, AES_GCM_CONFIDENTIALITY_LIMIT);
+            match cs {
+                SupportedCipherSuite::Tls13(s) => {
+                    if is_aes_gcm_suite(s.common.suite) {
+                        assert_eq!(s.common.confidentiality_limit, AES_GCM_CONFIDENTIALITY_LIMIT);
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                _ => panic!("non-TLS-1.3 suite exposed by hardened_rustcrypto_provider"),
             }
         }
         let x25519 = provider
@@ -754,15 +849,38 @@ mod tests {
         let active = x25519.start().unwrap();
         // Low-order all-zero point MUST be rejected per RFC 7748 §6.1
         assert!(active.complete(&[0u8; 32]).is_err());
+
+        // Compressed P-256 SEC1 point MUST be rejected per RFC 8446 §4.2.8.2
+        if let Some(p256) = provider
+            .kx_groups
+            .iter()
+            .find(|g| g.name() == NamedGroup::secp256r1)
+        {
+            let active = p256.start().unwrap();
+            let mut compressed = [0u8; 33];
+            compressed[0] = 0x02;
+            assert!(active.complete(&compressed).is_err());
+        }
     }
 
     #[test]
-    fn ca_issuer_hint_roundtrip() {
+    fn ca_issuer_hint_roundtrip_and_spki_hash() {
         let kp = AdbKeyPair::generate().unwrap();
         let pk = kp.to_public_key("t@h");
+        let spki = pk.rsa_public_key().to_public_key_der().unwrap();
+        let expected: String = Sha256::digest(spki.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        assert_eq!(adb_key_sha256_hex(&pk).unwrap(), expected);
+
         let dn = adb_ca_issuer_name(&pk).unwrap();
         let cn = parse_adb_ca_issuer(dn.as_ref()).unwrap();
-        assert_eq!(cn, adb_key_sha256_hex(&pk).unwrap());
+        assert_eq!(cn, expected);
         assert_eq!(cn.len(), 64);
+
+        let id = AdbTlsIdentity::from_keypair(&kp).unwrap();
+        assert!(make_adb_client_tls_config(&id, None, false).is_err());
+        assert!(make_adb_server_tls_config(&id, true, false).is_err());
     }
 }

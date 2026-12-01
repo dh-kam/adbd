@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent};
 use tokio::sync::broadcast;
 use tracing::{debug, trace, warn};
 
@@ -21,6 +21,8 @@ pub struct DiscoveredMdnsService {
     pub addr: SocketAddr,
     pub v4: Option<Ipv4Addr>,
     pub v6: BTreeSet<Ipv6Addr>,
+    /// Interface scope IDs for link-local IPv6 addresses (`fe80::/10`), preserved from mDNS.
+    pub v6_scopes: BTreeMap<Ipv6Addr, u32>,
     pub port: u16,
     /// TXT record key/values (`v`, `name`, `api`, ...).
     pub attributes: BTreeMap<String, String>,
@@ -28,11 +30,36 @@ pub struct DiscoveredMdnsService {
     pub hostname: String,
 }
 
+fn is_ipv6_link_local(ip: &Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
 impl DiscoveredMdnsService {
-    fn endpoint(v4: Option<Ipv4Addr>, v6: &BTreeSet<Ipv6Addr>, port: u16) -> Option<SocketAddr> {
-        v4.map(IpAddr::V4)
-            .or_else(|| v6.iter().next().copied().map(IpAddr::V6))
-            .map(|ip| SocketAddr::new(ip, port))
+    fn endpoint(
+        v4: Option<Ipv4Addr>,
+        v6: &BTreeSet<Ipv6Addr>,
+        v6_scopes: &BTreeMap<Ipv6Addr, u32>,
+        port: u16,
+    ) -> Option<SocketAddr> {
+        if let Some(ip4) = v4 {
+            return Some(SocketAddr::new(IpAddr::V4(ip4), port));
+        }
+        // Prefer routable global / ULA IPv6 addresses over link-local (`fe80::/10`), and among
+        // link-local addresses prefer ones with a valid non-zero interface scope_id.
+        let chosen = v6
+            .iter()
+            .find(|ip| !is_ipv6_link_local(ip))
+            .or_else(|| {
+                v6.iter()
+                    .find(|ip| v6_scopes.get(*ip).copied().unwrap_or(0) != 0)
+            })
+            .or_else(|| v6.iter().next())?;
+        let scope_id = if is_ipv6_link_local(chosen) {
+            v6_scopes.get(chosen).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        Some(SocketAddr::V6(SocketAddrV6::new(*chosen, port, 0, scope_id)))
     }
 
     /// AOSP `DiscoveredServices::ServiceUpdated`: merge a re-resolution; `true` if anything changed.
@@ -42,8 +69,12 @@ impl DiscoveredMdnsService {
             self.v4 = new.v4;
             updated = true;
         }
-        for a in &new.v6 {
-            updated |= self.v6.insert(*a);
+        // When a re-resolution provides IPv6 addresses, replace the v6 set so stale/rotated
+        // SLAAC/privacy IPv6 addresses are pruned instead of accumulating forever.
+        if !new.v6.is_empty() && (new.v6 != self.v6 || new.v6_scopes != self.v6_scopes) {
+            self.v6 = new.v6.clone();
+            self.v6_scopes = new.v6_scopes.clone();
+            updated = true;
         }
         if new.port != self.port {
             self.port = new.port;
@@ -56,7 +87,7 @@ impl DiscoveredMdnsService {
         if !new.hostname.is_empty() && new.hostname != self.hostname {
             self.hostname = new.hostname.clone();
         }
-        if let Some(a) = Self::endpoint(self.v4, &self.v6, self.port) {
+        if let Some(a) = Self::endpoint(self.v4, &self.v6, &self.v6_scopes, self.port) {
             self.addr = a;
         }
         updated
@@ -153,18 +184,25 @@ impl MdnsDiscovery {
                                             .unwrap_or(&fullname)
                                             .to_string();
                                         let v4 = info.get_addresses_v4().into_iter().min();
-                                        let v6: BTreeSet<Ipv6Addr> = info
-                                            .get_addresses()
-                                            .iter()
-                                            .filter_map(|sc| match sc.to_ip_addr() {
-                                                IpAddr::V6(a) => Some(a),
-                                                IpAddr::V4(_) => None,
-                                            })
-                                            .collect();
+                                        let mut v6 = BTreeSet::new();
+                                        let mut v6_scopes = BTreeMap::new();
+                                        for sc in info.get_addresses() {
+                                            if let ScopedIp::V6(a) = sc {
+                                                let ip = *a.addr();
+                                                let scope = a.scope_id().index;
+                                                v6.insert(ip);
+                                                if scope != 0 {
+                                                    v6_scopes.insert(ip, scope);
+                                                }
+                                            }
+                                        }
                                         let port = info.get_port();
-                                        let Some(addr) =
-                                            DiscoveredMdnsService::endpoint(v4, &v6, port)
-                                        else {
+                                        let Some(addr) = DiscoveredMdnsService::endpoint(
+                                            v4,
+                                            &v6,
+                                            &v6_scopes,
+                                            port,
+                                        ) else {
                                             continue;
                                         };
                                         let attributes = info
@@ -179,6 +217,7 @@ impl MdnsDiscovery {
                                             addr,
                                             v4,
                                             v6,
+                                            v6_scopes,
                                             port,
                                             attributes,
                                             hostname: info
@@ -260,14 +299,18 @@ impl MdnsDiscovery {
         self.changes.subscribe()
     }
 
-    /// AOSP `mdns_list_discovered_services`: `<instance>\t<service>\t<ipv4>:<port>`.
+    /// AOSP `mdns_list_discovered_services`: `<instance>\t<service>\t<host>:<port>`.
+    /// Formats IPv6-only endpoints as `[<ipv6>]:<port>` (never bare `:<port>`).
     pub fn format_services(&self) -> String {
         let mut out = String::new();
         for svc in self.list_services() {
-            let ip = svc.v4.map(|a| a.to_string()).unwrap_or_default();
+            let endpoint = match svc.v4 {
+                Some(v4) => format!("{v4}:{}", svc.port),
+                None => svc.addr.to_string(),
+            };
             out.push_str(&format!(
-                "{}\t{}\t{ip}:{}\n",
-                svc.instance_name, svc.service_type, svc.port
+                "{}\t{}\t{endpoint}\n",
+                svc.instance_name, svc.service_type
             ));
         }
         out
@@ -315,12 +358,14 @@ mod tests {
     fn svc(v4: Option<&str>, v6: &[&str], port: u16) -> DiscoveredMdnsService {
         let v4 = v4.map(|a| a.parse().unwrap());
         let v6: BTreeSet<Ipv6Addr> = v6.iter().map(|a| a.parse().unwrap()).collect();
+        let v6_scopes = BTreeMap::new();
         DiscoveredMdnsService {
             instance_name: "adb-X-abc".into(),
             service_type: "_adb-tls-connect._tcp".into(),
-            addr: DiscoveredMdnsService::endpoint(v4, &v6, port).unwrap(),
+            addr: DiscoveredMdnsService::endpoint(v4, &v6, &v6_scopes, port).unwrap(),
             v4,
             v6,
+            v6_scopes,
             port,
             attributes: BTreeMap::from([("v".into(), "1".into())]),
             hostname: "Android.local".into(),

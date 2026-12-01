@@ -1,58 +1,318 @@
 //! Full-duplex Linux USB FunctionFS (`ep1` Bulk OUT / `ep2` Bulk IN) `PacketReader` & `PacketWriter`.
 //!
 //! Hardware-accurate for real Android/Linux `f_fs.c` & `dwc3` UDC controllers:
-//! - Queries negotiated `wMaxPacketSize` via `FUNCTIONFS_ENDPOINT_DESC` ioctl after `ENABLE`.
-//! - Performs `wMaxPacketSize`-aligned 16 KiB Bulk OUT reads on `ep1` and treats 0-byte reads on
-//!   real FunctionFS endpoints as USB Zero-Length Packets (ZLPs) rather than EOF.
-//! - Chunks Bulk IN writes on `ep2` to 16 KiB (`USB_FFS_BULK_SIZE`) to avoid kernel `kmalloc`
-//!   `-ENOMEM`; header and payload are separate transfers and no ZLP is ever sent (like AOSP:
-//!   hosts read exactly `data_length` bytes).
-//! - Supports clean `flush()` synchronization and cancelable `poll()` teardown with zero thread leaks.
+//! - Detects real Linux FunctionFS reliably via `fstatfs(fd)` (`FUNCTIONFS_MAGIC = 0x0a647361`),
+//!   eliminating the startup race where `FUNCTIONFS_ENDPOINT_DESC` returns `-ENODEV` before
+//!   `FFS_ACTIVE`.
+//! - Uses pure-Rust Linux AIO (`io_setup` / `io_submit` / `io_cancel` / `io_getevents` + `eventfd`,
+//!   matching upstream AOSP `daemon/usb_ffs.cpp`) on real FunctionFS endpoints, because Linux
+//!   `f_fs.c` has `file_operations.poll = NULL`. Pending `ep1`/`ep2` requests are cancelled and
+//!   reaped deterministically on drop so `UNBIND` never hits `-EBUSY` and stale threads never
+//!   steal packets across sessions.
+//! - Retains a `poll(2)` loop for non-FunctionFS test pipes/sockets.
+//! - Enforces negotiated `max_payload` and bounds consecutive USB ZLPs against spin DoS.
 
 use std::fs::File;
-use std::io::Write;
+use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use adb_proto::{HEADER_SIZE, Packet, PacketHeader};
+use adb_proto::{HEADER_SIZE, MAX_PAYLOAD, MAX_PAYLOAD_LIMIT, Packet, PacketHeader};
 use bytes::BytesMut;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Result, TransportError};
 
-/// Safe per-transfer chunk size for Linux `f_fs.c` synchronous `ep1`/`ep2` I/O (16 KiB, matching AOSP).
+/// Safe per-transfer chunk size for Linux `f_fs.c` `ep1`/`ep2` I/O (16 KiB, matching AOSP).
 const USB_FFS_BULK_SIZE: usize = 16 * 1024;
 
+/// Maximum consecutive 0-byte USB ZLPs on `ep1` before treating the endpoint as hostile/broken.
+const MAX_CONSECUTIVE_ZLPS: usize = 4;
+
+/// Bounded packet channel depths to prevent 64–128 MiB buffering under stalled hosts/daemons.
+const RX_CHANNEL_CAP: usize = 16;
+const TX_CHANNEL_CAP: usize = 16;
+
 /// Linux UAPI `FUNCTIONFS_ENDPOINT_DESC = _IOR('g', 130, struct usb_endpoint_descriptor)`.
-/// `struct usb_endpoint_descriptor` is the packed 9-byte form (incl. `bRefresh`/`bSynchAddress`),
-/// so the number is `0x8009_6782` and the kernel copies 9 bytes into the buffer.
 #[cfg(unix)]
 const FUNCTIONFS_ENDPOINT_DESC: libc::c_ulong = 0x8009_6782;
 #[cfg(unix)]
 const USB_ENDPOINT_DESCRIPTOR_SIZE: usize = 9;
 
+/// Detect whether `fd` resides on a real Linux `functionfs` mount (`FUNCTIONFS_MAGIC = 0x0a647361`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_functionfs_fd(fd: libc::c_int) -> bool {
+    const FUNCTIONFS_MAGIC: u64 = 0x0a64_7361;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatfs(fd, &mut st) };
+    rc == 0 && (st.f_type as u64) == FUNCTIONFS_MAGIC
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn is_functionfs_fd(_fd: libc::c_int) -> bool {
+    false
+}
+
 /// Query negotiated USB `wMaxPacketSize` on a FunctionFS endpoint fd.
-/// Returns `Some(mps)` on a real Linux FunctionFS endpoint, or `None` on non-FFS test pipes/sockets.
+/// Returns `Some(mps)` when the gadget is in `FFS_ACTIVE`, or `None` if not yet active / non-FFS.
 #[cfg(unix)]
 fn query_ffs_endpoint_mps(fd: libc::c_int) -> Option<usize> {
     let mut desc = [0u8; USB_ENDPOINT_DESCRIPTOR_SIZE];
     let rc = unsafe { libc::ioctl(fd, FUNCTIONFS_ENDPOINT_DESC as _, desc.as_mut_ptr()) };
     if rc == 0 {
         let mps = (u16::from_le_bytes([desc[4], desc[5]]) & 0x07ff) as usize;
-        Some(mps.max(64))
+        if mps > 0 { Some(mps) } else { None }
     } else {
         None
     }
 }
 
-#[cfg(not(unix))]
-fn query_ffs_endpoint_mps(_fd: i32) -> Option<usize> {
-    None
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux_aio {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    pub const IOCB_CMD_PREAD: u16 = 0;
+    pub const IOCB_CMD_PWRITE: u16 = 1;
+    const IOCB_FLAG_RESFD: u32 = 1 << 0;
+
+    /// Exact ABI layout of Linux `<linux/aio_abi.h>` `struct iocb` (64 bytes, little-endian).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCb {
+        aio_data: u64,
+        aio_key: u32,
+        aio_rw_flags: i32,
+        aio_lio_opcode: u16,
+        aio_reqprio: i16,
+        aio_fildes: u32,
+        aio_buf: u64,
+        aio_nbytes: u64,
+        aio_offset: i64,
+        aio_reserved2: u64,
+        aio_flags: u32,
+        aio_resfd: u32,
+    }
+
+    /// Exact ABI layout of Linux `<linux/aio_abi.h>` `struct io_event` (32 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoEvent {
+        data: u64,
+        obj: u64,
+        res: i64,
+        res2: i64,
+    }
+
+    /// Kernel legacy `timespec` expected by `SYS_io_getevents` across both 32-bit and 64-bit Linux.
+    #[repr(C)]
+    struct KernelTimespec {
+        tv_sec: libc::c_long,
+        tv_nsec: libc::c_long,
+    }
+
+    pub enum AioOutcome {
+        Completed(usize),
+        Cancelled,
+        Error(io::Error),
+    }
+
+    /// Single-slot pure-Rust Linux AIO context paired with an `eventfd` for cancellable `poll(2)`.
+    pub struct AioSlot {
+        ctx: libc::c_ulong,
+        efd: OwnedFd,
+    }
+
+    impl AioSlot {
+        pub fn new() -> io::Result<Self> {
+            let mut ctx: libc::c_ulong = 0;
+            let rc = unsafe { libc::syscall(libc::SYS_io_setup, 1 as libc::c_uint, &mut ctx) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let efd_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if efd_raw < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    let _ = libc::syscall(libc::SYS_io_destroy, ctx);
+                }
+                return Err(err);
+            }
+            let efd = unsafe { OwnedFd::from_raw_fd(efd_raw) };
+            Ok(Self { ctx, efd })
+        }
+
+        /// Submit a single `PREAD` or `PWRITE` on `fd`, wait in `poll([efd, cancel_rd])`, and
+        /// deterministically cancel & reap the IOCB before returning if `cancel_rd` signals.
+        pub fn submit_and_wait(
+            &mut self,
+            opcode: u16,
+            fd: RawFd,
+            buf_ptr: *const u8,
+            len: usize,
+            cancel_rd: RawFd,
+        ) -> AioOutcome {
+            // Drain any stale eventfd counter from a prior operation.
+            let mut drain_cnt: u64 = 0;
+            unsafe {
+                let _ = libc::read(
+                    self.efd.as_raw_fd(),
+                    (&mut drain_cnt as *mut u64).cast(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+
+            let mut cb = IoCb {
+                aio_lio_opcode: opcode,
+                aio_fildes: fd as u32,
+                aio_buf: buf_ptr as usize as u64,
+                aio_nbytes: len as u64,
+                aio_offset: 0,
+                aio_flags: IOCB_FLAG_RESFD,
+                aio_resfd: self.efd.as_raw_fd() as u32,
+                ..IoCb::default()
+            };
+            let mut cb_ptr: *mut IoCb = &mut cb;
+            let sub_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_io_submit,
+                    self.ctx,
+                    1 as libc::c_long,
+                    &mut cb_ptr as *mut *mut IoCb,
+                )
+            };
+            if sub_rc < 1 {
+                return AioOutcome::Error(io::Error::last_os_error());
+            }
+
+            // Wait for either AIO completion or cancellation signal.
+            loop {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: self.efd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: cancel_rd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if prc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.cancel_and_reap(&mut cb);
+                    return AioOutcome::Error(err);
+                }
+
+                if (pfds[1].revents
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                    != 0
+                {
+                    self.cancel_and_reap(&mut cb);
+                    return AioOutcome::Cancelled;
+                }
+
+                if (pfds[0].revents & libc::POLLIN) != 0 {
+                    let mut cnt: u64 = 0;
+                    unsafe {
+                        let _ = libc::read(
+                            self.efd.as_raw_fd(),
+                            (&mut cnt as *mut u64).cast(),
+                            std::mem::size_of::<u64>(),
+                        );
+                    }
+                    let mut ev = IoEvent::default();
+                    loop {
+                        let grc = unsafe {
+                            libc::syscall(
+                                libc::SYS_io_getevents,
+                                self.ctx,
+                                1 as libc::c_long,
+                                1 as libc::c_long,
+                                &mut ev as *mut IoEvent,
+                                std::ptr::null::<KernelTimespec>(),
+                            )
+                        };
+                        if grc == 1 {
+                            return if ev.res >= 0 {
+                                AioOutcome::Completed(ev.res as usize)
+                            } else {
+                                AioOutcome::Error(io::Error::from_raw_os_error((-ev.res) as i32))
+                            };
+                        }
+                        if grc < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return AioOutcome::Error(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Cancel an in-flight IOCB and reap its completion event so the kernel releases `aio_buf`
+        /// before the caller drops the buffer.
+        fn cancel_and_reap(&mut self, cb: &mut IoCb) {
+            let mut ev = IoEvent::default();
+            let crc = unsafe {
+                libc::syscall(
+                    libc::SYS_io_cancel,
+                    self.ctx,
+                    cb as *mut IoCb,
+                    &mut ev as *mut IoEvent,
+                )
+            };
+            if crc == 0 {
+                return;
+            }
+            // Linux `f_fs.c` `ffs_aio_cancel` commonly returns `-EINPROGRESS` (or `-EAGAIN` if
+            // completion raced cancellation). Reap synchronously with a bounded timeout.
+            let mut ts = KernelTimespec {
+                tv_sec: 0,
+                tv_nsec: 500_000_000,
+            };
+            for _ in 0..4 {
+                let grc = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        self.ctx,
+                        1 as libc::c_long,
+                        1 as libc::c_long,
+                        &mut ev as *mut IoEvent,
+                        &mut ts as *mut KernelTimespec,
+                    )
+                };
+                if grc >= 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for AioSlot {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::syscall(libc::SYS_io_destroy, self.ctx);
+            }
+        }
+    }
 }
 
 /// Reads ADB packets from Linux USB FunctionFS Bulk OUT endpoint (`ep1`).
 pub struct UsbFfsReader {
-    rx: mpsc::Receiver<std::io::Result<Packet>>,
+    rx: mpsc::Receiver<io::Result<Packet>>,
+    max_payload: Arc<AtomicUsize>,
     #[cfg(unix)]
     cancel_wr: Option<std::os::fd::OwnedFd>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -60,35 +320,42 @@ pub struct UsbFfsReader {
 
 enum FfsWriteCmd {
     Packet(Packet),
-    Flush(oneshot::Sender<std::io::Result<()>>),
+    Flush(oneshot::Sender<io::Result<()>>),
 }
 
 /// Writes ADB packets to Linux USB FunctionFS Bulk IN endpoint (`ep2`).
 pub struct UsbFfsWriter {
     tx: Option<mpsc::Sender<FfsWriteCmd>>,
     failed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(unix)]
+    cancel_wr: Option<std::os::fd::OwnedFd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
+fn make_cancel_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
 impl UsbFfsReader {
-    pub fn from_file(ep1_out: File) -> Self {
-        let (tx, rx) = mpsc::channel(32);
+    /// Fallible constructor returning `io::Result` (never panics on thread/pipe exhaustion).
+    pub fn try_from_file(ep1_out: File) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel(RX_CHANNEL_CAP);
+        let max_payload = Arc::new(AtomicUsize::new(MAX_PAYLOAD as usize));
+        let max_payload_bg = max_payload.clone();
 
         #[cfg(unix)]
-        let (cancel_rd, cancel_wr) = {
-            use std::os::fd::{FromRawFd, OwnedFd};
-            let mut fds = [0 as libc::c_int; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-                unsafe {
-                    (
-                        Some(OwnedFd::from_raw_fd(fds[0])),
-                        Some(OwnedFd::from_raw_fd(fds[1])),
-                    )
-                }
-            } else {
-                (None, None)
-            }
-        };
+        let (cancel_rd, cancel_wr) = make_cancel_pipe()?;
 
         let thread = std::thread::Builder::new()
             .name("adbd-ffs-rx".into())
@@ -97,14 +364,22 @@ impl UsbFfsReader {
                 {
                     use std::os::fd::AsRawFd;
                     let ep_fd = ep1_out.as_raw_fd();
-                    let ffs_mps = query_ffs_endpoint_mps(ep_fd);
-                    let is_real_ffs = ffs_mps.is_some();
-                    let mps = ffs_mps.unwrap_or(512);
+                    let is_real_ffs = is_functionfs_fd(ep_fd);
+                    let mut mps = query_ffs_endpoint_mps(ep_fd).unwrap_or(1024);
+                    let mut mps_known = !is_real_ffs || query_ffs_endpoint_mps(ep_fd).is_some();
                     // Read in multiples of `wMaxPacketSize` (16 KiB aligned) as required by `dwc3`.
-                    let read_len = ((USB_FFS_BULK_SIZE / mps).max(1)) * mps;
+                    let mut read_len = ((USB_FFS_BULK_SIZE / mps.max(64)).max(1)) * mps.max(64);
                     let mut raw_buf = vec![0u8; read_len];
                     let mut carry = BytesMut::with_capacity(read_len * 2);
                     let mut pending_header: Option<PacketHeader> = None;
+                    let mut consecutive_zlps = 0usize;
+
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let mut aio = if is_real_ffs {
+                        linux_aio::AioSlot::new().ok()
+                    } else {
+                        None
+                    };
 
                     loop {
                         // First drain any complete packet already buffered in `carry`.
@@ -117,10 +392,23 @@ impl UsbFfsReader {
                                 let raw_hdr: [u8; HEADER_SIZE] =
                                     hdr_bytes[..HEADER_SIZE].try_into().unwrap();
                                 match PacketHeader::decode(&raw_hdr) {
-                                    Ok(h) => pending_header = Some(h),
+                                    Ok(h) => {
+                                        let limit = max_payload_bg.load(Ordering::Acquire);
+                                        if (h.data_length as usize) > limit {
+                                            let _ = tx.blocking_send(Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                format!(
+                                                    "USB FunctionFS payload {} exceeds max_payload {}",
+                                                    h.data_length, limit
+                                                ),
+                                            )));
+                                            return;
+                                        }
+                                        pending_header = Some(h);
+                                    }
                                     Err(e) => {
-                                        let _ = tx.blocking_send(Err(std::io::Error::new(
-                                            std::io::ErrorKind::InvalidData,
+                                        let _ = tx.blocking_send(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
                                             e.to_string(),
                                         )));
                                         return;
@@ -150,8 +438,29 @@ impl UsbFfsReader {
                             }
                         }
 
-                        // Wait on `ep1` and cancellation pipe so Drop / USB DISABLE exits cleanly.
-                        if let Some(ref crd) = cancel_rd {
+                        // Refresh negotiated MPS once the gadget reaches FFS_ACTIVE.
+                        if is_real_ffs && !mps_known && let Some(m) = query_ffs_endpoint_mps(ep_fd) {
+                            mps = m;
+                            mps_known = true;
+                            read_len = ((USB_FFS_BULK_SIZE / mps.max(64)).max(1)) * mps.max(64);
+                            raw_buf.resize(read_len, 0);
+                        }
+
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let read_res: Option<io::Result<usize>> = if let Some(ref mut slot) = aio {
+                            match slot.submit_and_wait(
+                                linux_aio::IOCB_CMD_PREAD,
+                                ep_fd,
+                                raw_buf.as_ptr(),
+                                raw_buf.len(),
+                                cancel_rd.as_raw_fd(),
+                            ) {
+                                linux_aio::AioOutcome::Completed(n) => Some(Ok(n)),
+                                linux_aio::AioOutcome::Cancelled => None,
+                                linux_aio::AioOutcome::Error(e) => Some(Err(e)),
+                            }
+                        } else {
+                            // Non-FFS pipe/socket (or AIO unavailable): poll([ep_fd, cancel_rd]).
                             let mut pfds = [
                                 libc::pollfd {
                                     fd: ep_fd,
@@ -159,123 +468,156 @@ impl UsbFfsReader {
                                     revents: 0,
                                 },
                                 libc::pollfd {
-                                    fd: crd.as_raw_fd(),
+                                    fd: cancel_rd.as_raw_fd(),
                                     events: libc::POLLIN,
                                     revents: 0,
                                 },
                             ];
                             let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
                             if prc < 0 {
-                                let err = std::io::Error::last_os_error();
-                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
                                     continue;
                                 }
-                                let _ = tx.blocking_send(Err(err));
-                                break;
-                            }
-                            if (pfds[1].revents
+                                Some(Err(err))
+                            } else if (pfds[1].revents
                                 & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
                                 != 0
                             {
-                                break;
-                            }
-                            if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                                let _ = tx.blocking_send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::BrokenPipe,
+                                None
+                            } else if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                                Some(Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
                                     "USB FunctionFS ep1 error",
-                                )));
-                                break;
-                            }
-                        }
-
-                        let n = unsafe {
-                            libc::read(
-                                ep_fd,
-                                raw_buf.as_mut_ptr().cast::<libc::c_void>(),
-                                raw_buf.len(),
-                            )
-                        };
-                        if n < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            let _ = tx.blocking_send(Err(err));
-                            break;
-                        }
-                        if n == 0 {
-                            if is_real_ffs {
-                                // On Linux FunctionFS `ep1`, a 0-byte read is a USB ZLP boundary
-                                // sent by the host after MPS-aligned payloads — NOT EOF!
-                                continue;
+                                )))
                             } else {
-                                let _ = tx.blocking_send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::UnexpectedEof,
-                                    "USB FunctionFS ep1 EOF",
-                                )));
+                                let n = unsafe {
+                                    libc::read(
+                                        ep_fd,
+                                        raw_buf.as_mut_ptr().cast::<libc::c_void>(),
+                                        raw_buf.len(),
+                                    )
+                                };
+                                if n < 0 {
+                                    let err = io::Error::last_os_error();
+                                    if err.kind() == io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    Some(Err(err))
+                                } else {
+                                    Some(Ok(n as usize))
+                                }
+                            }
+                        };
+
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        let read_res: Option<io::Result<usize>> = {
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: ep_fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: cancel_rd.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if prc < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                Some(Err(err))
+                            } else if (pfds[1].revents
+                                & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                                != 0
+                            {
+                                None
+                            } else {
+                                let n = unsafe {
+                                    libc::read(
+                                        ep_fd,
+                                        raw_buf.as_mut_ptr().cast::<libc::c_void>(),
+                                        raw_buf.len(),
+                                    )
+                                };
+                                if n < 0 {
+                                    let err = io::Error::last_os_error();
+                                    if err.kind() == io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    Some(Err(err))
+                                } else {
+                                    Some(Ok(n as usize))
+                                }
+                            }
+                        };
+
+                        match read_res {
+                            None => break, // Cancelled via cancel_wr drop.
+                            Some(Err(err)) => {
+                                let _ = tx.blocking_send(Err(err));
                                 break;
                             }
+                            Some(Ok(0)) => {
+                                if is_real_ffs {
+                                    // On Linux FunctionFS `ep1`, a 0-byte read is a USB ZLP
+                                    // boundary after an MPS-aligned payload — NOT EOF — but cap
+                                    // consecutive ZLPs to defeat 100% CPU spin floods.
+                                    consecutive_zlps += 1;
+                                    if consecutive_zlps > MAX_CONSECUTIVE_ZLPS {
+                                        let _ = tx.blocking_send(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "excessive consecutive USB ZLPs on FunctionFS ep1",
+                                        )));
+                                        break;
+                                    }
+                                    continue;
+                                } else {
+                                    let _ = tx.blocking_send(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "USB FunctionFS ep1 EOF",
+                                    )));
+                                    break;
+                                }
+                            }
+                            Some(Ok(n)) => {
+                                consecutive_zlps = 0;
+                                carry.extend_from_slice(&raw_buf[..n]);
+                            }
                         }
-                        carry.extend_from_slice(&raw_buf[..n as usize]);
                     }
                     drop(ep1_out);
                 }
-                #[cfg(not(unix))]
-                {
-                    use std::io::Read;
-                    let mut ep1_out = ep1_out;
-                    let _ = query_ffs_endpoint_mps(0);
-                    loop {
-                        let mut hdr_buf = [0u8; HEADER_SIZE];
-                        if let Err(e) = ep1_out.read_exact(&mut hdr_buf) {
-                            let _ = tx.blocking_send(Err(e));
-                            break;
-                        }
-                        let header = match PacketHeader::decode(&hdr_buf) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                let _ = tx.blocking_send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    e.to_string(),
-                                )));
-                                break;
-                            }
-                        };
-                        let mut payload = vec![0u8; header.data_length as usize];
-                        if !payload.is_empty()
-                            && let Err(e) = ep1_out.read_exact(&mut payload)
-                        {
-                            let _ = tx.blocking_send(Err(e));
-                            break;
-                        }
-                        if tx
-                            .blocking_send(Ok(Packet {
-                                header,
-                                payload: bytes::Bytes::from(payload),
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn ffs rx thread");
+            })?;
 
-        Self {
+        Ok(Self {
             rx,
+            max_payload,
             #[cfg(unix)]
-            cancel_wr,
+            cancel_wr: Some(cancel_wr),
             thread: Some(thread),
-        }
+        })
+    }
+
+    pub fn from_file(ep1_out: File) -> Self {
+        Self::try_from_file(ep1_out).expect("failed to initialize UsbFfsReader")
+    }
+
+    pub fn set_max_payload(&mut self, max_payload: usize) {
+        self.max_payload
+            .store(max_payload.min(MAX_PAYLOAD_LIMIT), Ordering::Release);
     }
 
     pub async fn read_packet(&mut self) -> Result<Packet> {
         match self.rx.recv().await {
             Some(Ok(pkt)) => Ok(pkt),
             Some(Err(e)) => Err(TransportError::Io(e)),
-            None => Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+            None => Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 "USB FunctionFS ep1 closed",
             ))),
         }
@@ -287,47 +629,162 @@ impl Drop for UsbFfsReader {
         #[cfg(unix)]
         drop(self.cancel_wr.take());
         self.rx.close();
-        // FunctionFS endpoint files have no poll handler, so the reader may sit in a blocking
-        // read(2) until the host sends data or the function is disabled (-ESHUTDOWN). Never block
-        // an async worker waiting for it: join only if it already finished, otherwise detach.
-        if let Some(t) = self.thread.take()
-            && t.is_finished()
-        {
+        // Both Linux AIO (real FunctionFS) and poll(2) (pipes) wake deterministically on
+        // `cancel_wr` close, so joining guarantees `ep1_out` is closed before `UNBIND` re-opens `ep0`.
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
 impl UsbFfsWriter {
-    pub fn from_file(mut ep2_in: File) -> Self {
-        let (tx, mut rx) = mpsc::channel::<FfsWriteCmd>(64);
+    /// Fallible constructor returning `io::Result` (never panics on thread/pipe exhaustion).
+    pub fn try_from_file(ep2_in: File) -> io::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<FfsWriteCmd>(TX_CHANNEL_CAP);
         let failed = Arc::new(AtomicBool::new(false));
         let failed_bg = failed.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
+
+        #[cfg(unix)]
+        let (cancel_rd, cancel_wr) = make_cancel_pipe()?;
 
         let thread = std::thread::Builder::new()
             .name("adbd-ffs-tx".into())
             .spawn(move || {
                 #[cfg(unix)]
-                let (is_real_ffs, mps) = {
+                let (ep_fd, is_real_ffs) = {
                     use std::os::fd::AsRawFd;
-                    match query_ffs_endpoint_mps(ep2_in.as_raw_fd()) {
-                        Some(m) => (true, m),
-                        None => (false, 512),
+                    let fd = ep2_in.as_raw_fd();
+                    (fd, is_functionfs_fd(fd))
+                };
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let mut aio = if is_real_ffs {
+                    linux_aio::AioSlot::new().ok()
+                } else {
+                    None
+                };
+
+                let mut write_slice = |data: &[u8]| -> io::Result<()> {
+                    if cancelled_bg.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "USB FunctionFS ep2 cancelled",
+                        ));
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if let Some(ref mut slot) = aio {
+                        use std::os::fd::AsRawFd;
+                        let mut off = 0usize;
+                        while off < data.len() {
+                            let rem = &data[off..];
+                            match slot.submit_and_wait(
+                                linux_aio::IOCB_CMD_PWRITE,
+                                ep_fd,
+                                rem.as_ptr(),
+                                rem.len(),
+                                cancel_rd.as_raw_fd(),
+                            ) {
+                                linux_aio::AioOutcome::Completed(0) => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::WriteZero,
+                                        "USB FunctionFS ep2 AIO wrote 0 bytes",
+                                    ));
+                                }
+                                linux_aio::AioOutcome::Completed(n) => off += n,
+                                linux_aio::AioOutcome::Cancelled => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "USB FunctionFS ep2 cancelled",
+                                    ));
+                                }
+                                linux_aio::AioOutcome::Error(e) => return Err(e),
+                            }
+                        }
+                        return Ok(());
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        let _ = is_real_ffs;
+                        let mut off = 0usize;
+                        while off < data.len() {
+                            if cancelled_bg.load(Ordering::Acquire) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "USB FunctionFS ep2 cancelled",
+                                ));
+                            }
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: ep_fd,
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: cancel_rd.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if prc < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                            if (pfds[1].revents
+                                & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                                != 0
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "USB FunctionFS ep2 cancelled",
+                                ));
+                            }
+                            let rem = &data[off..];
+                            let n = unsafe {
+                                libc::write(
+                                    ep_fd,
+                                    rem.as_ptr().cast::<libc::c_void>(),
+                                    rem.len(),
+                                )
+                            };
+                            if n < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                            if n == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "USB FunctionFS ep2 wrote 0 bytes",
+                                ));
+                            }
+                            off += n as usize;
+                        }
+                        Ok(())
                     }
                 };
-                #[cfg(not(unix))]
-                let (is_real_ffs, mps) = (false, 512usize);
 
-                let mut last_err: Option<std::io::Error> = None;
+                let mut last_err: Option<io::Error> = None;
 
                 while let Some(cmd) = rx.blocking_recv() {
+                    if cancelled_bg.load(Ordering::Acquire) {
+                        // Discard all queued writes immediately on teardown instead of draining.
+                        break;
+                    }
                     match cmd {
                         FfsWriteCmd::Packet(pkt) => {
                             if last_err.is_some() {
                                 continue;
                             }
                             let hdr = pkt.header.encode();
-                            if let Err(e) = ep2_in.write_all(&hdr) {
+                            if let Err(e) = write_slice(&hdr) {
                                 failed_bg.store(true, Ordering::Release);
                                 last_err = Some(e);
                                 continue;
@@ -335,58 +792,61 @@ impl UsbFfsWriter {
                             if !pkt.payload.is_empty() {
                                 // Chunk writes to `USB_FFS_BULK_SIZE` (16 KiB) to avoid Linux
                                 // `f_fs.c` contiguous `kmalloc` `-ENOMEM` on 1 MiB payloads.
+                                // No ZLP on Bulk IN (AOSP hosts read exact `data_length` bytes).
                                 for chunk in pkt.payload.chunks(USB_FFS_BULK_SIZE) {
-                                    if let Err(e) = ep2_in.write_all(chunk) {
+                                    if let Err(e) = write_slice(chunk) {
                                         failed_bg.store(true, Ordering::Release);
                                         last_err = Some(e);
                                         break;
                                     }
                                 }
-                                // No ZLP on Bulk IN: ADB hosts read the 24-byte header and then
-                                // exactly `data_length` bytes, so an extra 0-length packet would be
-                                // consumed as the NEXT header read and desynchronize libusb-based
-                                // hosts (AOSP adbd never sends one either).
-                                let _ = (is_real_ffs, mps);
                             }
                         }
                         FfsWriteCmd::Flush(reply) => {
                             let res = if let Some(ref e) = last_err {
-                                Err(std::io::Error::new(e.kind(), e.to_string()))
+                                Err(io::Error::new(e.kind(), e.to_string()))
                             } else {
-                                ep2_in.flush()
+                                Ok(())
                             };
                             let _ = reply.send(res);
                         }
                     }
                 }
-            })
-            .expect("failed to spawn ffs tx thread");
+                drop(ep2_in);
+            })?;
 
-        Self {
+        Ok(Self {
             tx: Some(tx),
             failed,
+            cancelled,
+            #[cfg(unix)]
+            cancel_wr: Some(cancel_wr),
             thread: Some(thread),
-        }
+        })
+    }
+
+    pub fn from_file(ep2_in: File) -> Self {
+        Self::try_from_file(ep2_in).expect("failed to initialize UsbFfsWriter")
     }
 
     pub async fn write_packet(&mut self, packet: &Packet) -> Result<()> {
         if self.failed.load(Ordering::Acquire) {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
                 "USB FunctionFS ep2 write failed",
             )));
         }
         let Some(ref tx) = self.tx else {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
                 "USB FunctionFS ep2 closed",
             )));
         };
         tx.send(FfsWriteCmd::Packet(packet.clone()))
             .await
             .map_err(|_| {
-                TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
+                TransportError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
                     "USB FunctionFS ep2 closed",
                 ))
             })
@@ -398,16 +858,16 @@ impl UsbFfsWriter {
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(FfsWriteCmd::Flush(reply_tx)).await.map_err(|_| {
-            TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
                 "USB FunctionFS ep2 closed",
             ))
         })?;
         match reply_rx.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(TransportError::Io(e)),
-            Err(_) => Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
+            Err(_) => Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
                 "USB FunctionFS ep2 flush aborted",
             ))),
         }
@@ -416,18 +876,30 @@ impl UsbFfsWriter {
 
 impl Drop for UsbFfsWriter {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        #[cfg(unix)]
+        drop(self.cancel_wr.take());
         drop(self.tx.take());
-        // The writer drains queued packets and exits on its own; a host that stopped reading
-        // must not block this (async) thread.
-        if let Some(t) = self.thread.take()
-            && t.is_finished()
-        {
+        // With Linux AIO cancellation + immediate queued-write discard, joining guarantees `ep2_in`
+        // is closed cleanly before `UNBIND` re-opens `ep0`.
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
+/// Fallible wrapper opening `(ep1_read, ep2_write)` into `(UsbFfsReader, UsbFfsWriter)`.
+pub fn try_from_ffs_endpoints(
+    ep1_out: File,
+    ep2_in: File,
+) -> io::Result<(UsbFfsReader, UsbFfsWriter)> {
+    Ok((
+        UsbFfsReader::try_from_file(ep1_out)?,
+        UsbFfsWriter::try_from_file(ep2_in)?,
+    ))
+}
+
 /// Wrap opened `(ep1_read, ep2_write)` FunctionFS files into a `(UsbFfsReader, UsbFfsWriter)` pair.
 pub fn from_ffs_endpoints(ep1_out: File, ep2_in: File) -> (UsbFfsReader, UsbFfsWriter) {
-    (UsbFfsReader::from_file(ep1_out), UsbFfsWriter::from_file(ep2_in))
+    try_from_ffs_endpoints(ep1_out, ep2_in).expect("failed to initialize FunctionFS endpoints")
 }

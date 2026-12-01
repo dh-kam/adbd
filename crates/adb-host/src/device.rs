@@ -9,7 +9,7 @@ use adb_proto::{
 };
 use adb_transport::{PacketReader, PacketWriter};
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::{debug, trace, warn};
@@ -75,6 +75,13 @@ impl DeviceState {
             "bootloader" => Self::Bootloader,
             _ => Self::Device,
         }
+    }
+
+    pub fn is_online(self) -> bool {
+        matches!(
+            self,
+            Self::Device | Self::Recovery | Self::Rescue | Self::Sideload | Self::Bootloader
+        )
     }
 
     pub fn to_proto(self) -> adb_proto::proto::ConnectionState {
@@ -147,6 +154,15 @@ fn build_host_tls_config(
     )?)
 }
 
+async fn build_host_tls_config_async(
+    keypairs: Vec<Arc<AdbKeyPair>>,
+    pinned_fingerprint: Option<String>,
+) -> Result<Arc<rustls::ClientConfig>> {
+    tokio::task::spawn_blocking(move || build_host_tls_config(&keypairs, pinned_fingerprint))
+        .await
+        .map_err(|e| HostError::Other(format!("TLS config task failed: {e}")))?
+}
+
 fn load_candidate_keys(primary: &Option<Arc<AdbKeyPair>>) -> Result<Vec<Arc<AdbKeyPair>>> {
     let mut keys: Vec<Arc<AdbKeyPair>> = Vec::new();
     if let Some(k) = primary {
@@ -162,6 +178,14 @@ fn load_candidate_keys(primary: &Option<Arc<AdbKeyPair>>) -> Result<Vec<Arc<AdbK
         keys.push(Arc::new(AdbKeyPair::load_or_create_default()?));
     }
     Ok(keys)
+}
+
+async fn load_candidate_keys_async(
+    primary: Option<Arc<AdbKeyPair>>,
+) -> Result<Vec<Arc<AdbKeyPair>>> {
+    tokio::task::spawn_blocking(move || load_candidate_keys(&primary))
+        .await
+        .map_err(|e| HostError::Other(format!("key loading task failed: {e}")))?
 }
 
 /// Flow-control state for the send side of a single ADB stream.
@@ -268,6 +292,7 @@ enum StreamEntry {
     PendingOpen {
         reply: oneshot::Sender<Result<(u32, Arc<SendWindow>)>>,
         data_tx: mpsc::UnboundedSender<Bytes>,
+        in_flight_rx_bytes: Arc<AtomicU32>,
     },
     Active {
         remote_id: u32,
@@ -275,6 +300,35 @@ enum StreamEntry {
         send_window: Arc<SendWindow>,
         in_flight_rx_bytes: Arc<AtomicU32>,
     },
+}
+
+#[derive(Default)]
+struct SessionTasks {
+    tx: Option<tokio::task::JoinHandle<()>>,
+    rx: Option<tokio::task::JoinHandle<()>>,
+    stopped: bool,
+}
+
+impl SessionTasks {
+    fn stop_and_abort(&mut self) {
+        self.stopped = true;
+        if let Some(h) = self.tx.take() {
+            h.abort();
+        }
+        if let Some(h) = self.rx.take() {
+            h.abort();
+        }
+    }
+
+    fn install(&mut self, tx: tokio::task::JoinHandle<()>, rx: tokio::task::JoinHandle<()>) {
+        if self.stopped {
+            tx.abort();
+            rx.abort();
+        } else {
+            self.tx = Some(tx);
+            self.rx = Some(rx);
+        }
+    }
 }
 
 struct SessionShared {
@@ -290,8 +344,7 @@ struct SessionShared {
     next_local_id: AtomicU32,
     tx_sched: Arc<TxScheduler>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
-    tx_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    rx_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    tasks: std::sync::Mutex<SessionTasks>,
 }
 
 /// Active multiplexed session to a single Android device (`adbd`).
@@ -424,12 +477,14 @@ impl DeviceSession {
 
                         let keys = match &mut key_candidates {
                             Some(k) => k,
-                            None => key_candidates.insert(load_candidate_keys(&config.keypair)?),
+                            None => key_candidates
+                                .insert(load_candidate_keys_async(config.keypair.clone()).await?),
                         };
-                        let tls_cfg = build_host_tls_config(
-                            keys,
+                        let tls_cfg = build_host_tls_config_async(
+                            keys.clone(),
                             config.pinned_server_fingerprint.clone(),
-                        )?;
+                        )
+                        .await?;
 
                         let (new_r, new_w) = match (r, w) {
                             (PacketReader::Tcp(tcp_r), PacketWriter::Tcp(tcp_w)) => {
@@ -459,7 +514,8 @@ impl DeviceSession {
                     Command::Auth if pkt.header.arg0 == AUTH_TOKEN => {
                         let keys = match &mut key_candidates {
                             Some(k) => k,
-                            None => key_candidates.insert(load_candidate_keys(&config.keypair)?),
+                            None => key_candidates
+                                .insert(load_candidate_keys_async(config.keypair.clone()).await?),
                         };
 
                         let (_, w) = rw.as_mut().unwrap();
@@ -596,11 +652,12 @@ impl DeviceSession {
                 match tokio::time::timeout(Duration::from_secs(5), reader.read_packet()).await {
                     Ok(Ok(stls_resp)) if stls_resp.header.command == Command::Stls => {
                         debug!(%serial, "device accepted post-CNXN STLS upgrade; establishing mTLS");
-                        let keys = load_candidate_keys(&config.keypair)?;
-                        let tls_cfg = build_host_tls_config(
-                            &keys,
+                        let keys = load_candidate_keys_async(config.keypair.clone()).await?;
+                        let tls_cfg = build_host_tls_config_async(
+                            keys,
                             config.pinned_server_fingerprint.clone(),
-                        )?;
+                        )
+                        .await?;
                         let (new_r, new_w) = match (reader, writer) {
                             (PacketReader::Tcp(tcp_r), PacketWriter::Tcp(tcp_w)) => {
                                 let stream = adb_transport::reunite_tcp(tcp_r, tcp_w).map_err(|e| {
@@ -684,17 +741,18 @@ impl DeviceSession {
             next_local_id: AtomicU32::new(1),
             tx_sched,
             streams: Mutex::new(HashMap::new()),
-            tx_handle: std::sync::Mutex::new(None),
-            rx_handle: std::sync::Mutex::new(None),
+            tasks: std::sync::Mutex::new(SessionTasks::default()),
         });
 
         // Dedicated TX task: drains priority control packets first, then fair-queued WRTE streams.
         let tx_shared = shared.clone();
         let tx_task = tokio::spawn(async move {
+            let mut transport_err = false;
             while let Some(pkt) = tx_shared.tx_sched.next_packet().await {
                 let is_low_latency = pkt.payload.len() <= 4096;
                 if let Err(e) = writer.write_packet(&pkt).await {
                     debug!(serial = %tx_shared.serial, "TX transport error: {e}");
+                    transport_err = true;
                     break;
                 }
                 // Flush immediately for low-latency packets (control/interactive) or when queue is drained.
@@ -702,14 +760,20 @@ impl DeviceSession {
                     && let Err(e) = writer.flush().await
                 {
                     debug!(serial = %tx_shared.serial, "TX flush error: {e}");
+                    transport_err = true;
                     break;
                 }
             }
+            if !transport_err {
+                let _ = writer.shutdown().await;
+            }
             tx_shared.alive.store(false, Ordering::Release);
             tx_shared.tx_sched.close();
-            if let Some(rx_h) = tx_shared.rx_handle.lock().unwrap().take() {
-                rx_h.abort();
-            }
+            tx_shared
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop_and_abort();
             close_all_streams(&tx_shared).await;
         });
 
@@ -736,14 +800,19 @@ impl DeviceSession {
             }
             rx_shared.alive.store(false, Ordering::Release);
             rx_shared.tx_sched.close();
-            if let Some(tx_h) = rx_shared.tx_handle.lock().unwrap().take() {
-                tx_h.abort();
-            }
+            rx_shared
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop_and_abort();
             close_all_streams(&rx_shared).await;
         });
 
-        *shared.tx_handle.lock().unwrap() = Some(tx_task);
-        *shared.rx_handle.lock().unwrap() = Some(rx_task);
+        shared
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install(tx_task, rx_task);
 
         Ok((Self { shared }, incoming_open_rx))
     }
@@ -752,12 +821,11 @@ impl DeviceSession {
     pub fn shutdown(&self) {
         self.shared.alive.store(false, Ordering::Release);
         self.shared.tx_sched.close();
-        if let Some(h) = self.shared.tx_handle.lock().unwrap().take() {
-            h.abort();
-        }
-        if let Some(h) = self.shared.rx_handle.lock().unwrap().take() {
-            h.abort();
-        }
+        self.shared
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_and_abort();
         let shared = self.shared.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -798,10 +866,14 @@ impl DeviceSession {
         self.shared.alive.load(Ordering::Acquire)
     }
 
-    fn alloc_local_id(&self) -> u32 {
+    pub async fn active_stream_count(&self) -> usize {
+        self.shared.streams.lock().await.len()
+    }
+
+    fn alloc_local_id_locked(&self, streams: &HashMap<u32, StreamEntry>) -> u32 {
         loop {
             let id = self.shared.next_local_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
+            if id != 0 && !streams.contains_key(&id) {
                 return id;
             }
         }
@@ -819,20 +891,24 @@ impl DeviceSession {
             return Err(HostError::StreamClosed("device disconnected".into()));
         }
 
-        let local_id = self.alloc_local_id();
         let (reply_tx, reply_rx) = oneshot::channel();
         let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let in_flight_rx = Arc::new(AtomicU32::new(0));
 
-        {
+        let local_id = {
             let mut streams = self.shared.streams.lock().await;
+            let local_id = self.alloc_local_id_locked(&streams);
+            self.shared.tx_sched.register_stream(local_id);
             streams.insert(
                 local_id,
                 StreamEntry::PendingOpen {
                     reply: reply_tx,
                     data_tx,
+                    in_flight_rx_bytes: in_flight_rx.clone(),
                 },
             );
-        }
+            local_id
+        };
 
         let initial_ack = if self.shared.delayed_ack {
             HOST_DELAYED_ACK_WINDOW
@@ -843,6 +919,7 @@ impl DeviceSession {
             Packet::open_bytes(local_id, initial_ack, destination_raw, self.shared.skip_checksum);
         if !self.shared.tx_sched.send_control(open_pkt) {
             self.shared.streams.lock().await.remove(&local_id);
+            self.shared.tx_sched.remove_stream(local_id);
             return Err(HostError::StreamClosed("device TX channel closed".into()));
         }
 
@@ -851,22 +928,12 @@ impl DeviceSession {
             Ok(Err(e)) => return Err(e),
             Err(_) => {
                 self.shared.streams.lock().await.remove(&local_id);
+                self.shared.tx_sched.remove_stream(local_id);
                 return Err(HostError::StreamClosed(format!(
                     "device disconnected while opening {destination}"
                 )));
             }
         };
-
-        let in_flight_rx = Arc::new(AtomicU32::new(0));
-        {
-            let mut streams = self.shared.streams.lock().await;
-            if let Some(StreamEntry::Active {
-                in_flight_rx_bytes, ..
-            }) = streams.get_mut(&local_id)
-            {
-                *in_flight_rx_bytes = in_flight_rx.clone();
-            }
-        }
 
         Ok(AdbStream::new(
             self.shared.clone(),
@@ -884,7 +951,6 @@ impl DeviceSession {
             return Err(HostError::StreamClosed("device disconnected".into()));
         }
 
-        let local_id = self.alloc_local_id();
         let remote_id = req.remote_id;
         let (data_tx, data_rx) = mpsc::unbounded_channel();
         let initial_credit = if self.shared.delayed_ack {
@@ -895,8 +961,10 @@ impl DeviceSession {
         let send_window = Arc::new(SendWindow::new(self.shared.delayed_ack, initial_credit));
         let in_flight_rx = Arc::new(AtomicU32::new(0));
 
-        {
+        let local_id = {
             let mut streams = self.shared.streams.lock().await;
+            let local_id = self.alloc_local_id_locked(&streams);
+            self.shared.tx_sched.register_stream(local_id);
             streams.insert(
                 local_id,
                 StreamEntry::Active {
@@ -906,7 +974,8 @@ impl DeviceSession {
                     in_flight_rx_bytes: in_flight_rx.clone(),
                 },
             );
-        }
+            local_id
+        };
 
         let ack_bytes = if self.shared.delayed_ack {
             Some(HOST_DELAYED_ACK_WINDOW)
@@ -916,6 +985,7 @@ impl DeviceSession {
         let okay_pkt = Packet::okay(local_id, remote_id, ack_bytes, self.shared.skip_checksum);
         if !self.shared.tx_sched.send_control(okay_pkt) {
             self.shared.streams.lock().await.remove(&local_id);
+            self.shared.tx_sched.remove_stream(local_id);
             return Err(HostError::StreamClosed("device TX channel closed".into()));
         }
 
@@ -994,20 +1064,45 @@ async fn handle_rx_packet(
         Command::Okay => {
             let remote_id = pkt.header.arg0;
             let local_id = pkt.header.arg1;
-            let ack_bytes = pkt.okay_ack_bytes();
+            let ack_bytes = match pkt.try_okay_ack_bytes() {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(local_id, remote_id, "closing stream on malformed OKAY: {e}");
+                    let mut streams = shared.streams.lock().await;
+                    if let Some(entry) = streams.remove(&local_id) {
+                        match entry {
+                            StreamEntry::PendingOpen { reply, .. } => {
+                                let _ = reply.send(Err(HostError::StreamClosed(format!(
+                                    "malformed OKAY from device: {e}"
+                                ))));
+                            }
+                            StreamEntry::Active { send_window, .. } => {
+                                send_window.mark_closed();
+                            }
+                        }
+                    }
+                    drop(streams);
+                    shared.tx_sched.remove_stream(local_id);
+                    shared.tx_sched.send_control(Packet::clse(local_id, remote_id));
+                    return;
+                }
+            };
 
             let mut streams = shared.streams.lock().await;
             if let Some(entry) = streams.get(&local_id) {
                 match entry {
                     StreamEntry::PendingOpen { .. } => {
-                        if let Some(StreamEntry::PendingOpen { reply, data_tx }) =
-                            streams.remove(&local_id)
+                        if let Some(StreamEntry::PendingOpen {
+                            reply,
+                            data_tx,
+                            in_flight_rx_bytes,
+                        }) = streams.remove(&local_id)
                         {
                             let send_window =
                                 Arc::new(SendWindow::new(shared.delayed_ack, ack_bytes));
-                            let in_flight_rx_bytes = Arc::new(AtomicU32::new(0));
                             // Transition PendingOpen -> Active atomically under the same lock
-                            // so immediate WRTE/CLSE packets right after OKAY are never dropped!
+                            // preserving the shared `in_flight_rx_bytes` counter so immediate
+                            // WRTE/CLSE packets right after OKAY are accurately accounted!
                             streams.insert(
                                 local_id,
                                 StreamEntry::Active {
@@ -1022,6 +1117,7 @@ async fn handle_rx_packet(
                                 // Clean up immediately and notify peer so no zombie stream leaks.
                                 streams.remove(&local_id);
                                 drop(streams);
+                                shared.tx_sched.remove_stream(local_id);
                                 shared.tx_sched.send_control(Packet::clse(local_id, remote_id));
                             }
                         }
@@ -1045,7 +1141,22 @@ async fn handle_rx_packet(
             let local_id = pkt.header.arg1;
             let payload_len = pkt.payload.len();
             if payload_len > shared.max_payload as usize {
-                warn!(local_id, payload_len, max = shared.max_payload, "dropping oversized WRTE");
+                warn!(local_id, payload_len, max = shared.max_payload, "closing stream on oversized WRTE");
+                let mut streams = shared.streams.lock().await;
+                if let Some(entry) = streams.remove(&local_id) {
+                    match entry {
+                        StreamEntry::PendingOpen { reply, .. } => {
+                            let _ = reply.send(Err(HostError::StreamClosed(
+                                "oversized WRTE from device".into(),
+                            )));
+                        }
+                        StreamEntry::Active { send_window, .. } => {
+                            send_window.mark_closed();
+                        }
+                    }
+                }
+                drop(streams);
+                shared.tx_sched.remove_stream(local_id);
                 shared.tx_sched.send_control(Packet::clse(local_id, remote_id));
                 return;
             }
@@ -1086,6 +1197,7 @@ async fn handle_rx_packet(
                             send_window.mark_closed();
                         }
                         drop(streams);
+                        shared.tx_sched.remove_stream(local_id);
                         shared.tx_sched.send_control(Packet::clse(local_id, remote_id));
                     }
                 }
@@ -1173,9 +1285,11 @@ impl StreamCloseGuard {
         }
     }
 
-    /// Signal local write EOF by sending an ordered `CLSE` while keeping the inbound `data_tx`
-    /// entry registered so in-flight `WRTE` packets from the device still drain cleanly until
-    /// the device replies with `CLSE` or the read half is dropped.
+    /// Signal local write EOF by enqueuing an ordered `CLSE` (strictly after any queued `WRTE`
+    /// packets in `tx_sched`), then removing `local_id` from `shared.streams` so `data_tx` drops.
+    /// Because ADB has no half-close (`adbd` does not echo `CLSE` back), dropping `data_tx` lets
+    /// the read pump drain already-buffered inbound chunks from `data_rx`, shut down the local
+    /// socket write half, and exit cleanly instead of hanging forever.
     async fn half_close_write(&self) {
         if self.clse_sent.swap(true, Ordering::AcqRel) {
             return;
@@ -1189,6 +1303,12 @@ impl StreamCloseGuard {
             .tx_sched
             .push_stream_close(self.local_id, self.remote_id)
             .await;
+        if !self.entry_removed.swap(true, Ordering::AcqRel)
+            && let Some(StreamEntry::Active { send_window, .. }) =
+                self.shared.streams.lock().await.remove(&self.local_id)
+        {
+            send_window.mark_closed();
+        }
     }
 
     /// Ensure the stream table entry is cleaned up once the read half finishes.
@@ -1393,22 +1513,25 @@ async fn recv_bytes(
     Some(chunk)
 }
 
-/// High-throughput full-duplex bidirectional pump between a `TcpStream` and an `AdbStream`.
+/// High-throughput full-duplex bidirectional pump between any split `AsyncRead`+`AsyncWrite`
+/// stream (TCP or Unix domain socket) and an `AdbStream`.
 ///
-/// Uses `TCP_NODELAY`, large reusable `BytesMut` slabs (zero extra copies via `split().freeze()`),
-/// and concurrent read/write halves.
-pub async fn pump_tcp_and_adb(adb: AdbStream, tcp: TcpStream) {
-    let _ = tcp.set_nodelay(true);
-    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+/// Uses large reusable `BytesMut` slabs (zero extra copies via `split().freeze()`), ordered
+/// `push_stream_close` on local EOF, and bounded clean teardown with zero task/FD/stream leaks.
+pub async fn pump_io_and_adb<R, W>(adb: AdbStream, mut io_r: R, mut io_w: W)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (mut adb_r, mut adb_w) = adb.split();
 
-    let t2a = tokio::spawn(async move {
+    let l2a = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(TCP_PUMP_BUF_SIZE * 2);
         loop {
             if buf.capacity() < TCP_PUMP_BUF_SIZE {
                 buf.reserve(TCP_PUMP_BUF_SIZE * 2);
             }
-            match tcp_r.read_buf(&mut buf).await {
+            match io_r.read_buf(&mut buf).await {
                 Ok(0) => break,
                 Ok(_) => {
                     let chunk = buf.split().freeze();
@@ -1419,29 +1542,46 @@ pub async fn pump_tcp_and_adb(adb: AdbStream, tcp: TcpStream) {
                 Err(_) => break,
             }
         }
-        // Send ordered CLSE while preserving inbound `data_tx` so in-flight device replies flush.
+        // Enqueue ordered CLSE after any pending WRTEs, then remove `shared.streams` entry
+        // so `a2l` drains already-buffered inbound chunks and exits cleanly.
         adb_w.half_close().await;
     });
 
-    let a2t = tokio::spawn(async move {
+    let a2l = tokio::spawn(async move {
+        let mut write_failed = false;
         while let Some(chunk) = adb_r.recv().await {
-            if tcp_w.write_all(&chunk).await.is_err() {
+            if io_w.write_all(&chunk).await.is_err() {
+                write_failed = true;
                 break;
             }
         }
-        adb_r._guard.cleanup_read_entry().await;
-        let _ = tcp_w.shutdown().await;
+        if write_failed {
+            adb_r._guard.close().await;
+        } else {
+            adb_r._guard.cleanup_read_entry().await;
+        }
+        let _ = io_w.shutdown().await;
     });
 
-    let mut t2a = t2a;
-    let mut a2t = a2t;
+    let mut l2a = l2a;
+    let mut a2l = a2l;
     tokio::select! {
-        _ = &mut a2t => {
-            t2a.abort();
+        _ = &mut a2l => {
+            l2a.abort();
+            let _ = l2a.await;
         }
-        _ = &mut t2a => {
-            // Drain remaining device -> TCP output cleanly without an arbitrary short abort timeout.
-            let _ = a2t.await;
+        _ = &mut l2a => {
+            let _ = a2l.await;
         }
     }
+}
+
+/// High-throughput full-duplex bidirectional pump between a `TcpStream` and an `AdbStream`.
+///
+/// Uses `TCP_NODELAY`, large reusable `BytesMut` slabs (zero extra copies via `split().freeze()`),
+/// and concurrent read/write halves.
+pub async fn pump_tcp_and_adb(adb: AdbStream, tcp: TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let (tcp_r, tcp_w) = tcp.into_split();
+    pump_io_and_adb(adb, tcp_r, tcp_w).await;
 }

@@ -16,7 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::client::{HostClient, escape_shell_arg, host_prefix};
 use crate::error::{HostError, Result};
-use crate::incremental::{IncrementalFile, IncrementalServeStats, serve_incremental_blocks};
+use crate::incremental::{
+    IncrementalFile, IncrementalServeStats, serve_incremental_blocks_split_with_prefix,
+};
 use crate::sync::SyncClient;
 
 #[derive(Debug, Clone, Default)]
@@ -85,34 +87,63 @@ enum PmChannel {
     Pm,
 }
 
-async fn query_device_features(client: &HostClient, target: &TransportTarget) -> HashSet<String> {
+async fn query_device_features(
+    client: &HostClient,
+    target: &TransportTarget,
+) -> Result<HashSet<String>> {
     match client
         .host_query(&format!("{}features", host_prefix(target)))
         .await
     {
-        Ok(s) => s
+        Ok(s) => Ok(s
             .split(',')
             .filter(|x| !x.is_empty())
             .map(|x| x.to_string())
-            .collect(),
-        Err(_) => HashSet::new(),
+            .collect()),
+        Err(HostError::Proto(adb_proto::ProtoError::RemoteFail(ref msg)))
+            if msg.contains("unknown host service") || msg.contains("unsupported host service") =>
+        {
+            Ok(HashSet::new())
+        }
+        Err(e) => Err(e),
     }
 }
 
-async fn detect_channel(client: &HostClient, target: &TransportTarget) -> PmChannel {
-    let feats = query_device_features(client, target).await;
-    if feats.contains(FEATURE_ABB_EXEC) {
+async fn detect_channel(client: &HostClient, target: &TransportTarget) -> Result<PmChannel> {
+    let feats = query_device_features(client, target).await?;
+    Ok(if feats.contains(FEATURE_ABB_EXEC) {
         PmChannel::AbbExec
     } else if feats.contains(FEATURE_CMD) {
         PmChannel::Cmd
     } else {
         PmChannel::Pm
-    }
+    })
 }
 
-/// True only if the Package Manager explicitly reported success.
+/// True if any output line is an anchored Package Manager failure/exception line.
+fn has_pm_error_line(out: &str) -> bool {
+    out.lines().any(|line| {
+        let t = line.trim();
+        t == "Failure"
+            || t.starts_with("Failure ")
+            || t.starts_with("Failure[")
+            || t.starts_with("Failure:")
+            || t.starts_with("Error:")
+            || t.starts_with("Error ")
+            || t.starts_with("Exception occurred")
+            || t.starts_with("java.lang.")
+            || t.starts_with("android.")
+    })
+}
+
+/// True only if the Package Manager explicitly emitted a line-anchored `Success` status
+/// without any line-anchored failure or exception.
 fn is_success(out: &str) -> bool {
-    out.contains("Success") && !out.contains("Failure") && !out.contains("Exception")
+    let has_success = out.lines().any(|line| {
+        let t = line.trim();
+        t == "Success" || t.starts_with("Success:") || t.starts_with("Success ")
+    });
+    has_success && !has_pm_error_line(out)
 }
 
 fn check_success(out: String) -> Result<String> {
@@ -264,7 +295,7 @@ pub async fn install_single(
     }
 
     let size = tokio::fs::metadata(apk_path).await?.len();
-    let channel = detect_channel(client, target).await;
+    let channel = detect_channel(client, target).await?;
     let flags = opts.to_pm_flags();
 
     if !opts.no_streaming && channel != PmChannel::Pm {
@@ -292,6 +323,32 @@ pub async fn install_single(
     check_success(res?)
 }
 
+/// Compute split names preserving original basenames so companion files (`base.apk` + `base.dm`
+/// / `base.apk.fsv_sig`) match, disambiguating only when two input paths share the same basename.
+pub(crate) fn compute_split_names(apks: &[PathBuf]) -> Vec<String> {
+    let mut used: HashSet<String> = HashSet::with_capacity(apks.len());
+    let mut names = Vec::with_capacity(apks.len());
+    for (idx, apk) in apks.iter().enumerate() {
+        let base = apk
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("split.apk");
+        let name = if used.insert(base.to_string()) {
+            base.to_string()
+        } else {
+            let mut candidate = format!("{idx}_{base}");
+            let mut bump = idx;
+            while !used.insert(candidate.clone()) {
+                bump += 1;
+                candidate = format!("{bump}_{base}");
+            }
+            candidate
+        };
+        names.push(name);
+    }
+    names
+}
+
 /// Write `apks` into an existing install session using the best available channel.
 async fn write_session_apks(
     client: &HostClient,
@@ -299,16 +356,13 @@ async fn write_session_apks(
     channel: PmChannel,
     session_id: &str,
     apks: &[PathBuf],
+    no_streaming: bool,
     tmp_files: &mut Vec<String>,
 ) -> Result<()> {
-    for (idx, apk) in apks.iter().enumerate() {
+    let split_names = compute_split_names(apks);
+    for (idx, (apk, split_name)) in apks.iter().zip(split_names).enumerate() {
         let sz = tokio::fs::metadata(apk).await?.len();
-        let base = apk
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("split.apk");
-        let split_name = format!("{idx}_{base}");
-        let out = if channel == PmChannel::Pm {
+        let out = if no_streaming || channel == PmChannel::Pm {
             let remote = tmp_remote_name(apk, &format!("w{idx}"));
             push_tmp(client, target, apk, &remote).await?;
             tmp_files.push(remote.clone());
@@ -374,7 +428,7 @@ pub async fn install_multiple(
         return Ok(out);
     }
 
-    let channel = detect_channel(client, target).await;
+    let channel = detect_channel(client, target).await?;
     let mut total_size = 0u64;
     for apk in apks {
         total_size = total_size.saturating_add(tokio::fs::metadata(apk).await?.len());
@@ -390,8 +444,16 @@ pub async fn install_multiple(
     let session_id = parse_install_session_id(&create_out)?;
 
     let mut tmp_files = Vec::new();
-    if let Err(e) =
-        write_session_apks(client, target, channel, &session_id, apks, &mut tmp_files).await
+    if let Err(e) = write_session_apks(
+        client,
+        target,
+        channel,
+        &session_id,
+        apks,
+        opts.no_streaming,
+        &mut tmp_files,
+    )
+    .await
     {
         abandon_session(client, target, channel, &session_id).await;
         rm_remote(client, target, &tmp_files).await;
@@ -425,7 +487,12 @@ pub async fn install_multi_package(
             "install-multi-package requires at least one package".into(),
         ));
     }
-    let channel = detect_channel(client, target).await;
+    if opts.incremental {
+        return Err(HostError::Other(
+            "--incremental is not supported with install-multi-package".into(),
+        ));
+    }
+    let channel = detect_channel(client, target).await?;
     if channel == PmChannel::Pm {
         return Err(HostError::Other(
             "install-multi-package requires Android 7.0+ (cmd package)".into(),
@@ -458,14 +525,22 @@ pub async fn install_multi_package(
             let child_out = run_pm(client, target, channel, &child_args, None).await?;
             let child_id = parse_install_session_id(&child_out)?;
             child_ids.push(child_id.clone());
-            write_session_apks(client, target, channel, &child_id, &splits, &mut tmp_files)
-                .await?;
+            write_session_apks(
+                client,
+                target,
+                channel,
+                &child_id,
+                &splits,
+                opts.no_streaming,
+                &mut tmp_files,
+            )
+            .await?;
         }
 
         let mut add_args = vec!["install-add-session".to_string(), parent_id.clone()];
         add_args.extend(child_ids.iter().cloned());
         let add_out = run_pm(client, target, channel, &add_args, None).await?;
-        if add_out.contains("Failure") || add_out.contains("Exception") || add_out.contains("Error") {
+        if has_pm_error_line(&add_out) {
             return Err(HostError::Other(format!(
                 "install-add-session failed: {}",
                 add_out.trim()
@@ -522,7 +597,7 @@ pub async fn install_incremental(
             "incremental install requires at least one APK".into(),
         ));
     }
-    if detect_channel(client, target).await != PmChannel::AbbExec {
+    if detect_channel(client, target).await? != PmChannel::AbbExec {
         return Err(HostError::Other(
             "incremental install requires Android 11+ (abb_exec)".into(),
         ));
@@ -570,28 +645,91 @@ pub async fn install_incremental(
     }
 
     let service = format!("abb_exec:{}", args.join("\0"));
-    let mut stream = client.open_device_service(target, &service).await?;
+    let stream = client.open_device_service(target, &service).await?;
+    let (mut rd, mut wr) = stream.into_split();
+
     // Unsigned files are read by the Package Manager from stdin before streaming starts.
+    // Drain stdout concurrently while writing so large unsigned files never deadlock and an
+    // immediate PM rejection (`Failure [...]`) is surfaced verbatim instead of `BrokenPipe`.
+    let mut pre_rx: Vec<u8> = Vec::new();
     if !unsigned.is_empty() {
         println!("Sending unsigned files...");
-        for (path, _) in &unsigned {
-            let mut f = tokio::fs::File::open(path).await?;
-            tokio::io::copy(&mut f, &mut stream)
-                .await
-                .map_err(|e| HostError::Other(format!("adb: failed to send unsigned files: {e}")))?;
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let reader_fut = async {
+            let mut buf = [0u8; 8192];
+            loop {
+                tokio::select! {
+                    biased;
+                    r = rd.read(&mut buf) => match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => pre_rx.extend_from_slice(&buf[..n]),
+                    },
+                    _ = stop_rx.wait_for(|&s| s) => break,
+                }
+            }
+        };
+        let writer_fut = async {
+            let mut write_err: Option<std::io::Error> = None;
+            let mut buf = vec![0u8; 64 * 1024];
+            'files: for (path, _) in &unsigned {
+                let mut f = match tokio::fs::File::open(path).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        write_err = Some(e);
+                        break 'files;
+                    }
+                };
+                loop {
+                    let n = match f.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            write_err = Some(e);
+                            break 'files;
+                        }
+                    };
+                    if let Err(e) = wr.write_all(&buf[..n]).await {
+                        write_err = Some(e);
+                        break 'files;
+                    }
+                }
+            }
+            if write_err.is_none()
+                && let Err(e) = wr.flush().await
+            {
+                write_err = Some(e);
+            }
+            // Stop the concurrent reader only on clean write completion; on write error, let
+            // the reader drain PM's `Failure [...]` message to EOF!
+            if write_err.is_none() {
+                let _ = stop_tx.send(true);
+            }
+            write_err
+        };
+        let ((), write_err) = tokio::join!(reader_fut, writer_fut);
+        if let Some(e) = write_err {
+            let text = String::from_utf8_lossy(&pre_rx).trim().to_string();
+            if !text.is_empty() {
+                return Err(HostError::Other(text));
+            }
+            return Err(HostError::Other(format!(
+                "adb: failed to send unsigned files: {e}"
+            )));
         }
-        stream.flush().await?;
     }
-    let stats = serve_incremental_blocks(&mut stream, &signed, true).await?;
 
-    // Read trailing status text (e.g. "Success\n") after SERVING_COMPLETE.
+    let stats =
+        serve_incremental_blocks_split_with_prefix(&mut rd, &mut wr, pre_rx, &signed, true).await?;
+
+    // Read trailing status text (e.g. "Success\n") after SERVING_COMPLETE & SendDone.
     let mut status = stats.device_text.clone();
     if stats.completed {
         let mut tail = String::new();
-        let _ = stream.read_to_string(&mut tail).await;
+        let _ = rd.read_to_string(&mut tail).await;
         status.push_str(&tail);
     }
-    if !stats.completed && !status.contains("Success") {
+    drop(wr);
+    if !stats.completed && !is_success(&status) {
         let text = status.trim().to_string();
         return Err(HostError::Other(if text.is_empty() {
             "Failure [incremental stream closed before SERVING_COMPLETE]".to_string()
@@ -611,7 +749,7 @@ pub async fn uninstall(
     keep_data: bool,
     user: Option<&str>,
 ) -> Result<String> {
-    let channel = detect_channel(client, target).await;
+    let channel = detect_channel(client, target).await?;
     let mut args = vec!["uninstall".to_string()];
     if keep_data {
         args.push("-k".into());

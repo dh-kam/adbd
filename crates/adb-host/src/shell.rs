@@ -1,16 +1,17 @@
 //! Host-side interactive TTY shell (`shell_v2` PTY/raw + `termios` + `SIGWINCH` + `CloseStdin`),
-//! safe legacy v1 fallback (ONLY when `OPEN` is rejected), and raw `exec-in` / `exec-out`.
+//! `host:features`-guided v1 fallback, signal-safe TTY restoration, and raw `exec-in` / `exec-out`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use adb_proto::{
-    MAX_PAYLOAD_LIMIT, SHELL_HEADER_SIZE, ShellPacketId, ShellServiceSpec, TransportTarget,
-    decode_shell_header, encode_shell_header, format_window_size,
+    FEATURE_SHELL_V2, MAX_PAYLOAD_LIMIT, SHELL_HEADER_SIZE, ShellPacketId, ShellServiceSpec,
+    TransportTarget, decode_shell_header, encode_shell_header, format_window_size,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::client::HostClient;
+use crate::client::{HostClient, host_prefix};
 use crate::error::{HostError, Result};
 
 /// Options matching upstream `adb shell [-t] [-T] [-n] [-e <char>] [-x] [command...]`.
@@ -77,6 +78,23 @@ impl Drop for RawTerminalGuard {
     }
 }
 
+/// Drop guard that aborts an owned Tokio task if the enclosing future is cancelled early.
+struct TaskAbortGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl TaskAbortGuard {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.abort();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn query_terminal_winsize(fd: libc::c_int) -> Option<(u16, u16, u16, u16)> {
     unsafe {
@@ -104,8 +122,11 @@ fn is_stdin_tty() -> bool {
 /// Unlike `tokio::io::stdin()` (which parks a Tokio blocking thread in `read(0)` forever and
 /// blocks `#[tokio::main]` runtime shutdown when stdin is an open TTY or pipe), closing the
 /// guard's cancel pipe wakes `poll()` immediately without mutating `O_NONBLOCK` on fd 0.
+/// Backpressure on `tx` also polls `cancel_rd` so `Drop::join()` can never deadlock even if
+/// the receiver task has not yet been polled after cancellation.
 #[cfg(unix)]
 struct StdinReaderGuard {
+    cancelled: Arc<AtomicBool>,
     cancel_wr: Option<std::os::fd::OwnedFd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -121,13 +142,18 @@ impl StdinReaderGuard {
         }
         let cancel_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let cancel_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
 
         let thread = std::thread::Builder::new()
             .name("radb-stdin".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 8192];
-                loop {
+                'outer: loop {
+                    if cancelled_bg.load(Ordering::Acquire) {
+                        break;
+                    }
                     let mut pfds = [
                         libc::pollfd {
                             fd: libc::STDIN_FILENO,
@@ -172,8 +198,35 @@ impl StdinReaderGuard {
                             }
                             break;
                         }
-                        if tx.blocking_send(buf[..n as usize].to_vec()).is_err() {
-                            break;
+                        let mut pending = buf[..n as usize].to_vec();
+                        loop {
+                            match tx.try_send(pending) {
+                                Ok(()) => break,
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    break 'outer;
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(v)) => {
+                                    pending = v;
+                                    if cancelled_bg.load(Ordering::Acquire) {
+                                        break 'outer;
+                                    }
+                                    let mut cpfd = [libc::pollfd {
+                                        fd: cancel_rd.as_raw_fd(),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    }];
+                                    let _ = unsafe { libc::poll(cpfd.as_mut_ptr(), 1, 10) };
+                                    if (cpfd[0].revents
+                                        & (libc::POLLIN
+                                            | libc::POLLHUP
+                                            | libc::POLLERR
+                                            | libc::POLLNVAL))
+                                        != 0
+                                    {
+                                        break 'outer;
+                                    }
+                                }
+                            }
                         }
                     } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
                         break;
@@ -183,6 +236,7 @@ impl StdinReaderGuard {
 
         Ok((
             Self {
+                cancelled,
                 cancel_wr: Some(cancel_wr),
                 thread: Some(thread),
             },
@@ -194,6 +248,7 @@ impl StdinReaderGuard {
 #[cfg(unix)]
 impl Drop for StdinReaderGuard {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         drop(self.cancel_wr.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -201,10 +256,21 @@ impl Drop for StdinReaderGuard {
     }
 }
 
+fn is_transport_selection_error(msg: &str) -> bool {
+    msg.contains("not found")
+        || msg.contains("no devices")
+        || msg.contains("no emulators")
+        || msg.contains("unauthorized")
+        || msg.contains("offline")
+        || msg.contains("more than one")
+        || msg.contains("insufficient permissions")
+        || msg.contains("no device with transport id")
+}
+
 /// Run an upstream-compatible interactive or piped `adb shell` session.
 ///
-/// Only falls back to legacy v1 `shell:` when the initial `OPEN` of `shell,v2,...` is rejected
-/// by an older device — NEVER re-executes the command on mid-session errors.
+/// Queries `host:features` for `shell_v2` (matching AOSP) so transport selection errors never
+/// issue spurious second connections or accidentally downgrade a modern device to v1.
 pub async fn run_shell_session(
     client: &HostClient,
     target: &TransportTarget,
@@ -226,30 +292,58 @@ pub async fn run_shell_session(
     let term = std::env::var("TERM").ok().filter(|s| !s.is_empty());
 
     let (stream, is_v2) = if want_v2 {
-        let spec = ShellServiceSpec {
-            is_v2: true,
-            use_pty,
-            is_exec: false,
-            term,
-            command: cmd.to_string(),
-        };
         match client
-            .open_device_service(target, &spec.to_service_string())
+            .host_query(&format!("{}features", host_prefix(target)))
             .await
         {
-            Ok(s) => (s, true),
+            Ok(feats) => {
+                if feats.split(',').any(|f| f == FEATURE_SHELL_V2) {
+                    let spec = ShellServiceSpec {
+                        is_v2: true,
+                        use_pty,
+                        is_exec: false,
+                        term,
+                        command: cmd.to_string(),
+                    };
+                    let s = client
+                        .open_device_service(target, &spec.to_service_string())
+                        .await?;
+                    (s, true)
+                } else {
+                    let s = client
+                        .open_device_service(target, &format!("shell:{cmd}"))
+                        .await?;
+                    (s, false)
+                }
+            }
             Err(HostError::Proto(adb_proto::ProtoError::RemoteFail(ref msg)))
-                if !msg.contains("not found")
-                    && !msg.contains("unauthorized")
-                    && !msg.contains("offline")
-                    && !msg.contains("more than one")
-                    && !msg.contains("insufficient permissions") =>
+                if msg.contains("unknown host service")
+                    || msg.contains("unsupported host service") =>
             {
-                // Safe legacy fallback ONLY because `shell,v2` OPEN itself was rejected!
-                let s = client
-                    .open_device_service(target, &format!("shell:{cmd}"))
-                    .await?;
-                (s, false)
+                // Older ADB host server lacking `host:features`: attempt v2 once and only fall
+                // back to v1 if `shell,v2` OPEN itself was rejected (never on selection errors).
+                let spec = ShellServiceSpec {
+                    is_v2: true,
+                    use_pty,
+                    is_exec: false,
+                    term,
+                    command: cmd.to_string(),
+                };
+                match client
+                    .open_device_service(target, &spec.to_service_string())
+                    .await
+                {
+                    Ok(s) => (s, true),
+                    Err(HostError::Proto(adb_proto::ProtoError::RemoteFail(ref m)))
+                        if !is_transport_selection_error(m) =>
+                    {
+                        let s = client
+                            .open_device_service(target, &format!("shell:{cmd}"))
+                            .await?;
+                        (s, false)
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         }
@@ -263,6 +357,19 @@ pub async fn run_shell_session(
     #[cfg(unix)]
     let _raw_guard = if use_pty && stdin_is_tty {
         RawTerminalGuard::enter(libc::STDIN_FILENO)
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let mut sigterm = if _raw_guard.is_some() {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let mut sighup = if _raw_guard.is_some() {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok()
     } else {
         None
     };
@@ -287,7 +394,7 @@ pub async fn run_shell_session(
 
     // SIGWINCH resize pump for interactive v2 PTY sessions
     #[cfg(unix)]
-    let winch_task = if is_v2 && use_pty && stdin_is_tty {
+    let mut winch_task_guard = TaskAbortGuard(if is_v2 && use_pty && stdin_is_tty {
         let w_winch = sock_w.clone();
         Some(tokio::spawn(async move {
             let Ok(mut sig) =
@@ -312,7 +419,7 @@ pub async fn run_shell_session(
         }))
     } else {
         None
-    };
+    });
 
     // Stdin pump -> device (with `CloseStdin` on EOF and `~.` escape handling in PTY mode)
     let escape_char = if !opts.no_stdin && use_pty && stdin_is_tty {
@@ -327,10 +434,12 @@ pub async fn run_shell_session(
         (None, None)
     };
 
+    // IMPORTANT: `stdin_guard` MUST be declared BEFORE `stdin_task_guard` so Rust's reverse-order
+    // Drop runs `stdin_task_guard` (aborting `stdin_task`) before `StdinReaderGuard::drop` joins.
     #[cfg(unix)]
     let mut stdin_guard: Option<StdinReaderGuard> = None;
 
-    let stdin_task = if !opts.no_stdin {
+    let mut stdin_task_guard = TaskAbortGuard(if !opts.no_stdin {
         let w_in = sock_w.clone();
         #[cfg(unix)]
         let mut stdin_rx = match StdinReaderGuard::spawn() {
@@ -362,6 +471,20 @@ pub async fn run_shell_session(
 
                 match maybe_chunk {
                     None => {
+                        // Flush any trailing literal escape character (e.g. `~` right before EOF).
+                        if pending_escape
+                            && let Some(esc) = escape_char
+                        {
+                            let mut w = w_in.lock().await;
+                            if is_v2 {
+                                let hdr = encode_shell_header(ShellPacketId::Stdin, 1);
+                                let _ = w.write_all(&hdr).await;
+                                let _ = w.write_all(&[esc]).await;
+                            } else {
+                                let _ = w.write_all(&[esc]).await;
+                            }
+                            let _ = w.flush().await;
+                        }
                         // In shell_v2 send `CloseStdin` so remote shell receives EOF on stdin
                         // while stdout/stderr continue draining cleanly.
                         // In legacy shell v1, ADB has no half-close packet (`CLSE` tears down both
@@ -434,7 +557,7 @@ pub async fn run_shell_session(
             let _ = w.flush().await;
         }
         None
-    };
+    });
 
     // Output pump (device -> stdout/stderr)
     let mut stdout = tokio::io::stdout();
@@ -442,25 +565,66 @@ pub async fn run_shell_session(
     let mut exit_code = 0i32;
     let mut got_exit = false;
     let mut escaped = false;
+    let mut signal_exit: Option<i32> = None;
     let mut io_err: Option<HostError> = None;
 
     if is_v2 {
         let mut hdr_buf = [0u8; SHELL_HEADER_SIZE];
         loop {
-            let read_res = tokio::select! {
-                res = sock_r.read_exact(&mut hdr_buf) => res,
+            enum LoopEvent {
+                Read(std::io::Result<usize>),
+                Escape(std::result::Result<(), tokio::sync::oneshot::error::RecvError>),
+                #[cfg(unix)]
+                Signal(i32),
+            }
+
+            #[cfg(unix)]
+            let event = tokio::select! {
+                res = sock_r.read_exact(&mut hdr_buf) => LoopEvent::Read(res),
                 esc = async {
                     match escape_rx.as_mut() {
                         Some(rx) => rx.await,
                         None => std::future::pending().await,
                     }
-                } => {
+                } => LoopEvent::Escape(esc),
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Signal(128 + libc::SIGTERM),
+                _ = async {
+                    match sighup.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Signal(128 + libc::SIGHUP),
+            };
+            #[cfg(not(unix))]
+            let event = tokio::select! {
+                res = sock_r.read_exact(&mut hdr_buf) => LoopEvent::Read(res),
+                esc = async {
+                    match escape_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Escape(esc),
+            };
+
+            let read_res = match event {
+                LoopEvent::Read(r) => r,
+                LoopEvent::Escape(esc) => {
                     escape_rx = None;
                     if esc.is_ok() {
                         escaped = true;
                         break;
                     }
                     continue;
+                }
+                #[cfg(unix)]
+                LoopEvent::Signal(code) => {
+                    signal_exit = Some(code);
+                    break;
                 }
             };
             match read_res {
@@ -517,19 +681,59 @@ pub async fn run_shell_session(
     } else {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            let read_res = tokio::select! {
-                res = sock_r.read(&mut buf) => res,
+            enum LoopEvent {
+                Read(std::io::Result<usize>),
+                Escape(std::result::Result<(), tokio::sync::oneshot::error::RecvError>),
+                #[cfg(unix)]
+                Signal(i32),
+            }
+
+            #[cfg(unix)]
+            let event = tokio::select! {
+                res = sock_r.read(&mut buf) => LoopEvent::Read(res),
                 esc = async {
                     match escape_rx.as_mut() {
                         Some(rx) => rx.await,
                         None => std::future::pending().await,
                     }
-                } => {
+                } => LoopEvent::Escape(esc),
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Signal(128 + libc::SIGTERM),
+                _ = async {
+                    match sighup.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Signal(128 + libc::SIGHUP),
+            };
+            #[cfg(not(unix))]
+            let event = tokio::select! {
+                res = sock_r.read(&mut buf) => LoopEvent::Read(res),
+                esc = async {
+                    match escape_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopEvent::Escape(esc),
+            };
+
+            let read_res = match event {
+                LoopEvent::Read(r) => r,
+                LoopEvent::Escape(esc) => {
                     escape_rx = None;
                     if esc.is_ok() {
                         break;
                     }
                     continue;
+                }
+                #[cfg(unix)]
+                LoopEvent::Signal(code) => {
+                    signal_exit = Some(code);
+                    break;
                 }
             };
             match read_res {
@@ -551,15 +755,18 @@ pub async fn run_shell_session(
 
     // Tear down stdin task first (dropping `stdin_rx`) before joining `StdinReaderGuard`
     // so the Unix `poll()` thread exits immediately with zero hanging threads.
-    if let Some(t) = stdin_task {
+    if let Some(t) = stdin_task_guard.take() {
         t.abort();
         let _ = t.await;
     }
     #[cfg(unix)]
     drop(stdin_guard);
     #[cfg(unix)]
-    if let Some(t) = winch_task {
+    if let Some(t) = winch_task_guard.take() {
         t.abort();
+    }
+    if let Some(code) = signal_exit {
+        return Ok(code);
     }
     if let Some(e) = io_err {
         return Err(e);
@@ -582,7 +789,9 @@ pub async fn run_exec_in(client: &HostClient, target: &TransportTarget, cmd: &st
     #[cfg(unix)]
     let (stdin_guard, mut stdin_rx) = StdinReaderGuard::spawn()?;
 
-    let in_task = tokio::spawn(async move {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    // Declare task guard AFTER `stdin_guard` so cancellation aborts `in_task` before joining stdin.
+    let mut in_task_guard = TaskAbortGuard(Some(tokio::spawn(async move {
         #[cfg(unix)]
         {
             while let Some(chunk) = stdin_rx.recv().await {
@@ -596,14 +805,21 @@ pub async fn run_exec_in(client: &HostClient, target: &TransportTarget, cmd: &st
             let mut stdin = tokio::io::stdin();
             let _ = tokio::io::copy(&mut stdin, &mut sock_w).await;
         }
-        let _ = sock_w.shutdown().await;
-    });
+        let _ = sock_w.flush().await;
+        // ADB `exec:` has no half-close (`A_CLSE` kills both directions on `adbd`), so do NOT
+        // call `sock_w.shutdown().await` or drop `sock_w` until remote stdout closes.
+        let _ = done_rx.await;
+        drop(sock_w);
+    })));
 
     let mut stdout = tokio::io::stdout();
     let res = tokio::io::copy(&mut sock_r, &mut stdout).await;
     let _ = stdout.flush().await;
-    in_task.abort();
-    let _ = in_task.await;
+    let _ = done_tx.send(());
+    if let Some(t) = in_task_guard.take() {
+        t.abort();
+        let _ = t.await;
+    }
     #[cfg(unix)]
     drop(stdin_guard);
     res?;

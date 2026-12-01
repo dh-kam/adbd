@@ -9,33 +9,69 @@ use tokio::net::TcpStream;
 
 use crate::error::{HostError, Result};
 
+/// Format a `host` and `port` as a valid socket address string, bracketing IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1"
+}
+
 /// Client talking the ADB smartsocket protocol over TCP (default `127.0.0.1:5037`).
 #[derive(Debug, Clone)]
 pub struct HostClient {
     host: String,
     port: u16,
+    all_interfaces: bool,
+    one_device: Option<String>,
 }
 
 impl HostClient {
     pub fn new(host: impl Into<String>, port: u16) -> Self {
+        let raw = host.into();
+        let normalized = raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         Self {
-            host: host.into(),
+            host: normalized,
             port,
+            all_interfaces: false,
+            one_device: None,
         }
     }
 
-    pub fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+    /// Attach server-launch flags (`-a`, `--one-device`) propagated when auto-starting `radb server`.
+    pub fn with_server_options(
+        mut self,
+        all_interfaces: bool,
+        one_device: Option<String>,
+    ) -> Self {
+        self.all_interfaces = all_interfaces;
+        self.one_device = one_device;
+        self
     }
 
-    /// Connect to the host server, optionally auto-starting `radb server` if on localhost.
+    pub fn addr(&self) -> String {
+        format_host_port(&self.host, self.port)
+    }
+
+    /// Connect to the host server, optionally auto-starting `radb server` if on loopback.
     pub async fn connect(&self, auto_start: bool) -> Result<TcpStream> {
         match TcpStream::connect(self.addr()).await {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 Ok(s)
             }
-            Err(_) if auto_start && (self.host == "127.0.0.1" || self.host == "localhost") => {
+            Err(_) if auto_start && is_loopback_host(&self.host) => {
                 self.spawn_background_server()?;
                 for _ in 0..100 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -56,11 +92,16 @@ impl HostClient {
     fn spawn_background_server(&self) -> Result<()> {
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("-H")
-            .arg(&self.host)
-            .arg("-P")
-            .arg(self.port.to_string())
-            .arg("server")
+        if self.all_interfaces {
+            cmd.arg("-a");
+        } else {
+            cmd.arg("-H").arg(&self.host);
+        }
+        cmd.arg("-P").arg(self.port.to_string());
+        if let Some(ref dev) = self.one_device {
+            cmd.arg("--one-device").arg(dev);
+        }
+        cmd.arg("server")
             .arg("--nodaemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -125,7 +166,25 @@ impl HostClient {
 
     /// Execute a forward/killforward command (expects double `OKAY` + optional ephemeral port).
     pub async fn forward_command(&self, request: &str, expect_port: bool) -> Result<Option<String>> {
-        let mut s = self.connect(true).await?;
+        self.forward_command_inner(request, expect_port, true).await
+    }
+
+    /// Execute a forward/killforward command without auto-starting a background server.
+    pub async fn forward_command_no_autostart(
+        &self,
+        request: &str,
+        expect_port: bool,
+    ) -> Result<Option<String>> {
+        self.forward_command_inner(request, expect_port, false).await
+    }
+
+    async fn forward_command_inner(
+        &self,
+        request: &str,
+        expect_port: bool,
+        auto_start: bool,
+    ) -> Result<Option<String>> {
+        let mut s = self.connect(auto_start).await?;
         write_protocol_string(&mut s, request).await?;
         read_status(&mut s).await?;
         read_status(&mut s).await?;
@@ -199,7 +258,7 @@ impl HostClient {
             .await?;
         let mut stdout = tokio::io::stdout();
         let mut stderr = tokio::io::stderr();
-        let mut exit_code = 0i32;
+        let mut exit_code = 255i32;
 
         let mut hdr_buf = [0u8; adb_proto::SHELL_HEADER_SIZE];
         loop {
@@ -309,7 +368,18 @@ impl HostClient {
             .to_string();
         let (mut s, tid) = self.open_device_service_tport(target, service).await?;
         let mut out = String::new();
-        s.read_to_string(&mut out).await?;
+        match s.read_to_string(&mut out).await {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
         if out.is_empty() || out.contains("restarting") {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -342,14 +412,18 @@ impl HostClient {
         self.open_device_service(target, "track-jdwp").await
     }
 
+    /// Open raw newline-delimited JDWP debuggable PID stream (`jdwp`).
+    pub async fn jdwp(&self, target: &TransportTarget) -> Result<TcpStream> {
+        self.open_device_service(target, "jdwp").await
+    }
+
     /// Connect to a specific JDWP process for Java debugging (`jdwp:<pid>`).
     pub async fn open_jdwp(&self, target: &TransportTarget, pid: u32) -> Result<TcpStream> {
         self.open_device_service(target, &format!("jdwp:{pid}")).await
     }
 
-    /// Stream device system logs exactly like AOSP `adb logcat`:
-    /// `shell:export ANDROID_LOG_TAGS="<$ANDROID_LOG_TAGS>"; exec logcat <escaped args>`.
-    pub async fn logcat(&self, target: &TransportTarget, args: &str) -> Result<TcpStream> {
+    /// Build the AOSP `adb logcat` remote shell command (`export ANDROID_LOG_TAGS=...; exec logcat ...`).
+    pub fn logcat_shell_command(args: &str) -> String {
         let tags = std::env::var("ANDROID_LOG_TAGS").unwrap_or_default();
         let mut cmd = format!(
             "export ANDROID_LOG_TAGS={}; exec logcat",
@@ -359,6 +433,13 @@ impl HostClient {
             cmd.push(' ');
             cmd.push_str(args);
         }
+        cmd
+    }
+
+    /// Stream device system logs exactly like AOSP `adb logcat`:
+    /// `shell:export ANDROID_LOG_TAGS="<$ANDROID_LOG_TAGS>"; exec logcat <escaped args>`.
+    pub async fn logcat(&self, target: &TransportTarget, args: &str) -> Result<TcpStream> {
+        let cmd = Self::logcat_shell_command(args);
         self.open_device_service(target, &format!("shell:{cmd}"))
             .await
     }
@@ -731,8 +812,26 @@ impl HostClient {
         target: &TransportTarget,
         output_path: Option<&std::path::Path>,
     ) -> Result<String> {
-        let (status, ver_err) = self.shell_v2_run(target, "bugreportz -v", |_| {}).await?;
-        let version = String::from_utf8_lossy(&ver_err).trim().to_string();
+        let supports_v2 = match self
+            .host_query(&format!("{}features", host_prefix(target)))
+            .await
+        {
+            Ok(feats) => feats.split(',').any(|f| f == adb_proto::FEATURE_SHELL_V2),
+            Err(HostError::Proto(adb_proto::ProtoError::RemoteFail(ref msg)))
+                if msg.contains("unknown host service")
+                    || msg.contains("unsupported host service") =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        let (status, version) = if supports_v2 {
+            let (st, ver_err) = self.shell_v2_run(target, "bugreportz -v", |_| {}).await?;
+            (st, String::from_utf8_lossy(&ver_err).trim().to_string())
+        } else {
+            // Android < 7 lacks `shell_v2` (and `bugreportz`), so fall through to plain-text fallback.
+            (1, String::new())
+        };
         if status != 0 || version.is_empty() {
             if output_path.is_none() {
                 eprintln!(
@@ -771,26 +870,34 @@ impl HostClient {
         let mut line_buf = Vec::new();
         let mut remote_zip: Option<String> = None;
         let mut failure: Option<String> = None;
+        let mut handle_line = |raw_line: &[u8]| {
+            let line = String::from_utf8_lossy(raw_line).trim().to_string();
+            if let Some(p) = line.strip_prefix("OK:") {
+                remote_zip = Some(p.to_string());
+            } else if let Some(m) = line.strip_prefix("FAIL:") {
+                failure = Some(m.to_string());
+            } else if let Some(rest) = line.strip_prefix("PROGRESS:")
+                && let Some((cur, max)) = rest.split_once('/')
+                && let (Ok(c), Ok(m)) = (cur.parse::<u64>(), max.parse::<u64>())
+                && m > 0
+            {
+                eprint!("\r[{:3}%] generating bugreport", (c * 100 / m).min(100));
+            }
+        };
         let (code, _) = self
             .shell_v2_run(target, cmd, |chunk| {
                 line_buf.extend_from_slice(chunk);
                 while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = line_buf.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line).trim().to_string();
-                    if let Some(p) = line.strip_prefix("OK:") {
-                        remote_zip = Some(p.to_string());
-                    } else if let Some(m) = line.strip_prefix("FAIL:") {
-                        failure = Some(m.to_string());
-                    } else if let Some(rest) = line.strip_prefix("PROGRESS:")
-                        && let Some((cur, max)) = rest.split_once('/')
-                        && let (Ok(c), Ok(m)) = (cur.parse::<u64>(), max.parse::<u64>())
-                        && m > 0
-                    {
-                        eprint!("\r[{:3}%] generating bugreport", (c * 100 / m).min(100));
-                    }
+                    handle_line(&line);
                 }
             })
             .await?;
+        // Flush any trailing `OK:<path>` / `FAIL:<msg>` line that lacked a trailing newline.
+        if !line_buf.is_empty() {
+            let tail = std::mem::take(&mut line_buf);
+            handle_line(&tail);
+        }
         if progress {
             eprintln!();
         }

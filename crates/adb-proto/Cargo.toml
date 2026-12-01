@@ -21,6 +21,7 @@ x509-parser.workspace = true
 aes-gcm.workspace = true
 hkdf.workspace = true
 curve25519-dalek.workspace = true
+zeroize.workspace = true
 prost.workspace = true
 tracing.workspace = true
 rustls.workspace = true

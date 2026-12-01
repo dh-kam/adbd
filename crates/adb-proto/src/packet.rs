@@ -204,10 +204,13 @@ impl Packet {
         destination: &[u8],
         skip_checksum: bool,
     ) -> Self {
-        // ADB OPEN destination MUST be NUL-terminated.
+        // ADB OPEN destination MUST be NUL-terminated. For `abb:` / `abb_exec:`, `\0` is also
+        // the argument delimiter (`ABB_ARG_DELIMETER`), so a trailing `\0` in `destination`
+        // denotes an empty final argument and still requires a framing NUL terminator.
+        let is_abb = destination.starts_with(b"abb:") || destination.starts_with(b"abb_exec:");
         let mut buf = BytesMut::with_capacity(destination.len() + 1);
         buf.put_slice(destination);
-        if destination.last() != Some(&0) {
+        if is_abb || destination.last() != Some(&0) {
             buf.put_u8(0);
         }
         Self::new(
@@ -244,35 +247,55 @@ impl Packet {
         Self::new(Command::Stls, version, 0, Bytes::new(), true)
     }
 
-    /// Decode `delayed_ack` byte count from an `OKAY` payload (4-byte LE u32).
-    pub fn okay_ack_bytes(&self) -> Option<u32> {
-        if self.header.command == Command::Okay && self.payload.len() == 4 {
-            Some(u32::from_le_bytes(self.payload[0..4].try_into().unwrap()))
-        } else {
-            None
+    /// Strictly validate and decode the `delayed_ack` byte count from an `OKAY` payload.
+    ///
+    /// Returns `Ok(None)` for empty payloads (legacy/non-delayed-ack), `Ok(Some(n))` for a valid
+    /// 4-byte LE positive credit `1..=i32::MAX`, or `Err` for malformed lengths (`!= 0 && != 4`)
+    /// or non-positive / `> i32::MAX` credits (matching AOSP transport rejection).
+    pub fn try_okay_ack_bytes(&self) -> Result<Option<u32>> {
+        if self.header.command != Command::Okay || self.payload.is_empty() {
+            return Ok(None);
         }
+        if self.payload.len() != 4 {
+            return Err(ProtoError::InvalidProtocolString(format!(
+                "invalid OKAY payload length: {} (expected 0 or 4)",
+                self.payload.len()
+            )));
+        }
+        let ack = u32::from_le_bytes(self.payload[0..4].try_into().unwrap());
+        if ack == 0 || ack > i32::MAX as u32 {
+            return Err(ProtoError::InvalidProtocolString(format!(
+                "invalid delayed_ack byte count in OKAY: {ack}"
+            )));
+        }
+        Ok(Some(ack))
     }
 
-    /// Extract destination string from an `OPEN` packet.
+    /// Decode `delayed_ack` byte count from an `OKAY` payload (4-byte LE u32 in `1..=i32::MAX`).
+    pub fn okay_ack_bytes(&self) -> Option<u32> {
+        self.try_okay_ack_bytes().ok().flatten()
+    }
+
+    /// Extract raw destination bytes from an `OPEN` packet without lossy UTF-8 conversion.
     ///
     /// For `abb:` and `abb_exec:`, AOSP uses NUL (`\0`) as `ABB_ARG_DELIMETER` between arguments,
-    /// so internal NUL bytes are preserved (only trailing NUL terminators are stripped).
-    /// For every other service, parsing stops at the first NUL byte (matching AOSP C-string
-    /// parsing so embedded NUL bytes cannot smuggle hidden suffixes).
-    pub fn open_destination(&self) -> String {
-        let trimmed = if self.payload.starts_with(b"abb:") || self.payload.starts_with(b"abb_exec:") {
-            let mut end = self.payload.len();
-            while end > 0 && self.payload[end - 1] == 0 {
-                end -= 1;
-            }
-            &self.payload[..end]
+    /// so internal NUL bytes (and any trailing empty argument NULs) are preserved — only the
+    /// single framing NUL terminator is stripped.
+    /// For every other service, parsing stops at the first NUL byte.
+    pub fn open_destination_bytes(&self) -> &[u8] {
+        if self.payload.starts_with(b"abb:") || self.payload.starts_with(b"abb_exec:") {
+            self.payload.strip_suffix(&[0]).unwrap_or(&self.payload)
         } else {
             self.payload
                 .split(|&b| b == 0)
                 .next()
                 .unwrap_or(&self.payload)
-        };
-        String::from_utf8_lossy(trimmed).into_owned()
+        }
+    }
+
+    /// Extract destination string from an `OPEN` packet.
+    pub fn open_destination(&self) -> String {
+        String::from_utf8_lossy(self.open_destination_bytes()).into_owned()
     }
 
     pub fn verify_checksum(&self) -> Result<()> {
@@ -333,5 +356,48 @@ mod tests {
         assert_eq!(PacketHeader::decode(&raw).unwrap().command, Command::Unknown);
         raw[20] ^= 0xff;
         assert!(matches!(PacketHeader::decode(&raw), Err(ProtoError::InvalidMagic { .. })));
+    }
+
+    #[test]
+    fn abb_trailing_empty_arg_preserved_across_open_roundtrip() {
+        // H-06: `abb:package\0list\0` has an explicit trailing empty argument; open_bytes must
+        // append a framing NUL and open_destination_bytes must strip at most one trailing NUL.
+        let dest = b"abb:package\0list\0";
+        let pkt = Packet::open_bytes(1, 0, dest, true);
+        assert_eq!(pkt.open_destination_bytes(), dest);
+
+        let dest2 = b"abb_exec:cmd\0";
+        let pkt2 = Packet::open_bytes(2, 0, dest2, true);
+        assert_eq!(pkt2.open_destination_bytes(), dest2);
+    }
+
+    #[test]
+    fn try_okay_ack_bytes_validates_bounds_and_lengths() {
+        assert_eq!(Packet::okay(1, 2, None, true).try_okay_ack_bytes().unwrap(), None);
+        assert_eq!(
+            Packet::okay(1, 2, Some(4096), true).try_okay_ack_bytes().unwrap(),
+            Some(4096)
+        );
+
+        let zero = Packet::new(
+            Command::Okay,
+            1,
+            2,
+            Bytes::copy_from_slice(&0u32.to_le_bytes()),
+            true,
+        );
+        assert!(zero.try_okay_ack_bytes().is_err());
+
+        let too_big = Packet::new(
+            Command::Okay,
+            1,
+            2,
+            Bytes::copy_from_slice(&((i32::MAX as u32) + 1).to_le_bytes()),
+            true,
+        );
+        assert!(too_big.try_okay_ack_bytes().is_err());
+
+        let bad_len = Packet::new(Command::Okay, 1, 2, Bytes::from_static(&[1, 2]), true);
+        assert!(bad_len.try_okay_ack_bytes().is_err());
     }
 }

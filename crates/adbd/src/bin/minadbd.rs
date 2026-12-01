@@ -13,10 +13,11 @@
 //!   little-endian `u32`.
 
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use adb_proto::{A_VERSION_MIN, A_VERSION_SKIP_CHECKSUM, Command, MAX_PAYLOAD, Packet};
 use adb_transport::{PacketReader, PacketWriter, from_tcp_stream};
@@ -24,11 +25,11 @@ use adbd::fuse_sideload::{
     FuseSideloadServer, SideloadBlockProvider, detach_unmount,
     mount_dev_fuse_readonly_with_max_read, run_fuse_loop,
 };
-use adbd::usb_ffs::{UsbFfsConfig, UsbFfsEventType, UsbFfsManager};
+use adbd::usb_ffs::{Ep0EventReader, UsbFfsConfig, UsbFfsEventType, UsbFfsManager};
 use bytes::Bytes;
 use clap::Parser;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -85,6 +86,16 @@ const SERVICES_EXIT_FAILURE: &[u8] = b"FAILFAIL";
 
 /// `MinadbdErrorCode::kMinadbdAdbVersionError` — host only knows legacy `sideload:`.
 const EXIT_ADB_VERSION_ERROR: i32 = 4;
+
+/// AOSP sideload parameter limits (prevents 32-bit truncation, 8-digit block-index overflow,
+/// and oversized Recovery ramdisk caches).
+const MIN_SIDELOAD_BLOCK_SIZE: u32 = 4096;
+const MAX_SIDELOAD_BLOCK_SIZE: u32 = 4 * 1024 * 1024; // 4 MiB
+const MAX_SIDELOAD_BLOCKS: u64 = 99_999_999; // fits 8-digit ASCII "%08u" block request
+const MAX_FUSE_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB total cache budget
+
+/// Periodic rescue-mode `kNoOp` heartbeat interval (AOSP recovery kills minadbd after 300 s idle).
+const RESCUE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,26 +178,96 @@ fn send_command(fd: RawFd, cmd: MinadbdCommand) -> io::Result<u32> {
     Ok(status)
 }
 
-/// Run [`send_command`] on a dedicated OS thread (never blocks runtime shutdown).
-/// Resolves to `None` when no recovery socket was configured (standalone / tests).
-fn spawn_command(
-    socket_fd: Option<RawFd>,
-    cmd: MinadbdCommand,
-) -> Option<oneshot::Receiver<io::Result<u32>>> {
-    let fd = socket_fd.filter(|fd| *fd >= 0)?;
-    let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(send_command(fd, cmd));
-    });
-    Some(rx)
+/// Serialized IPC channel to `recovery` over `--socket_fd`, ensuring at most one `COMD`/`STAT`
+/// exchange is ever in flight at a time (including `Install` and rescue `NoOp` heartbeats).
+#[derive(Debug)]
+struct RecoveryIpc {
+    fd: RawFd,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    last_cmd: std::sync::Mutex<Instant>,
 }
 
-async fn run_command(socket_fd: Option<RawFd>, cmd: MinadbdCommand) -> Option<io::Result<u32>> {
-    let rx = spawn_command(socket_fd, cmd)?;
-    Some(
-        rx.await
-            .unwrap_or_else(|_| Err(io::Error::other("recovery command thread vanished"))),
-    )
+/// In-flight recovery `COMD` holding the `socket_fd` mutex until its `STAT` reply arrives.
+struct PendingRecoveryCommand {
+    _guard: OwnedMutexGuard<()>,
+    rx: oneshot::Receiver<io::Result<u32>>,
+}
+
+impl PendingRecoveryCommand {
+    async fn wait(self) -> io::Result<u32> {
+        self.rx
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("recovery command thread vanished")))
+    }
+}
+
+impl RecoveryIpc {
+    fn new(socket_fd: Option<RawFd>) -> Option<Arc<Self>> {
+        let fd = socket_fd.filter(|fd| *fd >= 0)?;
+        Some(Arc::new(Self {
+            fd,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_cmd: std::sync::Mutex::new(Instant::now()),
+        }))
+    }
+
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_cmd.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    /// Acquire exclusive access to `socket_fd` and spawn a dedicated OS thread for `COMD`/`STAT`.
+    async fn start_command(&self, cmd: MinadbdCommand) -> PendingRecoveryCommand {
+        let guard = self.lock.clone().lock_owned().await;
+        self.touch();
+        let fd = self.fd;
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(send_command(fd, cmd));
+        });
+        PendingRecoveryCommand { _guard: guard, rx }
+    }
+
+    async fn run_command(&self, cmd: MinadbdCommand) -> io::Result<u32> {
+        let res = self.start_command(cmd).await.wait().await;
+        self.touch();
+        res
+    }
+
+    /// Send `MinadbdCommand::NoOp` if no command is currently active and we have been idle for
+    /// at least `min_idle` (prevents `recovery` from killing `minadbd` after 300 s).
+    async fn send_idle_noop_if_needed(&self, min_idle: Duration) -> io::Result<()> {
+        let Ok(guard) = self.lock.clone().try_lock_owned() else {
+            // Another command (e.g. Install / WipeData) is actively running on socket_fd.
+            return Ok(());
+        };
+        let elapsed = self
+            .last_cmd
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(min_idle);
+        if elapsed < min_idle {
+            return Ok(());
+        }
+        self.touch();
+        let fd = self.fd;
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(send_command(fd, MinadbdCommand::NoOp));
+        });
+        let res = rx
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("recovery noop thread vanished")));
+        self.touch();
+        drop(guard);
+        res.map(|_| ())
+    }
+}
+
+async fn run_command(ipc: Option<&Arc<RecoveryIpc>>, cmd: MinadbdCommand) -> Option<io::Result<u32>> {
+    let ipc = ipc?;
+    Some(ipc.run_command(cmd).await)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -200,6 +281,7 @@ struct ChannelBlockProvider {
     file_size: u64,
     block_size: u32,
     req_tx: mpsc::Sender<BlockRequest>,
+    aborted: Arc<AtomicBool>,
 }
 
 impl SideloadBlockProvider for ChannelBlockProvider {
@@ -212,13 +294,16 @@ impl SideloadBlockProvider for ChannelBlockProvider {
     }
 
     fn read_block(&mut self, block_index: u32) -> io::Result<Vec<u8>> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let (rep_tx, rep_rx) = std::sync::mpsc::channel();
         self.req_tx
             .blocking_send((block_index, rep_tx))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sideload transport closed"))?;
-        rep_rx.recv().map_err(|_| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "sideload block fetch aborted")
-        })?
+            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+        rep_rx
+            .recv()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?
     }
 }
 
@@ -230,7 +315,7 @@ impl SideloadBlockProvider for ChannelBlockProvider {
 struct Config {
     mount_point: PathBuf,
     fallback_output: Option<PathBuf>,
-    socket_fd: Option<RawFd>,
+    ipc: Option<Arc<RecoveryIpc>>,
     rescue: bool,
 }
 
@@ -264,7 +349,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 /// (checksummed) protocol version.
 fn spawn_reader(
     mut reader: PacketReader,
-    verify: Arc<std::sync::atomic::AtomicBool>,
+    verify: Arc<AtomicBool>,
 ) -> (
     mpsc::Receiver<io::Result<Packet>>,
     tokio::task::JoinHandle<()>,
@@ -273,9 +358,7 @@ fn spawn_reader(
     let task = tokio::spawn(async move {
         loop {
             let res = reader.read_packet().await.map_err(io_err).and_then(|p| {
-                if verify.load(std::sync::atomic::Ordering::Relaxed)
-                    && p.header.command != Command::Cnxn
-                {
+                if verify.load(Ordering::Relaxed) && p.header.command != Command::Cnxn {
                     p.verify_checksum().map_err(io_err)?;
                 }
                 Ok(p)
@@ -348,7 +431,7 @@ async fn run_session(
     writer: PacketWriter,
     cfg: Arc<Config>,
 ) -> io::Result<Next> {
-    let verify = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let verify = Arc::new(AtomicBool::new(false));
     let (packets, reader_task) = spawn_reader(reader, verify.clone());
     let mut s = Session {
         packets,
@@ -362,7 +445,14 @@ async fn run_session(
 
     // 1. Wait for host CNXN; mirror its protocol version.
     let cnxn = loop {
-        let p = s.recv().await?;
+        let p = match s.recv().await {
+            Ok(p) => p,
+            Err(e) if s.cfg.rescue => {
+                info!("rescue host disconnected before CNXN: {e}");
+                return Ok(Next::Continue);
+            }
+            Err(e) => return Err(e),
+        };
         if p.header.command == Command::Cnxn {
             break p;
         }
@@ -371,13 +461,19 @@ async fn run_session(
     let negotiate = |s: &mut Session, p: &Packet| {
         let legacy = p.header.arg0 < A_VERSION_SKIP_CHECKSUM;
         s.skip_checksum = !legacy;
-        verify.store(legacy, std::sync::atomic::Ordering::Relaxed);
+        verify.store(legacy, Ordering::Relaxed);
         let reply = s.cnxn_reply(p.header.arg0, p.header.arg1);
         s.max_payload = reply.header.arg1 as usize;
         reply
     };
     let reply = negotiate(&mut s, &cnxn);
-    s.send(&reply).await?;
+    if let Err(e) = s.send(&reply).await {
+        if s.cfg.rescue {
+            warn!("rescue CNXN reply failed: {e}");
+            return Ok(Next::Continue);
+        }
+        return Err(e);
+    }
     info!(
         mode = if s.cfg.rescue { "rescue" } else { "sideload" },
         skip_checksum = s.skip_checksum,
@@ -392,16 +488,32 @@ async fn run_session(
                 info!("host disconnected");
                 return Ok(Next::Continue);
             }
+            Err(e) if s.cfg.rescue => {
+                warn!("rescue host transport error: {e}; keeping rescue mode alive");
+                return Ok(Next::Continue);
+            }
             Err(e) => return Err(e),
         };
         match p.header.command {
             Command::Cnxn => {
                 let reply = negotiate(&mut s, &p);
-                s.send(&reply).await?;
+                if let Err(e) = s.send(&reply).await {
+                    if s.cfg.rescue {
+                        warn!("rescue re-CNXN reply failed: {e}");
+                        return Ok(Next::Continue);
+                    }
+                    return Err(e);
+                }
             }
             Command::Open => {
-                if let Next::Exit(code) = dispatch_service(&mut s, &p).await? {
-                    return Ok(Next::Exit(code));
+                match dispatch_service(&mut s, &p).await {
+                    Ok(Next::Exit(code)) => return Ok(Next::Exit(code)),
+                    Ok(Next::Continue) => {}
+                    Err(e) if s.cfg.rescue => {
+                        warn!("rescue service error (continuing): {e}");
+                        return Ok(Next::Continue);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             // OKAY/CLSE/WRTE for already-finished streams.
@@ -431,7 +543,7 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
             }
         };
         s.okay(local_id, peer_id).await?;
-        match run_command(s.cfg.socket_fd, cmd).await {
+        match run_command(s.cfg.ipc.as_ref(), cmd).await {
             Some(Ok(status)) => info!(?cmd, status, "reboot command sent to recovery"),
             Some(Err(e)) => warn!(?cmd, "reboot command failed: {e}"),
             None => warn!(?cmd, "no recovery socket; reboot request ignored"),
@@ -443,17 +555,26 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
     if s.cfg.rescue {
         if let Some(prop) = dest.strip_prefix("rescue-getprop:") {
             s.okay(local_id, peer_id).await?;
+            // AOSP `RescueGetpropHostService`: ping recovery with `kNoOp` so its 300 s rescue
+            // timeout resets on active rescue queries.
+            if let Some(Err(e)) = run_command(s.cfg.ipc.as_ref(), MinadbdCommand::NoOp).await {
+                warn!("rescue-getprop NoOp heartbeat failed: {e}");
+            }
             let value = rescue_getprop(prop).await;
             s.write_data(local_id, peer_id, value.as_bytes()).await?;
             s.close(local_id, peer_id).await?;
             return Ok(Next::Continue);
         }
         if let Some(args) = dest.strip_prefix("rescue-install:") {
-            sideload_service(s, local_id, peer_id, args, true).await?;
+            if let Err(e) = sideload_service(s, local_id, peer_id, args, true).await {
+                warn!("rescue-install failed (continuing rescue session): {e}");
+            }
             return Ok(Next::Continue);
         }
         if let Some(args) = dest.strip_prefix("rescue-wipe:") {
-            rescue_wipe(s, local_id, peer_id, args).await?;
+            if let Err(e) = rescue_wipe(s, local_id, peer_id, args).await {
+                warn!("rescue-wipe failed (continuing rescue session): {e}");
+            }
             return Ok(Next::Continue);
         }
         s.close(0, peer_id).await?;
@@ -527,7 +648,7 @@ async fn rescue_wipe(s: &mut Session, local_id: u32, peer_id: u32, args: &str) -
     };
     s.okay(local_id, peer_id).await?;
     let ok = matches!(
-        run_command(s.cfg.socket_fd, MinadbdCommand::WipeData).await,
+        run_command(s.cfg.ipc.as_ref(), MinadbdCommand::WipeData).await,
         Some(Ok(STATUS_SUCCESS))
     );
     let mut response = if ok {
@@ -550,13 +671,45 @@ fn parse_sideload_args(args: &str) -> io::Result<(u64, u32)> {
         .next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid block_size"))?;
-    if block_size == 0 || block_size > 16 * 1024 * 1024 {
+    if parts.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid block_size",
+            "unexpected trailing sideload arguments",
+        ));
+    }
+    if file_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file_size must be > 0",
+        ));
+    }
+    if !(MIN_SIDELOAD_BLOCK_SIZE..=MAX_SIDELOAD_BLOCK_SIZE).contains(&block_size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "block_size must be in 4096..=4194304",
+        ));
+    }
+    if file_size.div_ceil(block_size as u64) > MAX_SIDELOAD_BLOCKS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sideload block count exceeds 8-digit protocol limit",
         ));
     }
     Ok((file_size, block_size))
+}
+
+/// Number of cached blocks staying strictly within [`MAX_FUSE_CACHE_BYTES`] (<= 8 MiB).
+fn fuse_cache_blocks(block_size: u32) -> usize {
+    (MAX_FUSE_CACHE_BYTES / (block_size as usize).max(1)).clamp(1, 32)
+}
+
+/// Compute exact expected length of `block_idx` without 32-bit `usize` truncation.
+fn expected_block_len(file_size: u64, block_size: u32, block_idx: u32) -> Option<usize> {
+    let start = (block_idx as u64).checked_mul(block_size as u64)?;
+    if start >= file_size {
+        return None;
+    }
+    Some((file_size - start).min(block_size as u64) as usize)
 }
 
 /// `sideload-host:` / `rescue-install:` — `<file_size>:<block_size>`.
@@ -570,29 +723,41 @@ async fn sideload_service(
     let (file_size, block_size) = match parse_sideload_args(args) {
         Ok(v) => v,
         Err(e) => {
+            warn!(args, "invalid sideload/rescue-install arguments: {e}");
             let _ = s.close(0, peer_id).await;
-            return Err(e);
+            return if rescue { Ok(()) } else { Err(e) };
         }
     };
     s.okay(local_id, peer_id).await?;
     info!(file_size, block_size, "minadbd sideload stream accepted");
 
     let mount_point = s.cfg.mount_point.clone();
-    let install_ok = match mount_dev_fuse_readonly_with_max_read(&mount_point, block_size) {
+    let res = match mount_dev_fuse_readonly_with_max_read(&mount_point, block_size) {
         Ok(fuse_fd) => {
             info!(
                 ?mount_point,
                 "mounted pure-Rust /dev/fuse sideload filesystem"
             );
-            serve_fuse_sideload(s, local_id, peer_id, fuse_fd, file_size, block_size).await?
+            serve_fuse_sideload(s, local_id, peer_id, fuse_fd, file_size, block_size).await
         }
         Err(e) => {
             warn!(
                 ?mount_point,
                 "cannot mount /dev/fuse ({e}); using sequential file streaming fallback"
             );
-            serve_fallback_sideload(s, local_id, peer_id, file_size, block_size).await?
+            serve_fallback_sideload(s, local_id, peer_id, file_size, block_size).await
         }
+    };
+
+    let install_ok = match res {
+        Ok(ok) => ok,
+        Err(e) if rescue => {
+            warn!("rescue-install transfer aborted: {e}");
+            let _ = s.write_data(local_id, peer_id, SERVICES_EXIT_FAILURE).await;
+            let _ = s.close(local_id, peer_id).await;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
     };
 
     // AOSP: sideload mode always reports DONEDONE; rescue mode reports FAILFAIL on failure.
@@ -639,19 +804,25 @@ async fn serve_fuse_sideload(
 ) -> io::Result<bool> {
     let mount_point = s.cfg.mount_point.clone();
     let (req_tx, mut req_rx) = mpsc::channel::<BlockRequest>(8);
+    let aborted = Arc::new(AtomicBool::new(false));
     let provider = ChannelBlockProvider {
         file_size,
         block_size,
         req_tx,
+        aborted: aborted.clone(),
     };
-    let fuse_server = FuseSideloadServer::new(provider, 32);
+    let fuse_server = FuseSideloadServer::new(provider, fuse_cache_blocks(block_size));
     let mp = mount_point.clone();
     let fuse_thread = std::thread::spawn(move || run_fuse_loop(fuse_fd, fuse_server, &mp));
 
     // Ask recovery to install from the FUSE package (skipped without a recovery socket: then we
     // serve until the FUSE filesystem exits on its own, e.g. via `/sideload/exit`).
-    let mut status_rx = spawn_command(s.cfg.socket_fd, MinadbdCommand::Install);
-    let mut install_ok = status_rx.is_none();
+    // Holding `PendingRecoveryCommand` serializes `socket_fd` until `STAT` arrives.
+    let mut pending_install = match s.cfg.ipc.as_ref() {
+        Some(ipc) => Some(ipc.start_command(MinadbdCommand::Install).await),
+        None => None,
+    };
+    let mut install_ok = pending_install.is_none();
     let mut failure: Option<io::Error> = None;
 
     // Recovery stats `/sideload/exit` (ending the FUSE loop) BEFORE it writes the install STAT
@@ -672,18 +843,23 @@ async fn serve_fuse_sideload(
                 }
                 None => {
                     // FUSE loop exited; keep waiting for recovery's install status if pending.
-                    if status_rx.is_none() {
+                    if pending_install.is_none() {
                         break;
                     }
                     fuse_done = true;
                 }
             },
             st = async {
-                match status_rx.as_mut() {
-                    Some(rx) => rx.await,
+                match pending_install.as_mut() {
+                    Some(p) => (&mut p.rx).await,
                     None => std::future::pending().await,
                 }
             } => {
+                // STAT received; release the RecoveryIpc mutex guard now.
+                pending_install = None;
+                if let Some(ipc) = s.cfg.ipc.as_ref() {
+                    ipc.touch();
+                }
                 match st {
                     Ok(Ok(status)) => {
                         install_ok = status == STATUS_SUCCESS;
@@ -712,10 +888,27 @@ async fn serve_fuse_sideload(
         }
     }
 
-    // Unmount so a FUSE thread blocked in read(/dev/fuse) exits, then fail any in-flight
-    // block request by dropping the request channel.
-    detach_unmount(&mount_point);
+    // Fail any in-flight or subsequent FUSE block reads immediately with EIO so recovery aborts
+    // reading `/sideload/package.zip` and sends its `STAT` reply cleanly.
+    aborted.store(true, Ordering::Release);
+    req_rx.close();
+    while let Ok((_blk, reply_tx)) = req_rx.try_recv() {
+        let _ = reply_tx.send(Err(io::Error::from_raw_os_error(libc::EIO)));
+    }
     drop(req_rx);
+
+    // Keep the FUSE thread servicing `-EIO` and `/sideload/exit` until recovery sends `STAT`,
+    // preventing an abandoned Install thread from desynchronizing subsequent `COMD`/`STAT` frames.
+    if let Some(pending) = pending_install.take() {
+        match pending.wait().await {
+            Ok(status) => debug!(status, "recovery answered aborted install with STAT"),
+            Err(e) => warn!("recovery install IPC failed during abort cleanup: {e}"),
+        }
+        if let Some(ipc) = s.cfg.ipc.as_ref() {
+            ipc.touch();
+        }
+    }
+
     teardown_fuse(&mount_point, fuse_thread).await;
 
     if let Some(e) = failure {
@@ -747,7 +940,7 @@ async fn serve_fallback_sideload(
     drop(out_file);
     info!(path = ?out_path, file_size, "minadbd fallback sideload received");
 
-    let ok = match run_command(s.cfg.socket_fd, MinadbdCommand::Install).await {
+    let ok = match run_command(s.cfg.ipc.as_ref(), MinadbdCommand::Install).await {
         None => true,
         Some(Ok(status)) => status == STATUS_SUCCESS,
         Some(Err(e)) => {
@@ -766,14 +959,12 @@ async fn fetch_single_block(
     file_size: u64,
     block_size: u32,
 ) -> io::Result<Vec<u8>> {
-    let start = (block_idx as u64) * (block_size as u64);
-    if start >= file_size {
+    let Some(expected) = expected_block_len(file_size, block_size, block_idx) else {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
+    };
     let req = format!("{block_idx:08}");
     s.write_data(local_id, peer_id, req.as_bytes()).await?;
 
-    let expected = ((file_size - start) as usize).min(block_size as usize);
     let mut buf = Vec::with_capacity(expected);
     while buf.len() < expected {
         let pkt = s.recv().await?;
@@ -802,30 +993,28 @@ async fn fetch_single_block(
 // USB FunctionFS
 // ---------------------------------------------------------------------------------------------
 
-/// Read ep0 events until `FUNCTIONFS_ENABLE`, acknowledging control SETUP requests.
-async fn wait_for_ffs_enable(ep0: &mut tokio::fs::File) -> io::Result<()> {
-    use tokio::io::AsyncReadExt;
+enum WaitEnable {
+    Enabled,
+    Unbound,
+}
+
+/// Wait for `FUNCTIONFS_ENABLE` from the dedicated-thread [`Ep0EventReader`].
+/// `SETUP` requests (IN, OUT `wLength > 0`, and OUT `wLength == 0`) are acknowledged on the
+/// `ep0` thread automatically before reaching here.
+async fn wait_for_ffs_enable(ep0: &mut Ep0EventReader) -> io::Result<WaitEnable> {
     loop {
-        let Some(ev) = UsbFfsManager::read_ep0_event(ep0).await? else {
-            debug!("ignoring unknown FunctionFS ep0 event");
-            continue;
-        };
+        let ev = ep0.next_event().await?;
         match ev.event_type {
             UsbFfsEventType::Enable => {
                 info!("FunctionFS ENABLE received");
-                return Ok(());
+                return Ok(WaitEnable::Enabled);
+            }
+            UsbFfsEventType::Unbind => {
+                info!("FunctionFS UNBIND received while waiting for ENABLE; re-initializing ep0");
+                return Ok(WaitEnable::Unbound);
             }
             UsbFfsEventType::Setup => {
-                let request_type = ev.setup_packet[0];
-                let length = u16::from_le_bytes([ev.setup_packet[6], ev.setup_packet[7]]) as usize;
-                if request_type & 0x80 != 0 {
-                    // Device-to-host: ack with a zero-length write (AOSP behaviour).
-                    // SAFETY: zero-length write on an open descriptor.
-                    let _ = unsafe { libc::write(ep0.as_raw_fd(), [0u8; 0].as_ptr().cast(), 0) };
-                } else if length > 0 {
-                    let mut buf = vec![0u8; length];
-                    let _ = ep0.read_exact(&mut buf).await;
-                }
+                debug!("FunctionFS SETUP acknowledged while waiting for ENABLE");
             }
             other => debug!(?other, "FunctionFS ep0 event while waiting for ENABLE"),
         }
@@ -848,12 +1037,37 @@ async fn main() {
     if cli.sideload_auto_reboot {
         debug!("--sideload_auto_reboot accepted (handled by recovery)");
     }
+    let ipc = RecoveryIpc::new(cli.socket_fd);
     let cfg = Arc::new(Config {
         mount_point: cli.mount_point.clone(),
         fallback_output: cli.fallback_output.clone(),
-        socket_fd: cli.socket_fd,
+        ipc: ipc.clone(),
         rescue: cli.rescue,
     });
+
+    // In rescue mode, periodically send `MinadbdCommand::NoOp` while idle so recovery does not
+    // kill minadbd after its 300 s inactivity timeout.
+    if cfg.rescue
+        && let Some(keepalive_ipc) = ipc
+    {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + RESCUE_KEEPALIVE_INTERVAL,
+                RESCUE_KEEPALIVE_INTERVAL,
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(e) = keepalive_ipc
+                    .send_idle_noop_if_needed(Duration::from_secs(55))
+                    .await
+                {
+                    debug!("rescue NoOp keepalive stopped: {e}");
+                    break;
+                }
+            }
+        });
+    }
 
     let finish = |res: io::Result<Next>| match res {
         Ok(Next::Continue) | Ok(Next::Exit(0)) => {}
@@ -872,7 +1086,10 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        info!(addr = %listener.local_addr().unwrap(), "minadbd TCP recovery listener ready");
+        info!(
+            addr = %listener.local_addr().unwrap(),
+            "minadbd TCP recovery listener ready"
+        );
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
@@ -881,7 +1098,10 @@ async fn main() {
             let (r, w) = from_tcp_stream(stream);
             let res = run_session(PacketReader::Tcp(r), PacketWriter::Tcp(w), cfg.clone()).await;
             // Rescue mode keeps serving new connections; sideload mode serves a single host.
-            if cfg.rescue && matches!(res, Ok(Next::Continue)) {
+            if cfg.rescue && !matches!(res, Ok(Next::Exit(_))) {
+                if let Err(e) = res {
+                    warn!("rescue TCP session ended with error: {e}; keeping listener up");
+                }
                 continue;
             }
             finish(res);
@@ -893,74 +1113,171 @@ async fn main() {
     let ffs = UsbFfsManager::new(UsbFfsConfig {
         base_path: cli.usb_ffs,
     });
-    if !ffs.is_available() {
-        error!("USB FunctionFS not available and --tcp was not specified");
-        std::process::exit(1);
-    }
-    let mut ep0 = match ffs.init_ep0().await {
-        Ok(f) => f,
-        Err(e) => {
-            error!("minadbd failed to initialize FunctionFS ep0: {e}");
-            std::process::exit(1);
+
+    // Like adbd (AOSP minadbd shares adbd's USB code): wait for FunctionFS mount, survive host
+    // resets / replugs / UNBINDs. Each ENABLE period gets a persistent link; sessions restart on
+    // every CNXN. Sideload mode ends after its session finishes; rescue mode keeps serving.
+    'ep0_lifecycle: loop {
+        if !ffs.is_available() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
-    };
-    // Like adbd (AOSP minadbd shares adbd's USB code): survive host resets / replugs. Each ENABLE
-    // period gets a persistent link; sessions restart on every CNXN. Sideload mode ends after its
-    // session finishes; rescue mode keeps serving.
-    loop {
-        if let Err(e) = wait_for_ffs_enable(&mut ep0).await {
-            error!("minadbd failed waiting for FunctionFS ENABLE: {e}");
-            std::process::exit(1);
-        }
-        let (r, w) = match ffs.open_bulk_transport() {
-            Ok(pair) => pair,
+        let mut ep0 = match ffs.init_ep0_reader().await {
+            Ok(r) => r,
             Err(e) => {
-                error!("minadbd failed to open ep1/ep2: {e}");
-                std::process::exit(1);
+                warn!("minadbd failed to initialize FunctionFS ep0: {e}; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
         };
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let session_cfg = cfg.clone();
-        let rescue = cfg.rescue;
-        let link = adbd::usb_link::run_usb_link(
-            PacketReader::UsbFfs(r),
-            PacketWriter::UsbFfs(w),
-            cancel_rx,
-            move |r, w| run_session(r, w, session_cfg.clone()),
-            move |res: &io::Result<Next>| rescue && matches!(res, Ok(Next::Continue)),
-        );
-        tokio::pin!(link);
-        // Keep servicing ep0 while the link runs: DISABLE/UNBIND stop it, SETUP is acked.
-        let end = loop {
-            tokio::select! {
-                end = &mut link => break Some(end),
-                ev = UsbFfsManager::read_ep0_event(&mut ep0) => match ev {
-                    Ok(Some(ev)) => match ev.event_type {
-                        UsbFfsEventType::Disable | UsbFfsEventType::Unbind => break None,
-                        UsbFfsEventType::Setup => {
-                            UsbFfsManager::ack_ep0_setup(&mut ep0, &ev.setup_packet).await;
-                        }
-                        other => debug!(?other, "FunctionFS ep0 event during session"),
-                    },
-                    Ok(None) => {}
-                    Err(e) => {
-                        error!("FunctionFS ep0 failed: {e}");
-                        std::process::exit(1);
+        let mut already_enabled = false;
+        loop {
+            if !already_enabled {
+                match wait_for_ffs_enable(&mut ep0).await {
+                    Ok(WaitEnable::Enabled) => {}
+                    Ok(WaitEnable::Unbound) => {
+                        drop(ep0);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue 'ep0_lifecycle;
                     }
-                },
+                    Err(e) => {
+                        warn!("minadbd FunctionFS ep0 closed while waiting for ENABLE: {e}; re-opening");
+                        drop(ep0);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue 'ep0_lifecycle;
+                    }
+                }
             }
-        };
-        match end {
-            Some(adbd::usb_link::LinkEnd::Session(res)) => {
+            already_enabled = false;
+
+            let (r, w) = match ffs.open_bulk_transport() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!("minadbd failed to open ep1/ep2: {e}; waiting for next ENABLE");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let (end, reinit_ep0) = {
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let session_cfg = cfg.clone();
+                let rescue = cfg.rescue;
+                let link = adbd::usb_link::run_usb_link(
+                    PacketReader::UsbFfs(r),
+                    PacketWriter::UsbFfs(w),
+                    cancel_rx,
+                    move |r, w| run_session(r, w, session_cfg.clone()),
+                    move |res: &io::Result<Next>| rescue && !matches!(res, Ok(Next::Exit(_))),
+                );
+                tokio::pin!(link);
+                // Keep servicing cancel-safe `ep0.next_event()` while the link runs:
+                // DISABLE stops the link, UNBIND stops the link AND re-opens/re-inits ep0,
+                // SETUP is already acked on the dedicated ep0 thread.
+                let (end, reinit_ep0) = loop {
+                    tokio::select! {
+                        end = &mut link => break (Some(end), false),
+                        ev = ep0.next_event() => match ev {
+                            Ok(ev) => match ev.event_type {
+                                UsbFfsEventType::Disable => break (None, false),
+                                UsbFfsEventType::Unbind => break (None, true),
+                                UsbFfsEventType::Enable => {
+                                    already_enabled = true;
+                                    break (None, false);
+                                }
+                                UsbFfsEventType::Setup => {
+                                    debug!("FunctionFS SETUP acknowledged during session");
+                                }
+                                other => debug!(?other, "FunctionFS ep0 event during session"),
+                            },
+                            Err(e) => {
+                                warn!("FunctionFS ep0 failed during session: {e}; re-opening ep0");
+                                break (None, true);
+                            }
+                        },
+                    }
+                };
+                if end.is_none() {
+                    let _ = cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(3), &mut link).await;
+                }
+                // Exiting this block drops the pinned `link` (closing `ep1`/`ep2`) BEFORE we
+                // drop/re-open `ep0` (prevents `-EBUSY` on `UNBIND`).
+                (end, reinit_ep0)
+            };
+            if let Some(adbd::usb_link::LinkEnd::Session(res)) = end {
+                drop(ep0);
                 finish(res);
                 return;
             }
-            // Host went away (DISABLE / transport error): wait for the next ENABLE.
-            Some(_) => {}
-            None => {
-                let _ = cancel_tx.send(());
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut link).await;
+            if reinit_ep0 {
+                drop(ep0);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue 'ep0_lifecycle;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sideload_arg_validation_and_64bit_block_len() {
+        // Valid 5 GiB OTA with 64 KiB blocks.
+        let five_gib = 5u64 * 1024 * 1024 * 1024 + 123;
+        let (fs, bs) = parse_sideload_args(&format!("{five_gib}:65536")).unwrap();
+        assert_eq!((fs, bs), (five_gib, 65536));
+        assert_eq!(expected_block_len(fs, bs, 0), Some(65536));
+        // Offset where (file_size - start) > 4 GiB and low 32 bits < block_size (tests 32-bit safety).
+        let tricky = (1u64 << 32) + 65536 + 7;
+        assert_eq!(expected_block_len(tricky, 65536, 1), Some(65536));
+        assert_eq!(expected_block_len(tricky, 65536, 65537), Some(7));
+        assert_eq!(expected_block_len(tricky, 65536, 65538), None);
+
+        // Reject file_size == 0, block_size < 4096, block_size > 4 MiB, > 99_999_999 blocks, trailing args.
+        assert!(parse_sideload_args("0:65536").is_err());
+        assert!(parse_sideload_args("1024:1").is_err());
+        assert!(parse_sideload_args("1024:4095").is_err());
+        assert!(parse_sideload_args("65536:8388608").is_err());
+        assert!(parse_sideload_args("65536:65536:extra").is_err());
+        let too_many_blocks = (MAX_SIDELOAD_BLOCKS + 1) * 4096;
+        assert!(parse_sideload_args(&format!("{too_many_blocks}:4096")).is_err());
+
+        // Cache byte budget <= 8 MiB for every legal block_size.
+        for bs in [4096u32, 65536, 1024 * 1024, 4 * 1024 * 1024] {
+            let blocks = fuse_cache_blocks(bs);
+            assert!(blocks >= 1);
+            assert!(blocks * (bs as usize) <= MAX_FUSE_CACHE_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_ipc_serializes_noop_and_commands() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let (mut rec, min) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ipc = RecoveryIpc::new(Some(min.as_raw_fd())).unwrap();
+
+        let peer = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let mut msg = [0u8; 8];
+                rec.read_exact(&mut msg).unwrap();
+                assert_eq!(&msg[..4], b"COMD");
+                got.push(u32::from_le_bytes(msg[4..8].try_into().unwrap()));
+                let mut reply = [0u8; 8];
+                reply[..4].copy_from_slice(b"STAT");
+                reply[4..8].copy_from_slice(&0u32.to_le_bytes());
+                rec.write_all(&reply).unwrap();
+            }
+            got
+        });
+
+        assert_eq!(ipc.run_command(MinadbdCommand::NoOp).await.unwrap(), 0);
+        assert_eq!(ipc.run_command(MinadbdCommand::WipeData).await.unwrap(), 0);
+        assert_eq!(peer.join().unwrap(), vec![9, 8]);
+        drop(min);
     }
 }

@@ -338,6 +338,7 @@ struct Lz4FrameStreamDecoder {
     has_content_checksum: bool,
     expected_content_size: Option<u64>,
     frame_decoded_bytes: u64,
+    skippable_bytes: u64,
     content_hasher: Xxh32Hasher,
     max_block_size: usize,
     dict: Vec<u8>,
@@ -350,6 +351,7 @@ impl Lz4FrameStreamDecoder {
     const LZ4_SKIPPABLE_MASK: u32 = 0xFFFF_FFF0;
     const LZ4_SKIPPABLE_MAGIC: u32 = 0x184D_2A50;
     const MAX_DICT_SIZE: usize = 64 * 1024;
+    const MAX_SKIPPABLE_BYTES: u64 = 1024 * 1024;
 
     fn new() -> Self {
         Self {
@@ -361,6 +363,7 @@ impl Lz4FrameStreamDecoder {
             has_content_checksum: false,
             expected_content_size: None,
             frame_decoded_bytes: 0,
+            skippable_bytes: 0,
             content_hasher: Xxh32Hasher::new(0),
             max_block_size: 64 * 1024,
             dict: Vec::new(),
@@ -414,6 +417,18 @@ impl Lz4FrameStreamDecoder {
                         }
                         let skip_len =
                             u32::from_le_bytes(self.avail()[4..8].try_into().unwrap()) as usize;
+                        self.skippable_bytes =
+                            self.skippable_bytes.saturating_add(skip_len as u64);
+                        if self.skippable_bytes > Self::MAX_SKIPPABLE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "LZ4 skippable frame bytes {} exceed limit {}",
+                                    self.skippable_bytes,
+                                    Self::MAX_SKIPPABLE_BYTES
+                                ),
+                            ));
+                        }
                         self.consume(8);
                         self.state = Lz4State::SkipFrame(skip_len);
                     } else {
@@ -546,6 +561,28 @@ impl Lz4FrameStreamDecoder {
                                 ),
                             ));
                         }
+                        if uncompressed {
+                            if let Some(limit) = max_total_bytes
+                                && total_out.saturating_add(size as u64) > limit
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "uncompressed LZ4 block ({size} B) exceeds safety limit {limit}"
+                                    ),
+                                ));
+                            }
+                            if let Some(exp) = self.expected_content_size
+                                && self.frame_decoded_bytes.saturating_add(size as u64) > exp
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "uncompressed LZ4 block ({size} B) exceeds declared content size {exp}"
+                                    ),
+                                ));
+                            }
+                        }
                         self.state = Lz4State::ReadBlockData {
                             compressed: !uncompressed,
                             size,
@@ -570,15 +607,19 @@ impl Lz4FrameStreamDecoder {
                     }
 
                     if compressed {
-                        // Cap scratch buffer allocation by remaining `max_total_bytes` so a tiny
-                        // header declaring a 4 MiB block cannot amplify RAM past a tight limit.
-                        let scratch_cap = match max_total_bytes {
-                            Some(limit) => {
-                                let rem = limit.saturating_sub(*total_out).saturating_add(1);
-                                self.max_block_size.min(rem as usize).max(1)
-                            }
-                            None => self.max_block_size,
-                        };
+                        // Compute cap strictly in u64 to prevent 32-bit `as usize` truncation
+                        // (e.g. `0x1_0000_0001u64 as usize == 1` on armv7/i686) and enforce both
+                        // `max_total_bytes` and declared `expected_content_size` immediately.
+                        let mut cap_u64 = self.max_block_size as u64;
+                        if let Some(limit) = max_total_bytes {
+                            cap_u64 = cap_u64.min(limit.saturating_sub(*total_out).saturating_add(1));
+                        }
+                        if let Some(exp) = self.expected_content_size {
+                            cap_u64 = cap_u64.min(
+                                exp.saturating_sub(self.frame_decoded_bytes).saturating_add(1),
+                            );
+                        }
+                        let scratch_cap = (cap_u64 as usize).max(1);
                         if self.scratch.len() < scratch_cap {
                             self.scratch.resize(scratch_cap, 0);
                         }
@@ -592,6 +633,17 @@ impl Lz4FrameStreamDecoder {
 
                         self.frame_decoded_bytes =
                             self.frame_decoded_bytes.saturating_add(dec_len as u64);
+                        if let Some(exp) = self.expected_content_size
+                            && self.frame_decoded_bytes > exp
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "LZ4 decoded bytes ({}) exceed declared content size {exp}",
+                                    self.frame_decoded_bytes
+                                ),
+                            ));
+                        }
                         if self.has_content_checksum {
                             self.content_hasher.update(&self.scratch[..dec_len]);
                         }
@@ -799,7 +851,12 @@ pub struct SyncStreamDecoder {
     inner: DecoderInner,
     total_out: u64,
     max_total_bytes: Option<u64>,
+    zero_output_input_bytes: u64,
 }
+
+/// Cap consecutive compressed input bytes producing zero decoded output (defeats unlimited
+/// Zstd/Brotli skippable-frame or empty-block streams bypassing `max_total_bytes`).
+const MAX_ZERO_OUTPUT_INPUT_BYTES: u64 = 1024 * 1024;
 
 impl SyncStreamDecoder {
     pub fn new(compression: SyncCompression, max_total_bytes: Option<u64>) -> io::Result<Self> {
@@ -825,6 +882,7 @@ impl SyncStreamDecoder {
             inner,
             total_out: 0,
             max_total_bytes,
+            zero_output_input_bytes: 0,
         })
     }
 
@@ -877,12 +935,23 @@ impl SyncStreamDecoder {
                             io::Error::new(io::ErrorKind::InvalidData, e.into_error().to_string())
                         })?;
                     if progress.produced > 0 {
+                        self.zero_output_input_bytes = 0;
                         Self::check_and_emit(
                             &mut self.total_out,
                             self.max_total_bytes,
                             &scratch[..progress.produced],
                             emit,
                         )?;
+                    } else {
+                        self.zero_output_input_bytes = self
+                            .zero_output_input_bytes
+                            .saturating_add(progress.consumed as u64);
+                        if self.zero_output_input_bytes > MAX_ZERO_OUTPUT_INPUT_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "zstd stream exceeded zero-output input limit (skippable frame flood)",
+                            ));
+                        }
                     }
                     rem = &rem[progress.consumed..];
                     if progress.consumed == 0 && progress.produced == 0 {
@@ -908,9 +977,9 @@ impl SyncStreamDecoder {
         mut self,
         emit: &mut impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        match &mut self.inner {
+        match self.inner {
             DecoderInner::None => Ok(()),
-            DecoderInner::Zstd(session) => {
+            DecoderInner::Zstd(mut session) => {
                 let mut scratch = [0u8; STREAM_SCRATCH_SIZE];
                 loop {
                     let progress = session.finish(&mut scratch).map_err(|e| {
@@ -928,15 +997,17 @@ impl SyncStreamDecoder {
                         break;
                     }
                 }
+                if session.frames_decoded() == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "zstd stream contained no data frames",
+                    ));
+                }
                 Ok(())
             }
-            DecoderInner::Lz4(dec) => {
-                let owned = std::mem::replace(dec, Box::new(Lz4FrameStreamDecoder::new()));
-                owned.finish()
-            }
+            DecoderInner::Lz4(dec) => dec.finish(),
             DecoderInner::Brotli(dec) => {
-                let owned = std::mem::replace(dec, Box::new(BrotliStreamDecoder::new()));
-                owned.finish(&mut self.total_out, self.max_total_bytes, emit)
+                dec.finish(&mut self.total_out, self.max_total_bytes, emit)
             }
         }
     }

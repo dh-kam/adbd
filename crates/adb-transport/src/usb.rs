@@ -82,7 +82,7 @@ pub fn discover_adb_usb_devices() -> Result<Vec<UsbAdbDeviceInfo>> {
             .serial_number()
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("usb:{}:{}", dev.busnum(), dev.device_address()));
+            .unwrap_or_else(|| format!("usb:{}-{}", dev.busnum(), dev.device_address()));
 
         found.push(UsbAdbDeviceInfo {
             vendor_id: dev.vendor_id(),
@@ -124,16 +124,37 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
                 && alt.subclass() == ADB_USB_SUBCLASS
                 && alt.protocol() == ADB_USB_PROTOCOL
             {
-                matched_alt = alt.alternate_setting();
-                for ep in alt.endpoints() {
-                    if ep.transfer_type() == TransferType::Bulk {
-                        match ep.direction() {
-                            Direction::In => ep_in_addr = Some(ep.address()),
-                            Direction::Out => ep_out_addr = Some(ep.address()),
+                let bulk_eps: Vec<_> = alt
+                    .endpoints()
+                    .filter(|ep| ep.transfer_type() == TransferType::Bulk)
+                    .collect();
+                let mut found_in = None;
+                let mut found_out = None;
+                let mut extra = false;
+                for ep in bulk_eps {
+                    match ep.direction() {
+                        Direction::In => {
+                            if found_in.is_none() {
+                                found_in = Some(ep.address());
+                            } else {
+                                extra = true;
+                            }
+                        }
+                        Direction::Out => {
+                            if found_out.is_none() {
+                                found_out = Some(ep.address());
+                            } else {
+                                extra = true;
+                            }
                         }
                     }
                 }
-                break;
+                if !extra && found_in.is_some() && found_out.is_some() {
+                    matched_alt = alt.alternate_setting();
+                    ep_in_addr = found_in;
+                    ep_out_addr = found_out;
+                    break;
+                }
             }
         }
     }
@@ -153,10 +174,13 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
             ))
         })?;
 
-    if matched_alt != 0
-        && let Err(e) = interface.set_alt_setting(matched_alt).await
-    {
-        warn!(matched_alt, "set_alt_setting failed: {e}");
+    if matched_alt != 0 {
+        interface.set_alt_setting(matched_alt).await.map_err(|e| {
+            TransportError::Usb(format!(
+                "set_alt_setting({matched_alt}) failed on {}: {e}",
+                info.serial
+            ))
+        })?;
     }
 
     let ep_in = interface
@@ -166,8 +190,14 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
         .endpoint::<Bulk, Out>(ep_out_addr)
         .map_err(|e| TransportError::Usb(format!("failed to open Bulk OUT 0x{ep_out_addr:02x}: {e}")))?;
 
-    let in_mps = ep_in.max_packet_size().max(64);
-    let out_mps = ep_out.max_packet_size().max(64);
+    let in_mps = ep_in.max_packet_size();
+    let out_mps = ep_out.max_packet_size();
+    if in_mps == 0 || !in_mps.is_power_of_two() || out_mps == 0 || !out_mps.is_power_of_two() {
+        return Err(TransportError::Usb(format!(
+            "invalid USB Bulk max_packet_size on {}: in={in_mps}, out={out_mps}",
+            info.serial
+        )));
+    }
     debug!(
         serial = %info.serial,
         ep_in = format_args!("0x{ep_in_addr:02x}"),
@@ -182,18 +212,34 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
     Ok((reader, writer))
 }
 
-/// Async Bulk IN reader with reusable DMA-backed `nusb::transfer::Buffer`s and URB pipelining.
+/// Persistent in-progress payload read state stored on `UsbReader` so `read_packet()` is
+/// cancel-safe across `tokio::select!` / `timeout()` without orphaning DMA URBs or losing bytes.
+struct UsbPendingPayload {
+    header: PacketHeader,
+    payload: BytesMut,
+    remaining_recv: usize,
+    in_flight_chunks: VecDeque<usize>,
+    in_flight_expected: usize,
+}
+
+/// Async Bulk IN reader with reusable DMA-backed `nusb::transfer::Buffer`s and cancel-safe URB pipelining.
 pub struct UsbReader {
     _interface: Interface,
     ep_in: Endpoint<Bulk, In>,
     max_packet_size: usize,
+    max_payload: usize,
     header_buf: Option<Buffer>,
+    header_urb_pending: bool,
     free_data_bufs: Vec<Buffer>,
     /// Leftover bytes from a USB transfer that returned more bytes than the current packet needed.
     carry_over: BytesMut,
+    pending_payload: Option<UsbPendingPayload>,
 }
 
 impl UsbReader {
+    const MAX_HEADER_ZLPS: usize = 1;
+    const MAX_HEADER_STALLS: usize = 3;
+
     fn new(interface: Interface, ep_in: Endpoint<Bulk, In>, max_packet_size: usize) -> Self {
         let header_buf = Some(ep_in.allocate(max_packet_size));
         let mut free_data_bufs = Vec::with_capacity(MAX_IN_INFLIGHT);
@@ -204,10 +250,17 @@ impl UsbReader {
             _interface: interface,
             ep_in,
             max_packet_size,
+            max_payload: adb_proto::MAX_PAYLOAD as usize,
             header_buf,
+            header_urb_pending: false,
             free_data_bufs,
             carry_over: BytesMut::new(),
+            pending_payload: None,
         }
+    }
+
+    pub fn set_max_payload(&mut self, max_payload: usize) {
+        self.max_payload = max_payload.min(adb_proto::MAX_PAYLOAD_LIMIT);
     }
 
     fn max_aligned_transfer(&self) -> usize {
@@ -222,19 +275,32 @@ impl UsbReader {
     }
 
     async fn read_header_bytes(&mut self) -> Result<[u8; HEADER_SIZE]> {
-        while self.carry_over.len() < HEADER_SIZE {
-            let mut hbuf = self
-                .header_buf
-                .take()
-                .unwrap_or_else(|| self.ep_in.allocate(self.max_packet_size));
-            hbuf.clear();
-            hbuf.set_requested_len(self.max_packet_size);
+        let mut consecutive_zlps = 0usize;
+        let mut consecutive_stalls = 0usize;
 
-            self.ep_in.submit(hbuf);
+        while self.carry_over.len() < HEADER_SIZE {
+            if !self.header_urb_pending {
+                let mut hbuf = self
+                    .header_buf
+                    .take()
+                    .unwrap_or_else(|| self.ep_in.allocate(self.max_packet_size));
+                hbuf.clear();
+                hbuf.set_requested_len(self.max_packet_size);
+                self.ep_in.submit(hbuf);
+                self.header_urb_pending = true;
+            }
+
             let completion = self.ep_in.next_complete().await;
+            self.header_urb_pending = false;
             let completed = match completion.into_result() {
                 Ok(buf) => buf,
                 Err(nusb::transfer::TransferError::Stall) => {
+                    consecutive_stalls += 1;
+                    if consecutive_stalls > Self::MAX_HEADER_STALLS {
+                        return Err(TransportError::Usb(
+                            "excessive consecutive USB Bulk IN STALL errors".into(),
+                        ));
+                    }
                     let _ = self.ep_in.clear_halt().await;
                     continue;
                 }
@@ -242,13 +308,21 @@ impl UsbReader {
                     return Err(TransportError::Usb(format!("USB Bulk IN header error: {e}")));
                 }
             };
+            consecutive_stalls = 0;
 
             let got = completed.len();
             if got == 0 {
-                // Ignore trailing Zero-Length Packet (ZLP) after an MPS-aligned payload.
+                // Allow at most 1 trailing ZLP after an MPS-aligned payload; reject ZLP floods.
                 self.header_buf = Some(completed);
+                consecutive_zlps += 1;
+                if consecutive_zlps > Self::MAX_HEADER_ZLPS {
+                    return Err(TransportError::Usb(
+                        "excessive consecutive USB Bulk IN ZLPs".into(),
+                    ));
+                }
                 continue;
             }
+            consecutive_zlps = 0;
             self.carry_over.extend_from_slice(&completed[..got]);
             self.header_buf = Some(completed);
         }
@@ -259,97 +333,119 @@ impl UsbReader {
     }
 
     pub async fn read_packet(&mut self) -> Result<Packet> {
-        // 1. Read the 24-byte ADB header (consuming carry-over bytes first if present).
-        let raw_hdr = self.read_header_bytes().await?;
-        let header = PacketHeader::decode(&raw_hdr)?;
-        let total_len = header.data_length as usize;
+        // 1. Read the 24-byte ADB header unless resuming a cancelled payload read.
+        if self.pending_payload.is_none() {
+            let raw_hdr = self.read_header_bytes().await?;
+            let header = PacketHeader::decode(&raw_hdr)?;
+            let total_len = header.data_length as usize;
+            if total_len > self.max_payload {
+                return Err(adb_proto::ProtoError::PayloadTooLarge {
+                    len: total_len,
+                    max: self.max_payload,
+                }
+                .into());
+            }
+            if total_len == 0 {
+                return Ok(Packet {
+                    header,
+                    payload: Bytes::new(),
+                });
+            }
 
-        // 2. Read payload (if any).
-        if total_len == 0 {
-            return Ok(Packet {
+            let mut payload = BytesMut::with_capacity(total_len.min(64 * 1024));
+            let mut remaining_recv = total_len;
+            if !self.carry_over.is_empty() {
+                let take = self.carry_over.len().min(remaining_recv);
+                payload.extend_from_slice(&self.carry_over.split_to(take));
+                remaining_recv -= take;
+                if remaining_recv == 0 {
+                    return Ok(Packet {
+                        header,
+                        payload: payload.freeze(),
+                    });
+                }
+            }
+
+            self.pending_payload = Some(UsbPendingPayload {
                 header,
-                payload: Bytes::new(),
+                payload,
+                remaining_recv,
+                in_flight_chunks: VecDeque::with_capacity(MAX_IN_INFLIGHT),
+                in_flight_expected: 0,
             });
         }
 
-        let mut payload = BytesMut::with_capacity(total_len.min(64 * 1024));
-        let mut remaining_recv = total_len;
-
-        // Consume any carry-over bytes first before hitting USB hardware.
-        if !self.carry_over.is_empty() {
-            let take = self.carry_over.len().min(remaining_recv);
-            payload.extend_from_slice(&self.carry_over.split_to(take));
-            remaining_recv -= take;
-            if remaining_recv == 0 {
-                return Ok(Packet {
-                    header,
-                    payload: payload.freeze(),
-                });
-            }
-        }
-
+        // 2. Drive the cancel-safe pipelined Bulk IN read state stored in `self.pending_payload`.
         let max_chunk = self.max_aligned_transfer();
-        let mut in_flight_chunks: VecDeque<usize> = VecDeque::with_capacity(MAX_IN_INFLIGHT);
-        let mut in_flight_expected = 0usize;
+        loop {
+            // Replenish IN URB pipeline based on remaining unsubmitted bytes.
+            loop {
+                let (remaining_recv, in_flight_expected) = {
+                    let st = self.pending_payload.as_ref().unwrap();
+                    (st.remaining_recv, st.in_flight_expected)
+                };
+                if remaining_recv <= in_flight_expected || self.ep_in.pending() >= MAX_IN_INFLIGHT {
+                    break;
+                }
+                let chunk = (remaining_recv - in_flight_expected).min(max_chunk);
+                let req_len = self.round_up_mps(chunk);
+                let mut buf = self
+                    .free_data_bufs
+                    .pop()
+                    .unwrap_or_else(|| self.ep_in.allocate(USB_MAX_TRANSFER_SIZE));
+                buf.clear();
+                buf.set_requested_len(req_len);
+                self.ep_in.submit(buf);
+                let st = self.pending_payload.as_mut().unwrap();
+                st.in_flight_chunks.push_back(chunk);
+                st.in_flight_expected += chunk;
+            }
 
-        // Submit pipelined IN URBs based on remaining unsubmitted bytes.
-        while remaining_recv > in_flight_expected && self.ep_in.pending() < MAX_IN_INFLIGHT {
-            let chunk = (remaining_recv - in_flight_expected).min(max_chunk);
-            let req_len = self.round_up_mps(chunk);
-            let mut buf = self
-                .free_data_bufs
-                .pop()
-                .unwrap_or_else(|| self.ep_in.allocate(USB_MAX_TRANSFER_SIZE));
-            buf.clear();
-            buf.set_requested_len(req_len);
-            self.ep_in.submit(buf);
-            in_flight_chunks.push_back(chunk);
-            in_flight_expected += chunk;
-        }
+            if self.pending_payload.as_ref().unwrap().remaining_recv == 0 {
+                break;
+            }
 
-        while remaining_recv > 0 {
             let completion = self.ep_in.next_complete().await;
-            let expected_chunk = in_flight_chunks.pop_front().unwrap_or(0);
-            in_flight_expected = in_flight_expected.saturating_sub(expected_chunk);
+            let expected_chunk = {
+                let st = self.pending_payload.as_mut().unwrap();
+                let exp = st.in_flight_chunks.pop_front().unwrap_or(0);
+                st.in_flight_expected = st.in_flight_expected.saturating_sub(exp);
+                exp
+            };
+            let _ = expected_chunk;
 
             match completion.into_result() {
                 Ok(buf) => {
                     let got = buf.len();
-                    if got > 0 {
-                        let take = got.min(remaining_recv);
-                        payload.extend_from_slice(&buf[..take]);
-                        remaining_recv -= take;
-                        if got > take {
-                            warn!(
-                                got,
-                                take,
-                                "USB Bulk IN returned extra bytes; preserving in carry-over buffer"
-                            );
-                            self.carry_over.extend_from_slice(&buf[take..got]);
+                    if got == 0 {
+                        // Mid-payload ZLP violates ADB USB framing and could spin forever.
+                        self.pending_payload = None;
+                        self.ep_in.cancel_all();
+                        while self.ep_in.pending() > 0 {
+                            let _ = self.ep_in.next_complete().await;
                         }
+                        return Err(TransportError::Usb(
+                            "unexpected mid-payload ZLP on USB Bulk IN".into(),
+                        ));
+                    }
+                    let st = self.pending_payload.as_mut().unwrap();
+                    let take = got.min(st.remaining_recv);
+                    st.payload.extend_from_slice(&buf[..take]);
+                    st.remaining_recv -= take;
+                    if got > take {
+                        warn!(
+                            got,
+                            take,
+                            "USB Bulk IN returned extra bytes; preserving in carry-over buffer"
+                        );
+                        self.carry_over.extend_from_slice(&buf[take..got]);
                     }
                     if self.free_data_bufs.len() < MAX_IN_INFLIGHT {
                         self.free_data_bufs.push(buf);
                     }
-
-                    // Replenish pipeline, properly handling short packets (got < expected_chunk).
-                    while remaining_recv > in_flight_expected
-                        && self.ep_in.pending() < MAX_IN_INFLIGHT
-                    {
-                        let chunk = (remaining_recv - in_flight_expected).min(max_chunk);
-                        let req_len = self.round_up_mps(chunk);
-                        let mut nbuf = self
-                            .free_data_bufs
-                            .pop()
-                            .unwrap_or_else(|| self.ep_in.allocate(USB_MAX_TRANSFER_SIZE));
-                        nbuf.clear();
-                        nbuf.set_requested_len(req_len);
-                        self.ep_in.submit(nbuf);
-                        in_flight_chunks.push_back(chunk);
-                        in_flight_expected += chunk;
-                    }
                 }
                 Err(e) => {
+                    self.pending_payload = None;
                     self.ep_in.cancel_all();
                     while self.ep_in.pending() > 0 {
                         let _ = self.ep_in.next_complete().await;
@@ -363,8 +459,7 @@ impl UsbReader {
         }
 
         // If any extra pipelined URBs remain after completing this packet, cancel and drain them
-        // cleanly. Inspect `completion.actual_len` directly because cancelled URBs can still
-        // hold valid bytes from the next ADB packet!
+        // cleanly while preserving any bytes already transferred from the next ADB packet.
         if self.ep_in.pending() > 0 {
             self.ep_in.cancel_all();
             while self.ep_in.pending() > 0 {
@@ -384,9 +479,10 @@ impl UsbReader {
             }
         }
 
+        let finished = self.pending_payload.take().unwrap();
         Ok(Packet {
-            header,
-            payload: payload.freeze(),
+            header: finished.header,
+            payload: finished.payload.freeze(),
         })
     }
 }

@@ -23,7 +23,16 @@ const MAX_INTERACTIVE_BURST: usize = 16;
 /// Upper bound on queued control packets to protect against OOM under stalled transports.
 const CTRL_QUEUE_MAX_PACKETS: usize = 16_384;
 
+/// Upper bound on total queued control payload bytes (4 MiB) to prevent multi-GiB OOM via
+/// large `OPEN`/`AUTH`/`CNXN` packets on stalled peers.
+const CTRL_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Global cap on queued outbound data bytes across all streams (32 MiB) to prevent OOM DoS
+/// when a hostile peer opens thousands of streams while pausing reads.
+const GLOBAL_DATA_TX_CAP: usize = 32 * 1024 * 1024;
+
 struct StreamQueue {
+    generation: u64,
     packets: VecDeque<Packet>,
     queued_bytes: usize,
     in_ring: bool,
@@ -32,8 +41,9 @@ struct StreamQueue {
 }
 
 impl StreamQueue {
-    fn new() -> Self {
+    fn new(generation: u64) -> Self {
         Self {
+            generation,
             packets: VecDeque::new(),
             queued_bytes: 0,
             in_ring: false,
@@ -46,24 +56,29 @@ impl StreamQueue {
 struct Inner {
     closed: bool,
     ctrl_queue: VecDeque<Packet>,
-    interactive_queue: VecDeque<(u32, Packet)>,
-    /// Number of packets currently sitting in `interactive_queue` for each `local_id`.
+    ctrl_queued_bytes: usize,
+    /// `(local_id, generation, packet)` — stale generations from removed streams are discarded
+    /// lazily in `O(1)` inside `try_pop()`, avoiding `O(N)` `retain()` under the global lock.
+    interactive_queue: VecDeque<(u32, u64, Packet)>,
+    /// Number of live packets currently sitting in `interactive_queue` for each `local_id`.
     /// Used to guarantee strict per-stream FIFO ordering so bulk frames never overtake
     /// earlier small frames from the same stream.
     interactive_counts: HashMap<u32, usize>,
     /// Bytes queued in `interactive_queue` per `local_id` to prevent interactive OOM bypass.
     interactive_bytes: HashMap<u32, usize>,
     interactive_streak: usize,
-    active_ring: VecDeque<u32>,
+    /// `(local_id, generation)` for bulk round-robin scheduling; stale entries discarded lazily.
+    active_ring: VecDeque<(u32, u64)>,
     streams: HashMap<u32, StreamQueue>,
-    /// Recently removed stream ids: a producer that was not waiting when its stream was removed
-    /// must not re-create the queue and emit WRTE after the abortive CLSE.
+    /// Current generation per `local_id` (bumped on `register_stream` / `remove_stream`).
+    generations: HashMap<u32, u64>,
+    next_generation: u64,
+    /// Total queued data bytes across `interactive_queue` + `streams`.
+    total_data_bytes: usize,
+    /// Removed stream IDs (cleared on `register_stream` so explicit ID reuse never drops packets).
     removed: std::collections::HashSet<u32>,
-    removed_order: VecDeque<u32>,
+    global_space_notify: Arc<Notify>,
 }
-
-/// How many removed stream ids are remembered (ids are allocated monotonically).
-const REMOVED_TOMBSTONES: usize = 4096;
 
 /// Unified 3-Tier Priority + Per-Stream Fair-Queuing (Round-Robin) outbound packet scheduler.
 ///
@@ -89,20 +104,70 @@ impl TxScheduler {
             inner: Mutex::new(Inner {
                 closed: false,
                 ctrl_queue: VecDeque::with_capacity(64),
+                ctrl_queued_bytes: 0,
                 interactive_queue: VecDeque::with_capacity(64),
                 interactive_counts: HashMap::new(),
                 interactive_bytes: HashMap::new(),
                 interactive_streak: 0,
                 active_ring: VecDeque::with_capacity(16),
                 streams: HashMap::new(),
+                generations: HashMap::new(),
+                next_generation: 1,
+                total_data_bytes: 0,
                 removed: std::collections::HashSet::new(),
-                removed_order: VecDeque::new(),
+                global_space_notify: Arc::new(Notify::new()),
             }),
             closed: AtomicBool::new(false),
             total_queued: AtomicUsize::new(0),
             active_stream_count: AtomicUsize::new(0),
             tx_notify: Notify::new(),
         })
+    }
+
+    fn alloc_generation(inner: &mut Inner, local_id: u32) -> u64 {
+        let g = inner.next_generation;
+        inner.next_generation = inner.next_generation.wrapping_add(1).max(1);
+        inner.generations.insert(local_id, g);
+        g
+    }
+
+    fn current_generation(inner: &mut Inner, local_id: u32) -> u64 {
+        if let Some(&g) = inner.generations.get(&local_id) {
+            g
+        } else {
+            Self::alloc_generation(inner, local_id)
+        }
+    }
+
+    fn close_and_drain(&self, inner: &mut Inner) {
+        inner.closed = true;
+        self.closed.store(true, Ordering::Release);
+        inner.ctrl_queue.clear();
+        inner.ctrl_queued_bytes = 0;
+        inner.interactive_queue.clear();
+        inner.interactive_counts.clear();
+        inner.interactive_bytes.clear();
+        inner.active_ring.clear();
+        inner.total_data_bytes = 0;
+        for (_, q) in inner.streams.drain() {
+            q.closed.store(true, Ordering::Release);
+            q.space_notify.notify_waiters();
+        }
+        inner.global_space_notify.notify_waiters();
+        self.total_queued.store(0, Ordering::Release);
+        self.active_stream_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Explicitly register a new stream ID (or reuse a previously closed ID), clearing any
+    /// prior removal tombstone and assigning a fresh generation so stale queued packets from an
+    /// older incarnation of `local_id` can never collide with the new stream.
+    pub fn register_stream(&self, local_id: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        inner.removed.remove(&local_id);
+        Self::alloc_generation(&mut inner, local_id);
     }
 
     fn update_active_stream_count(&self, inner: &Inner) {
@@ -149,23 +214,23 @@ impl TxScheduler {
             if inner.closed {
                 return false;
             }
-            if inner.ctrl_queue.len() >= CTRL_QUEUE_MAX_PACKETS {
+            let pkt_bytes = pkt.payload.len().max(1);
+            if inner.ctrl_queue.len() >= CTRL_QUEUE_MAX_PACKETS
+                || inner.ctrl_queued_bytes.saturating_add(pkt_bytes) > CTRL_QUEUE_MAX_BYTES
+            {
                 // Never drop OKAY/CLSE silently (that would stall or leak streams on the peer):
-                // a peer that stopped reading this long gets the transport torn down instead.
+                // a peer that stopped reading this long gets the transport torn down immediately.
                 tracing::warn!(
-                    queued = inner.ctrl_queue.len(),
-                    "control queue overflow: closing the transport"
+                    queued_packets = inner.ctrl_queue.len(),
+                    queued_bytes = inner.ctrl_queued_bytes,
+                    "control queue overflow: closing and draining the transport"
                 );
-                inner.closed = true;
-                self.closed.store(true, Ordering::Release);
-                for q in inner.streams.values() {
-                    q.closed.store(true, Ordering::Release);
-                    q.space_notify.notify_waiters();
-                }
+                self.close_and_drain(&mut inner);
                 drop(inner);
                 self.tx_notify.notify_waiters();
                 return false;
             }
+            inner.ctrl_queued_bytes = inner.ctrl_queued_bytes.saturating_add(pkt_bytes);
             inner.ctrl_queue.push_back(pkt);
             self.total_queued.fetch_add(1, Ordering::Release);
         }
@@ -180,7 +245,7 @@ impl TxScheduler {
     }
 
     /// Attempt to enqueue `pkt` under lock. Returns `Ok(())` if enqueued, `Err(None)` if closed,
-    /// or `Err(Some((pkt, space_notify, stream_closed)))` if per-stream backpressure applies.
+    /// or `Err(Some((pkt, space_notify, stream_closed)))` if per-stream or global backpressure applies.
     #[allow(clippy::type_complexity)]
     fn try_enqueue_locked(
         &self,
@@ -193,6 +258,20 @@ impl TxScheduler {
             return Err(None);
         }
 
+        // Global data byte budget across all streams (always allow enqueue when empty so a
+        // single large frame up to `max_payload` can still progress).
+        if inner.total_data_bytes > 0
+            && inner.total_data_bytes.saturating_add(pkt_bytes) > GLOBAL_DATA_TX_CAP
+        {
+            let stream_closed = inner
+                .streams
+                .get(&local_id)
+                .map(|q| q.closed.clone())
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            return Err(Some((pkt, inner.global_space_notify.clone(), stream_closed)));
+        }
+
+        let stream_gen = Self::current_generation(&mut inner, local_id);
         let stream_has_bulk_backlog = inner
             .streams
             .get(&local_id)
@@ -210,9 +289,10 @@ impl TxScheduler {
             && !stream_has_bulk_backlog
             && interactive_queued.saturating_add(pkt_bytes) <= PER_STREAM_TX_CAP
         {
-            inner.interactive_queue.push_back((local_id, pkt));
+            inner.interactive_queue.push_back((local_id, stream_gen, pkt));
             *inner.interactive_counts.entry(local_id).or_insert(0) += 1;
             *inner.interactive_bytes.entry(local_id).or_insert(0) += pkt_bytes;
+            inner.total_data_bytes = inner.total_data_bytes.saturating_add(pkt_bytes);
             self.update_active_stream_count(&inner);
             self.total_queued.fetch_add(1, Ordering::Release);
             drop(inner);
@@ -221,17 +301,24 @@ impl TxScheduler {
         }
 
         if let std::collections::hash_map::Entry::Vacant(e) = inner.streams.entry(local_id) {
-            e.insert(StreamQueue::new());
+            e.insert(StreamQueue::new(stream_gen));
             self.update_active_stream_count(&inner);
         }
         let q = inner.streams.get_mut(&local_id).unwrap();
         if q.queued_bytes == 0 || q.queued_bytes.saturating_add(pkt_bytes) <= PER_STREAM_TX_CAP {
+            let q_gen = q.generation;
             q.queued_bytes = q.queued_bytes.saturating_add(pkt_bytes);
             q.packets.push_back(pkt);
-            if !q.in_ring {
+            let push_ring = if !q.in_ring {
                 q.in_ring = true;
-                inner.active_ring.push_back(local_id);
+                true
+            } else {
+                false
+            };
+            if push_ring {
+                inner.active_ring.push_back((local_id, q_gen));
             }
+            inner.total_data_bytes = inner.total_data_bytes.saturating_add(pkt_bytes);
             self.total_queued.fetch_add(1, Ordering::Release);
             drop(inner);
             self.tx_notify.notify_one();
@@ -305,40 +392,40 @@ impl TxScheduler {
             .await;
     }
 
-    /// Remove a closed stream's outbound queues (both bulk and interactive), releasing any
-    /// blocked producers and maintaining exact `total_queued` and `active_ring` invariants.
+    /// Remove a closed stream's outbound queues in O(1), releasing any blocked producers and
+    /// bumping the stream's generation so any stale queued entries in `interactive_queue` or
+    /// `active_ring` are lazily discarded without O(N) `retain()` under the global lock.
     pub fn remove_stream(&self, local_id: u32) {
         let mut inner = self.inner.lock().unwrap();
-        let mut dropped = 0usize;
+        let mut dropped_pkts = 0usize;
+        let mut freed_bytes = 0usize;
 
-        if inner.removed.insert(local_id) {
-            inner.removed_order.push_back(local_id);
-            if inner.removed_order.len() > REMOVED_TOMBSTONES
-                && let Some(old) = inner.removed_order.pop_front()
-            {
-                inner.removed.remove(&old);
-            }
-        }
-        inner.active_ring.retain(|&id| id != local_id);
+        inner.removed.insert(local_id);
+        Self::alloc_generation(&mut inner, local_id);
 
         if let Some(q) = inner.streams.remove(&local_id) {
-            dropped += q.packets.len();
+            dropped_pkts += q.packets.len();
+            freed_bytes = freed_bytes.saturating_add(q.queued_bytes);
             q.closed.store(true, Ordering::Release);
             q.space_notify.notify_waiters();
         }
 
-        inner.interactive_bytes.remove(&local_id);
-        if let Some(icount) = inner.interactive_counts.remove(&local_id)
-            && icount > 0
-        {
-            let before = inner.interactive_queue.len();
-            inner.interactive_queue.retain(|(lid, _)| *lid != local_id);
-            dropped += before - inner.interactive_queue.len();
+        if let Some(ibytes) = inner.interactive_bytes.remove(&local_id) {
+            freed_bytes = freed_bytes.saturating_add(ibytes);
+        }
+        if let Some(icount) = inner.interactive_counts.remove(&local_id) {
+            dropped_pkts += icount;
         }
 
+        inner.total_data_bytes = inner.total_data_bytes.saturating_sub(freed_bytes);
         self.update_active_stream_count(&inner);
-        if dropped > 0 {
-            self.total_queued.fetch_sub(dropped, Ordering::Release);
+        if dropped_pkts > 0 {
+            self.total_queued.fetch_sub(dropped_pkts, Ordering::Release);
+        }
+        if freed_bytes > 0 {
+            let notify = inner.global_space_notify.clone();
+            drop(inner);
+            notify.notify_waiters();
         }
     }
 
@@ -351,6 +438,9 @@ impl TxScheduler {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
             if let Some(pkt) = self.try_pop() {
                 return Some(pkt);
             }
@@ -385,25 +475,47 @@ impl TxScheduler {
         }
     }
 
+    /// Pop the next live interactive packet, lazily discarding any stale-generation entries
+    /// left behind by `remove_stream()`.
+    fn pop_live_interactive(inner: &mut Inner) -> Option<(u32, Packet)> {
+        while let Some((lid, stream_gen, pkt)) = inner.interactive_queue.pop_front() {
+            if inner.generations.get(&lid).copied() == Some(stream_gen)
+                && !inner.removed.contains(&lid)
+            {
+                return Some((lid, pkt));
+            }
+        }
+        None
+    }
+
     fn try_pop(&self) -> Option<Packet> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return None;
+        }
 
         // 1. Strict priority: control packets (OPEN / OKAY / CLSE) always go first.
         if let Some(pkt) = inner.ctrl_queue.pop_front() {
+            let bytes = pkt.payload.len().max(1);
+            inner.ctrl_queued_bytes = inner.ctrl_queued_bytes.saturating_sub(bytes);
             self.total_queued.fetch_sub(1, Ordering::Release);
             return Some(pkt);
         }
 
         // 2. Low-latency interactive tier (small RPC frames <= 4 KiB), with anti-starvation yield.
-        let has_bulk = !inner.active_ring.is_empty();
-        if !inner.interactive_queue.is_empty()
+        let has_bulk = !inner.streams.is_empty();
+        if !inner.interactive_counts.is_empty()
             && (!has_bulk || inner.interactive_streak < MAX_INTERACTIVE_BURST)
+            && let Some((lid, pkt)) = Self::pop_live_interactive(&mut inner)
         {
-            let (lid, pkt) = inner.interactive_queue.pop_front().unwrap();
             let bytes = pkt.payload.len().max(1);
             self.dec_interactive_accounting(&mut inner, lid, bytes);
+            inner.total_data_bytes = inner.total_data_bytes.saturating_sub(bytes);
             inner.interactive_streak += 1;
             self.total_queued.fetch_sub(1, Ordering::Release);
+            let g_notify = inner.global_space_notify.clone();
+            drop(inner);
+            g_notify.notify_waiters();
             return Some(pkt);
         }
 
@@ -411,9 +523,15 @@ impl TxScheduler {
         //    packet queued in `interactive_queue` (guarantees strict per-stream FIFO!).
         let ring_candidates = inner.active_ring.len();
         for _ in 0..ring_candidates {
-            let Some(local_id) = inner.active_ring.pop_front() else {
+            let Some((local_id, ring_gen)) = inner.active_ring.pop_front() else {
                 break;
             };
+            if inner.generations.get(&local_id).copied() != Some(ring_gen)
+                || inner.removed.contains(&local_id)
+            {
+                // Lazily discard stale ring entry from a removed stream.
+                continue;
+            }
 
             if inner
                 .interactive_counts
@@ -424,7 +542,7 @@ impl TxScheduler {
             {
                 // This stream has an earlier small packet still in `interactive_queue`.
                 // Keep it in `active_ring` and try another eligible bulk stream.
-                inner.active_ring.push_back(local_id);
+                inner.active_ring.push_back((local_id, ring_gen));
                 continue;
             }
 
@@ -438,17 +556,20 @@ impl TxScheduler {
                 let notify = q.space_notify.clone();
                 let still_has_more = !q.packets.is_empty();
                 if still_has_more {
-                    inner.active_ring.push_back(local_id);
+                    inner.active_ring.push_back((local_id, ring_gen));
                 } else {
                     q.in_ring = false;
                     // Reclaim idle StreamQueue so active_stream_count stays accurate and bounded.
                     inner.streams.remove(&local_id);
                     self.update_active_stream_count(&inner);
                 }
+                inner.total_data_bytes = inner.total_data_bytes.saturating_sub(bytes);
                 inner.interactive_streak = 0;
                 self.total_queued.fetch_sub(1, Ordering::Release);
+                let g_notify = inner.global_space_notify.clone();
                 drop(inner);
                 notify.notify_waiters();
+                g_notify.notify_waiters();
                 return Some(pkt);
             } else {
                 q.in_ring = false;
@@ -459,26 +580,26 @@ impl TxScheduler {
 
         // Fallback: all bulk streams were either empty or waiting behind their own earlier
         // interactive frames — drain interactive queue now.
-        if let Some((lid, pkt)) = inner.interactive_queue.pop_front() {
+        if let Some((lid, pkt)) = Self::pop_live_interactive(&mut inner) {
             let bytes = pkt.payload.len().max(1);
             self.dec_interactive_accounting(&mut inner, lid, bytes);
+            inner.total_data_bytes = inner.total_data_bytes.saturating_sub(bytes);
             inner.interactive_streak = 0;
             self.total_queued.fetch_sub(1, Ordering::Release);
+            let g_notify = inner.global_space_notify.clone();
+            drop(inner);
+            g_notify.notify_waiters();
             return Some(pkt);
         }
 
         None
     }
 
-    /// Close the scheduler and wake all waiting producers and consumers.
+    /// Close the scheduler, immediately draining all pending queues so `next_packet()` returns
+    /// `None` without blocking on dead/stalled peers, and wake all waiting producers and consumers.
     pub fn close(&self) {
         let mut inner = self.inner.lock().unwrap();
-        inner.closed = true;
-        self.closed.store(true, Ordering::Release);
-        for q in inner.streams.values() {
-            q.closed.store(true, Ordering::Release);
-            q.space_notify.notify_waiters();
-        }
+        self.close_and_drain(&mut inner);
         drop(inner);
         self.tx_notify.notify_waiters();
     }
@@ -620,5 +741,27 @@ mod tests {
         }
         assert!(!sched.send_control(Packet::clse(1, 2)));
         assert!(sched.closed.load(Ordering::Acquire), "overflow must close the transport");
+        assert!(sched.is_empty(), "overflow must drain queues immediately");
+    }
+
+    #[tokio::test]
+    async fn close_drains_queues_and_register_stream_allows_id_reuse() {
+        let sched = TxScheduler::new();
+        sched.register_stream(42);
+        assert!(sched.send_data(42, Packet::wrte(42, 1, Bytes::from_static(b"old"), true)).await);
+        sched.remove_stream(42);
+        // Reuse local_id 42 via register_stream (M-01): new packets must succeed & old dropped.
+        sched.register_stream(42);
+        assert!(sched.send_data(42, Packet::wrte(42, 2, Bytes::from_static(b"new"), true)).await);
+        let popped = sched.next_packet().await.unwrap();
+        assert_eq!(popped.payload, Bytes::from_static(b"new"));
+
+        // C-13: close() drains queued data/control packets immediately.
+        assert!(sched.send_data(42, Packet::wrte(42, 2, Bytes::from_static(b"queued"), true)).await);
+        assert!(sched.send_control(Packet::okay(42, 2, None, true)));
+        sched.close();
+        assert!(sched.is_empty());
+        assert_eq!(sched.total_queued(), 0);
+        assert!(sched.next_packet().await.is_none());
     }
 }

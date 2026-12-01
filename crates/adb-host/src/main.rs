@@ -107,13 +107,20 @@ async fn stream_proto_frames(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallArgMode {
+    Single,
+    Multiple,
+    MultiPackage,
+}
+
 /// Package Manager pass-through flags accepted by upstream `adb install*` (Android Studio / AGP).
-/// AOSP `install_app` / `install_multiple_app` argument handling: trailing package files
-/// (`.apk`, `.apex`, `.dm`, `.sdm`, `.fsv_sig`, and for install-multi-package any path) are the inputs,
-/// adb's own transport flags are consumed, EVERYTHING else goes to the Package Manager in order.
+/// Handles flags in ANY position (including trailing flags like `adb install app.apk -r -t`),
+/// value-taking PM flags, `--no-streaming`, `--incremental`, and `install-multi-package`
+/// colon-separated split package arguments.
 fn parse_install_args(
     args: &[String],
-    multiple: bool,
+    mode: InstallArgMode,
 ) -> adb_host::Result<(adb_host::install::InstallOptions, Vec<PathBuf>)> {
     let is_pkg_file = |a: &str| {
         let l = a.to_ascii_lowercase();
@@ -123,31 +130,83 @@ fn parse_install_args(
             || l.ends_with(".sdm")
             || l.ends_with(".fsv_sig")
     };
-    let mut first_file = args.len();
-    while first_file > 0 && is_pkg_file(&args[first_file - 1]) {
-        first_file -= 1;
-        if !multiple {
-            break;
-        }
-    }
-    if first_file == args.len() {
-        let last = args.last().map(String::as_str).unwrap_or("");
-        return Err(adb_host::HostError::Other(format!(
-            "filename doesn't end .apk or .apex: {last}"
-        )));
-    }
+    let is_value_flag = |f: &str| {
+        matches!(
+            f,
+            "-i" | "-p"
+                | "--abi"
+                | "--user"
+                | "--originating-uri"
+                | "--referrer"
+                | "--pkg"
+                | "--install-location"
+                | "--install-reason"
+                | "--update-ownership"
+                | "--dexopt-compiler-filter"
+                | "--staged-ready-timeout"
+                | "--rollback-impact-level"
+                | "--installer-package-name"
+                | "--install-scenario"
+        )
+    };
+
     let mut opts = adb_host::install::InstallOptions::default();
-    for a in &args[..first_file] {
-        match a.as_str() {
-            "--streaming" | "--fastdeploy" | "--no-fastdeploy" | "--force-agent"
-            | "--date-check-agent" | "--version-check-agent" | "--wait" => {}
-            "--no-streaming" => opts.no_streaming = true,
-            "--incremental" => opts.incremental = true,
-            "--no-incremental" => opts.incremental = false,
-            other => opts.extra_args.push(other.to_string()),
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+
+    while i < args.len() {
+        let a = &args[i];
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
         }
+        if !after_double_dash && a.starts_with('-') {
+            match a.as_str() {
+                "--streaming" | "--fastdeploy" | "--no-fastdeploy" | "--force-agent"
+                | "--date-check-agent" | "--version-check-agent" | "--wait" => {}
+                "--no-streaming" => opts.no_streaming = true,
+                "--incremental" => opts.incremental = true,
+                "--no-incremental" => opts.incremental = false,
+                other => {
+                    opts.extra_args.push(other.to_string());
+                    if is_value_flag(other) && i + 1 < args.len() {
+                        i += 1;
+                        opts.extra_args.push(args[i].clone());
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Positional file argument.
+        let valid = match mode {
+            InstallArgMode::MultiPackage => a
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .all(is_pkg_file),
+            InstallArgMode::Single | InstallArgMode::Multiple => is_pkg_file(a),
+        };
+        if !valid {
+            return Err(adb_host::HostError::Other(format!(
+                "filename doesn't end .apk or .apex: {a}"
+            )));
+        }
+        files.push(PathBuf::from(a));
+        i += 1;
     }
-    let files = args[first_file..].iter().map(PathBuf::from).collect();
+
+    if files.is_empty() {
+        return Err(adb_host::HostError::Other(
+            "need APK file on command line".into(),
+        ));
+    }
+    if mode == InstallArgMode::Single && files.len() > 1 {
+        return Err(adb_host::HostError::Other(
+            "install takes a single APK file (use install-multiple for split APKs)".into(),
+        ));
+    }
     Ok((opts, files))
 }
 
@@ -582,6 +641,8 @@ enum Commands {
             "wait-for-any-bootloader",
             "wait-for-any-disconnect",
             "wait-for-any-any",
+            "wait-for-usb-any",
+            "wait-for-local-any",
             "wait-for-usb-rescue",
             "wait-for-usb-sideload",
             "wait-for-usb-bootloader",
@@ -684,7 +745,9 @@ fn resolve_host_port(cli: &Cli) -> (String, u16) {
     {
         port = p;
     }
-    if let Ok(spec) = std::env::var("ADB_SERVER_SOCKET") {
+    if let Ok(spec) = std::env::var("ADB_SERVER_SOCKET")
+        && !spec.is_empty()
+    {
         match parse_server_socket_spec(&spec) {
             Some((h, p)) => {
                 if let Some(h) = h {
@@ -699,7 +762,11 @@ fn resolve_host_port(cli: &Cli) -> (String, u16) {
         }
     }
     if let Some(ref h) = cli.host {
-        host = h.clone();
+        host = h
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
     }
     if let Some(p) = cli.port {
         port = p;
@@ -824,12 +891,13 @@ async fn main() {
     };
     let (host, port) = resolve_host_port(&cli);
     let target = resolve_target(&cli);
-    let client_host = if host == "0.0.0.0" {
+    let client_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1".to_string()
     } else {
         host.clone()
     };
-    let client = HostClient::new(client_host, port);
+    let client = HostClient::new(client_host, port)
+        .with_server_options(cli.all_interfaces, cli.one_device.clone());
 
     if let Err(e) = run(cli, host, port, target, client).await {
         // The reader of our stdout went away (`adb exec-out ... | head`): official adb exits 0
@@ -853,11 +921,34 @@ fn global_args(argv: &[String]) -> Vec<String> {
             break;
         }
         out.push(a.clone());
-        if matches!(a.as_str(), "-s" | "-t" | "-H" | "-P" | "-L") {
+        if matches!(
+            a.as_str(),
+            "-s" | "--serial" | "-t" | "-H" | "-P" | "-L" | "--one-device"
+        ) {
             it.next();
         }
     }
     out
+}
+
+/// Find the index of the subcommand token in `argv` (skipping global options and their values).
+fn subcommand_arg_index(argv: &[String]) -> usize {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !a.starts_with('-') {
+            return i;
+        }
+        if matches!(
+            a.as_str(),
+            "-s" | "--serial" | "-t" | "-H" | "-P" | "-L" | "--one-device"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    argv.len()
 }
 
 static SERVICE_STYLE_ERRORS: std::sync::atomic::AtomicBool =
@@ -1000,12 +1091,27 @@ async fn run(
             }
             Ok(())
         }
-        Commands::TrackJdwp | Commands::Jdwp => {
+        Commands::TrackJdwp => {
             let mut s = client.track_jdwp(&target).await?;
             while let Ok(list) = adb_proto::read_protocol_string(&mut s).await {
                 print!("{list}");
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
+            }
+            Ok(())
+        }
+        Commands::Jdwp => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = client.jdwp(&target).await?;
+            let mut stdout = tokio::io::stdout();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                stdout.write_all(&buf[..n]).await?;
+                stdout.flush().await?;
             }
             Ok(())
         }
@@ -1080,7 +1186,7 @@ async fn run(
             if list {
                 // AOSP `list-forward` is a host request for ALL devices (no transport filter).
                 let out = client.host_query("host:list-forward").await?;
-                println!("{out}");
+                print!("{out}");
             } else if remove_all {
                 client
                     .forward_command(&format!("{prefix}killforward-all"), false)
@@ -1193,10 +1299,16 @@ async fn run(
         }
         Commands::Emu { args } => {
             let cmd = args.join(" ");
-            let serial = match &target {
+            // AOSP `adb emu` defaults to local/emulator transports (`-e`) when no target was given.
+            let emu_target = if matches!(target, TransportTarget::Any) {
+                TransportTarget::Local
+            } else {
+                target.clone()
+            };
+            let serial = match &emu_target {
                 TransportTarget::Serial(s) => s.clone(),
                 _ => {
-                    let prefix = host_prefix(&target);
+                    let prefix = host_prefix(&emu_target);
                     client.host_query(&format!("{prefix}get-serialno")).await?
                 }
             };
@@ -1231,7 +1343,7 @@ async fn run(
             ("services", None) => {
                 println!("List of discovered mdns services");
                 let out = client.host_query("host:mdns:services").await?;
-                println!("{out}");
+                print!("{out}");
                 Ok(())
             }
             ("check" | "services", Some(_)) => {
@@ -1272,7 +1384,7 @@ async fn run(
             (other, _) => usage_error(&format!("unknown mdns command [{other}]")),
         },
         Commands::Install { args } => {
-            let (opts, files) = parse_install_args(&args, false)?;
+            let (opts, files) = parse_install_args(&args, InstallArgMode::Single)?;
             let Some(apk) = files.first() else {
                 return Err(adb_host::HostError::Other("need APK file on command line".into()));
             };
@@ -1285,13 +1397,13 @@ async fn run(
             Ok(())
         }
         Commands::InstallMultiple { args } => {
-            let (opts, apks) = parse_install_args(&args, true)?;
+            let (opts, apks) = parse_install_args(&args, InstallArgMode::Multiple)?;
             let out = adb_host::install::install_multiple(&client, &target, &apks, &opts).await?;
             print!("{out}");
             Ok(())
         }
         Commands::InstallMultiPackage { args } => {
-            let (opts, packages) = parse_install_args(&args, true)?;
+            let (opts, packages) = parse_install_args(&args, InstallArgMode::MultiPackage)?;
             let out =
                 adb_host::install::install_multi_package(&client, &target, &packages, &opts)
                     .await?;
@@ -1338,22 +1450,23 @@ async fn run(
             Ok(())
         }
         Commands::Logcat { args } => {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            // AOSP `logcat`: every argument is shell-escaped (`escape_arg`).
+            // AOSP `logcat`: every argument is shell-escaped (`escape_arg`) and run via shell_v2
+            // (with clean v1 fallback on Android <= 6) so stderr and exit codes are preserved.
             let escaped: Vec<String> = args
                 .iter()
                 .map(|a| adb_host::client::escape_shell_arg(a))
                 .collect();
-            let mut s = client.logcat(&target, &escaped.join(" ")).await?;
-            let mut stdout = tokio::io::stdout();
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = s.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                stdout.write_all(&buf[..n]).await?;
-                stdout.flush().await?;
+            let cmd = HostClient::logcat_shell_command(&escaped.join(" "));
+            let opts = adb_host::shell::ShellOptions {
+                force_pty: false,
+                disable_pty: true,
+                no_stdin: true,
+                escape_char: None,
+                disable_exit_code: false,
+            };
+            let code = adb_host::shell::run_shell_session(&client, &target, &cmd, &opts).await?;
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
@@ -1462,12 +1575,10 @@ async fn run(
         }
         Commands::WaitFor { then } => {
             let argv: Vec<String> = std::env::args().collect();
-            let pos = argv
-                .iter()
-                .position(|a| a.starts_with("wait-for-"))
-                .unwrap_or(argv.len());
+            let pos = subcommand_arg_index(&argv);
             let invoked = argv
                 .get(pos)
+                .filter(|a| a.starts_with("wait-for-"))
                 .cloned()
                 .unwrap_or_else(|| "wait-for-device".to_string());
             let rest = invoked.strip_prefix("wait-for-").unwrap_or("device");
@@ -1486,10 +1597,18 @@ async fn run(
             }
             // Chain the trailing command with the same global options (`adb wait-for-device shell ...`).
             let exe = std::env::current_exe()?;
-            let status = std::process::Command::new(exe)
+            let status = tokio::process::Command::new(exe)
                 .args(&argv[1..pos])
                 .args(&then)
-                .status()?;
+                .status()
+                .await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    std::process::exit(128 + sig);
+                }
+            }
             std::process::exit(status.code().unwrap_or(1));
         }
         Commands::GetState => {
@@ -1684,12 +1803,7 @@ async fn run(
                     sync.pull_paths(std::slice::from_ref(src), &local_dst, &opts).await?
                 };
                 let mut label = src.clone();
-                if !label.ends_with('/')
-                    && sync
-                        .stat_v1(src)
-                        .await
-                        .is_ok_and(|st| st.mode & 0o170000 == 0o040000)
-                {
+                if !label.ends_with('/') && stats.source_is_dir {
                     label.push('/');
                 }
                 println!("{}", transfer_summary(Some(&label), "pulled", &stats, start));
@@ -1716,12 +1830,45 @@ async fn run(
                 )
             })?;
             // Android 17 also accepts `adb sync /system` etc. (`src == "/" + partition`).
+            const VALID_PARTITIONS: &[&str] = &[
+                "system",
+                "vendor",
+                "oem",
+                "data",
+                "odm",
+                "product",
+                "system_ext",
+            ];
             let partition = partition.strip_prefix('/').unwrap_or(&partition);
-            let partitions: Vec<&str> = if partition == "all" {
-                vec!["system", "vendor", "oem", "data", "odm", "product", "system_ext"]
+            let sync_all = partition == "all";
+            if !sync_all && !VALID_PARTITIONS.contains(&partition) {
+                return Err(adb_host::HostError::Other(format!(
+                    "unknown partition '{partition}' (expected one of: all, {})",
+                    VALID_PARTITIONS.join(", ")
+                )));
+            }
+            let partitions: Vec<&str> = if sync_all {
+                VALID_PARTITIONS.to_vec()
             } else {
                 vec![partition]
             };
+            let existing_parts: Vec<(&str, PathBuf)> = partitions
+                .into_iter()
+                .map(|p| (p, PathBuf::from(&product_out).join(p)))
+                .filter(|(_, dir)| dir.is_dir())
+                .collect();
+            if existing_parts.is_empty() {
+                if !sync_all {
+                    let missing = PathBuf::from(&product_out).join(partition);
+                    return Err(adb_host::HostError::Other(format!(
+                        "partition directory '{}' does not exist",
+                        missing.display()
+                    )));
+                }
+                return Err(adb_host::HostError::Other(format!(
+                    "no syncable partition directories found under '{product_out}'"
+                )));
+            }
             let compression = resolve_cli_compression(compress.as_deref(), false, false, false);
             let opts = adb_host::sync::SyncTransferOptions {
                 compression,
@@ -1734,15 +1881,12 @@ async fn run(
             let start = Instant::now();
             let mut sync = SyncClient::connect(&client, &target).await?;
             let mut total = adb_host::sync::TransferStats::default();
-            for part in partitions {
-                let local_part = PathBuf::from(&product_out).join(part);
-                if local_part.is_dir() {
-                    let remote_part = format!("/{part}");
-                    let st = sync.push_dir_contents(&local_part, &remote_part, &opts).await?;
-                    total.files_transferred += st.files_transferred;
-                    total.files_skipped += st.files_skipped;
-                    total.total_bytes += st.total_bytes;
-                }
+            for (part, local_part) in existing_parts {
+                let remote_part = format!("/{part}");
+                let st = sync.push_dir_contents(&local_part, &remote_part, &opts).await?;
+                total.files_transferred += st.files_transferred;
+                total.files_skipped += st.files_skipped;
+                total.total_bytes += st.total_bytes;
             }
             sync.finish().await?;
             let secs = start.elapsed().as_secs_f64();
@@ -1805,14 +1949,6 @@ async fn run(
                 let entries = sync.list_v1(&remote).await?;
                 sync.finish().await?;
                 for entry in entries {
-                    if !long {
-                        // Upstream `adb ls` format: `<mode:08x> <size:08x> <mtime:08x> <name>`.
-                        println!(
-                            "{:08x} {:08x} {:08x} {}",
-                            entry.mode, entry.size, entry.mtime, entry.name
-                        );
-                        continue;
-                    }
                     if long {
                         println!(
                             "{} {:>10} {:>10} {}",
@@ -1822,7 +1958,11 @@ async fn run(
                             entry.name
                         );
                     } else {
-                        println!("{}", entry.name);
+                        // Upstream `adb ls` format: `<mode:08x> <size:08x> <mtime:08x> <name>`.
+                        println!(
+                            "{:08x} {:08x} {:08x} {}",
+                            entry.mode, entry.size, entry.mtime, entry.name
+                        );
                     }
                 }
             } else {
@@ -1844,7 +1984,11 @@ async fn run(
                             entry.name
                         );
                     } else {
-                        println!("{}", entry.name);
+                        // Upstream `adb ls` format: `<mode:08x> <size:08x> <mtime:08x> <name>`.
+                        println!(
+                            "{:08x} {:08x} {:08x} {}",
+                            entry.mode, entry.size, entry.mtime as u64, entry.name
+                        );
                     }
                 }
             }
@@ -1853,15 +1997,24 @@ async fn run(
     }
 }
 
-/// Upstream `adb root/unroot/remount/tcpip/usb/*-verity` exit non-zero when the device reports failure.
+/// Upstream `adb remount/tcpip/usb/*-verity` exit non-zero when the device reports a failure line.
 fn exit_on_device_error(out: &str) {
-    let lower = out.to_ascii_lowercase();
-    let failed = lower.contains("cannot")
-        || lower.contains("failed")
-        || lower.contains("not running as root")
-        || lower.contains("must be running as root")
-        || lower.contains("error")
-        || lower.contains("invalid port");
+    let failed = out.lines().any(|line| {
+        let t = line.trim().to_ascii_lowercase();
+        t.starts_with("adbd cannot")
+            || t.starts_with("cannot ")
+            || t.starts_with("could not ")
+            || t.starts_with("failed")
+            || t.starts_with("remount failed")
+            || t.starts_with("not running as root")
+            || t.starts_with("must be running as root")
+            || t.starts_with("error:")
+            || t.starts_with("error ")
+            || t.starts_with("invalid port")
+            || t.starts_with("verity cannot")
+            || t.starts_with("disable-verity failed")
+            || t.starts_with("enable-verity failed")
+    });
     if failed {
         std::process::exit(1);
     }
@@ -1876,10 +2029,9 @@ async fn run_server(
     reply_fd: Option<i32>,
     one_device: Option<String>,
 ) -> adb_host::Result<()> {
-    // Bind the smart socket FIRST (clients waiting for `start-server` can connect at once; the
+    // Bind the smart socket(s) FIRST (clients waiting for `start-server` can connect at once; the
     // kernel queues them) — generating a fresh RSA-2048 adbkey can take a while.
-    let bind_addr = format!("{bind_host}:{port}");
-    let early_listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let (early_listener, extra_listener) = AdbServer::bind_tcp_listeners(&bind_host, port).await?;
     let keypair = match tokio::task::spawn_blocking(AdbKeyPair::load_or_create_default)
         .await
         .map_err(|e| adb_host::HostError::Other(e.to_string()))?
@@ -1900,15 +2052,22 @@ async fn run_server(
         ..Default::default()
     };
 
-    let manager = Arc::new(DeviceManager::with_mdns(cfg));
-    let _reconnect_task = manager.spawn_tcp_reconnector();
     // AOSP `--one-device` isolates the server to that single USB device (no mDNS/emulator scan).
+    let manager = Arc::new(if one_device.is_none() {
+        DeviceManager::with_mdns(cfg)
+    } else {
+        DeviceManager::new(cfg)
+    });
+    let usb_disabled = no_usb || std::env::var("ADB_USB").ok().as_deref() == Some("0");
+    manager.set_usb_enabled(!usb_disabled);
+
+    let _reconnect_task = manager.spawn_tcp_reconnector();
     let _mdns_task = if one_device.is_none() {
         manager.spawn_mdns_auto_connect()
     } else {
         None
     };
-    let _usb_task = if !no_usb {
+    let _usb_task = if !usb_disabled {
         Some(adb_host::usb_monitor::spawn_usb_monitor_filtered(
             manager.clone(),
             one_device.clone(),
@@ -1922,7 +2081,7 @@ async fn run_server(
         None
     };
 
-    let (server, listener) = AdbServer::from_listener(early_listener, manager)?;
+    let (server, listener) = AdbServer::from_listeners(early_listener, extra_listener, manager)?;
     #[cfg(unix)]
     if let Some(fd) = reply_fd {
         unsafe {

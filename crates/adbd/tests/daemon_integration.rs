@@ -3768,11 +3768,13 @@ async fn test_phase6_scheduler_fifo_fuzz_1000_interleaved() {
                 }
             }
         }
-        prod_sched.close();
     });
 
     let mut expected_seq = 0u32;
-    while let Some(pkt) = sched.next_packet().await {
+    while expected_seq < total_target_packets {
+        let Some(pkt) = sched.next_packet().await else {
+            break;
+        };
         if pkt.header.arg0 == target_stream {
             let actual_seq = u32::from_le_bytes(pkt.payload[0..4].try_into().unwrap());
             assert_eq!(
@@ -3783,6 +3785,9 @@ async fn test_phase6_scheduler_fifo_fuzz_1000_interleaved() {
         }
     }
     producer.await.unwrap();
+    // Immediate transport teardown drains remaining noisy packets without hanging.
+    sched.close();
+    assert!(sched.next_packet().await.is_none());
     assert_eq!(expected_seq, total_target_packets);
 }
 
@@ -4239,13 +4244,8 @@ async fn test_phase7_live_unauthorized_promotion_dup_serial_and_ipv6_forward() {
                 break;
             }
         }
-        // Read the `CK<pk>` connected notification before sending `DD<pk>`, and keep the
-        // SEQPACKET socket open so Linux does not send ECONNRESET on close with unread data.
-        let ck = tokio::time::timeout(Duration::from_secs(5), client.recv())
-            .await
-            .expect("timed out waiting for CK<pk>")
-            .expect("failed to receive CK<pk>");
-        assert!(ck.starts_with(b"CK"), "expected CK<pk>, got {:?}", &ck[..ck.len().min(8)]);
+        // Interactive `PK` + `OK` already registers the session in `AdbDebuggingManager` (no
+        // redundant `CK<pk>` per AOSP / M-12). Wait for the revocation trigger then send `DD<pk>`.
         let _ = revoke_rx.await;
         let mut dd = b"DD".to_vec();
         dd.extend_from_slice(&approved_pk);
@@ -4261,12 +4261,16 @@ async fn test_phase7_live_unauthorized_promotion_dup_serial_and_ipv6_forward() {
         user_host: "delayed@workstation".into(),
         ..Default::default()
     }));
-    // Device hasn't tapped Allow yet -> surfaces as `Unauthorized` right after the 2s grace.
-    let dev = mgr
-        .connect_tcp_device(&daemon_addr.to_string())
-        .await
-        .unwrap();
-    assert_eq!(dev.state, adb_host::DeviceState::Unauthorized);
+    // Device hasn't tapped Allow yet -> `connect_tcp_device` reports `Unauthorized` (H-20)
+    // while keeping the pending entry registered in `list_devices()` for live promotion.
+    let err = match mgr.connect_tcp_device(&daemon_addr.to_string()).await {
+        Err(e) => e,
+        Ok(dev) => panic!("expected HostError::Unauthorized, got Ok({:?})", dev.state),
+    };
+    assert!(
+        matches!(err, adb_host::HostError::Unauthorized),
+        "expected HostError::Unauthorized, got {err:?}"
+    );
     assert_eq!(mgr.list_devices().await[0].state, adb_host::DeviceState::Unauthorized);
 
     // User taps Allow now -> background promotion upgrades the exact same transport to `Device`!
@@ -4459,7 +4463,7 @@ async fn test_phase7_minadbd_rescue_e2e() {
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         let mut cmds = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut msg = [0u8; 8];
             recovery_end.read_exact(&mut msg).unwrap();
             assert_eq!(&msg[0..4], b"COMD");
@@ -4499,7 +4503,7 @@ async fn test_phase7_minadbd_rescue_e2e() {
     // 1. rescue-getprop
     let props = client.rescue_getprop(&TransportTarget::Any, None).await.unwrap();
     assert!(!props.is_empty());
-    // 2. rescue-wipe:userdata:8 -> expects COMD + kWipeData (1)
+    // 2. rescue-wipe:userdata:8 -> expects COMD + kWipeData (8)
     client.rescue_wipe(&TransportTarget::Any).await.unwrap();
     // 3. rescue-install -> expects COMD + kInstall (0)
     client
@@ -4510,7 +4514,11 @@ async fn test_phase7_minadbd_rescue_e2e() {
     assert_eq!(got, payload);
 
     let received_cmds = recovery_thread.join().unwrap();
-    assert_eq!(received_cmds, vec![8, 0], "expected kWipeData(8) then kInstall(0)");
+    assert_eq!(
+        received_cmds,
+        vec![9, 8, 0],
+        "expected kNoOp(9), kWipeData(8), then kInstall(0)"
+    );
 
     srv_task.abort();
     let _ = child.kill().await;

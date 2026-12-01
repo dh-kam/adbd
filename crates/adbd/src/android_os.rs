@@ -1,5 +1,7 @@
 //! Pure-Rust Android OS runtime integration for `adbd` (zero NDK; Bionic symbols only on Android):
-//! - System property reading (`__system_property_get` on Android, `prop.default`/`build.prop` elsewhere)
+//! - System property reading (`__system_property_find` + `__system_property_read_callback` on
+//!   Android API 26+, `/dev/__properties__` mmap seqlock on static musl Android, and
+//!   `prop.default`/`build.prop` off-device)
 //! - AOSP `should_drop_privileges()` policy (`ro.secure`, `ro.debuggable`, `service.adb.root`)
 //! - Privilege drop to `AID_SHELL` with AOSP supplementary groups and capability bounding-set policy
 //! - `--root_seclabel` SELinux `setcon` via `/proc/self/attr/current` when staying root
@@ -51,14 +53,19 @@ pub const ADBD_SHELL_GROUPS: &[u32] = &[
 ];
 
 /// Whether we run on Android — decided at RUNTIME so the zero-NDK static (musl) build behaves
-/// exactly like a Bionic build on a device (property area present + Android system partition).
+/// exactly like a Bionic build on both full Android and Recovery ramdisks (where `/system` is
+/// absent, while `/dev/__properties__/property_info` and `/prop.default` or `/default.prop` exist).
 pub fn is_android() -> bool {
     static IS_ANDROID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS_ANDROID.get_or_init(|| {
         cfg!(target_os = "android")
             || (crate::sysprop::property_area_present()
-                && (Path::new("/system/build.prop").exists()
-                    || Path::new("/system/bin/app_process").exists()))
+                && (Path::new("/dev/__properties__/property_info").exists()
+                    || Path::new("/system/build.prop").exists()
+                    || Path::new("/system/bin/app_process").exists()
+                    || Path::new("/prop.default").exists()
+                    || Path::new("/default.prop").exists()
+                    || Path::new("/system/etc/prop.default").exists()))
     })
 }
 
@@ -98,9 +105,26 @@ const CAP_SETGID: i32 = 6;
 const CAP_SETUID: i32 = 7;
 
 #[cfg(target_os = "android")]
+#[repr(C)]
+struct PropInfo {
+    _private: [u8; 0],
+}
+
+#[cfg(target_os = "android")]
 unsafe extern "C" {
-    /// Bionic `<sys/system_properties.h>`; reads `/dev/__properties__` (incl. runtime props).
-    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+    /// Bionic `<sys/system_properties.h>` (API 26+): supports arbitrary-length `ro.*` properties
+    /// without the legacy 92-byte `__system_property_get` truncation limit.
+    fn __system_property_find(name: *const libc::c_char) -> *const PropInfo;
+    fn __system_property_read_callback(
+        pi: *const PropInfo,
+        callback: unsafe extern "C" fn(
+            cookie: *mut libc::c_void,
+            name: *const libc::c_char,
+            value: *const libc::c_char,
+            serial: u32,
+        ),
+        cookie: *mut libc::c_void,
+    );
 }
 
 /// Property files searched on non-Android hosts only (AOSP init load order).
@@ -120,16 +144,38 @@ const PROP_FILES: &[&str] = &[
 pub fn get_android_property_sync(name: &str) -> Option<String> {
     #[cfg(target_os = "android")]
     {
+        unsafe extern "C" fn read_cb(
+            cookie: *mut libc::c_void,
+            _name: *const libc::c_char,
+            value: *const libc::c_char,
+            _serial: u32,
+        ) {
+            if cookie.is_null() || value.is_null() {
+                return;
+            }
+            // SAFETY: `cookie` points to our local `Option<String>`, and `value` is a valid
+            // NUL-terminated string for the duration of Bionic's callback invocation.
+            let out = unsafe { &mut *cookie.cast::<Option<String>>() };
+            let bytes = unsafe { std::ffi::CStr::from_ptr(value).to_bytes() };
+            *out = (!bytes.is_empty()).then(|| String::from_utf8_lossy(bytes).into_owned());
+        }
+
         let cname = std::ffi::CString::new(name).ok()?;
-        // PROP_VALUE_MAX = 92
-        let mut buf = [0u8; 92];
-        let n = unsafe {
-            __system_property_get(cname.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>())
-        };
-        (n > 0).then(|| {
-            let len = (n as usize).min(buf.len());
-            String::from_utf8_lossy(&buf[..len]).into_owned()
-        })
+        // SAFETY: `cname` is a valid NUL-terminated property name.
+        let pi = unsafe { __system_property_find(cname.as_ptr()) };
+        if pi.is_null() {
+            return None;
+        }
+        let mut out: Option<String> = None;
+        // SAFETY: `pi` is a non-null Bionic prop_info pointer valid for the process lifetime.
+        unsafe {
+            __system_property_read_callback(
+                pi,
+                read_cb,
+                (&mut out as *mut Option<String>).cast::<libc::c_void>(),
+            );
+        }
+        out
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -247,10 +293,34 @@ pub async fn should_drop_privileges() -> bool {
 }
 
 fn cap_last_cap() -> i32 {
-    std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+    if let Some(v) = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(40)
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&v| v >= 0)
+    {
+        return v;
+    }
+    probe_cap_last_cap()
+}
+
+/// Fallback when `/proc/sys/kernel/cap_last_cap` is unreadable (e.g. SELinux): probe
+/// `prctl(PR_CAPBSET_READ, cap, 0, 0, 0)` until `EINVAL`, matching libcap / AOSP minijail.
+fn probe_cap_last_cap() -> i32 {
+    const MAX_CAP_PROBE: i32 = 1024;
+    let mut last = 0;
+    for cap in 0..MAX_CAP_PROBE {
+        // SAFETY: PR_CAPBSET_READ queries capability support without side effects.
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            return if last > 0 { last } else { 63 };
+        }
+        last = cap;
+    }
+    last
 }
 
 /// Drop to `AID_SHELL` exactly like AOSP adbd. MUST be called while single-threaded.
@@ -379,47 +449,118 @@ pub fn set_selinux_exec_context(context: &str) -> io::Result<()> {
     set_root_seclabel(context)
 }
 
-/// Returns true if adbd runs under Android `init` (parent pid 1 or init-provided sockets), in
-/// which case exiting after `adb root/unroot/tcpip/usb` makes `init` respawn adbd.
+fn set_cloexec_if_open(fd: libc::c_int) {
+    if fd <= 2 {
+        return;
+    }
+    // SAFETY: `fcntl(F_GETFD)` safely fails with EBADF if `fd` is not open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    }
+}
+
+/// Unconditionally apply `FD_CLOEXEC` to every open file descriptor passed via
+/// `ANDROID_SOCKET_*` (especially `ANDROID_SOCKET_adbd`) so init-owned control sockets are
+/// NEVER leaked into spawned shell / service child processes, even if `is_managed_by_android_init`
+/// returns `false`.
+pub fn cloexec_android_init_sockets() {
+    for (key, val) in std::env::vars() {
+        if key.starts_with("ANDROID_SOCKET_")
+            && let Ok(fd) = val.trim().parse::<libc::c_int>()
+        {
+            set_cloexec_if_open(fd);
+        }
+    }
+}
+
+fn args_have_recovery_banner<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut prev_banner_flag = false;
+    for arg in args {
+        let a = arg.as_ref();
+        if prev_banner_flag {
+            if a == "recovery" {
+                return true;
+            }
+            prev_banner_flag = false;
+        }
+        if a == "--device_banner=recovery" || a == "--device-banner=recovery" {
+            return true;
+        }
+        if a == "--device_banner" || a == "--device-banner" {
+            prev_banner_flag = true;
+        }
+    }
+    false
+}
+
+/// Returns true if adbd runs under Android `init` (init-provided `/dev/socket/adbd` socket, or
+/// Recovery `init` with `--device_banner=recovery` and `ppid == 1`), in which case exiting after
+/// `adb root/unroot/tcpip/usb` makes `init` respawn adbd.
 pub fn is_managed_by_android_init() -> bool {
-    // init hands adbd its `adbd` control socket (`socket adbd seqpacket ...` in adbd.rc) as
-    // `ANDROID_SOCKET_adbd=<fd>`. Processes started from `adb shell` inherit the variable but not
-    // the (CLOEXEC) descriptor, and a parent pid of 1 only means "orphaned", so require the fd to be
-    // the live SOCK_SEQPACKET socket bound at /dev/socket/adbd.
+    // Always protect `ANDROID_SOCKET_*` descriptors from leaking to child processes first.
+    cloexec_android_init_sockets();
+
+    // init hands adbd its `adbd` control socket (`socket adbd seqpacket ...` in adbd.rc, or
+    // `socket adbd stream ...` in Recovery init.rc) as `ANDROID_SOCKET_adbd=<fd>`. Processes
+    // started from `adb shell` inherit the variable but not the (CLOEXEC) descriptor, and a
+    // parent pid of 1 alone only means "orphaned", so verify either the live bound socket OR
+    // Recovery init's explicit `--device_banner=recovery` + `ppid == 1`.
     if !is_android() {
         return false;
     }
-    let Some(fd) = std::env::var("ANDROID_SOCKET_adbd")
+    if let Some(fd) = std::env::var("ANDROID_SOCKET_adbd")
         .ok()
-        .and_then(|v| v.parse::<libc::c_int>().ok())
-    else {
-        return false;
-    };
-    let sockopt = |opt: libc::c_int| -> Option<libc::c_int> {
-        let mut val: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: valid out-pointers; an invalid fd just fails with EBADF/ENOTSOCK.
-        let rc = unsafe {
-            libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&mut val as *mut libc::c_int).cast(), &mut len)
+        .and_then(|v| v.trim().parse::<libc::c_int>().ok())
+    {
+        let sockopt = |opt: libc::c_int| -> Option<libc::c_int> {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: valid out-pointers; an invalid fd just fails with EBADF/ENOTSOCK.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&mut val as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            (rc == 0).then_some(val)
         };
-        (rc == 0).then_some(val)
-    };
-    if sockopt(libc::SO_TYPE) != Some(libc::SOCK_SEQPACKET) {
-        return false;
+        let sock_type = sockopt(libc::SO_TYPE);
+        if matches!(sock_type, Some(libc::SOCK_SEQPACKET) | Some(libc::SOCK_STREAM)) {
+            // init binds it but adbd itself calls listen(), so check the bound path rather than
+            // SO_ACCEPTCONN.
+            // SAFETY: sockaddr_un is plain data; getsockname writes at most `len` bytes.
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_un).cast(), &mut len)
+            };
+            if rc == 0 && addr.sun_family == libc::AF_UNIX as libc::sa_family_t {
+                // `c_char` is u8 or i8 depending on the architecture.
+                #[allow(clippy::unnecessary_cast)]
+                let path: Vec<u8> = addr
+                    .sun_path
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8)
+                    .collect();
+                if path == b"/dev/socket/adbd" {
+                    return true;
+                }
+            }
+        }
     }
-    // init binds it but adbd itself calls listen(), so check the bound path rather than
-    // SO_ACCEPTCONN.
-    // SAFETY: sockaddr_un is plain data; getsockname writes at most `len` bytes.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    let rc = unsafe { libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_un).cast(), &mut len) };
-    if rc != 0 || addr.sun_family != libc::AF_UNIX as libc::sa_family_t {
-        return false;
-    }
-    // `c_char` is u8 or i8 depending on the architecture.
-    #[allow(clippy::unnecessary_cast)]
-    let path: Vec<u8> = addr.sun_path.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-    path == b"/dev/socket/adbd"
+
+    // Recovery `init.rc` may spawn `adbd --device_banner=recovery` directly under PID 1 without
+    // creating `/dev/socket/adbd`.
+    (unsafe { libc::getppid() }) == 1 && args_have_recovery_banner(std::env::args())
 }
 
 #[cfg(test)]
@@ -439,7 +580,10 @@ mod root_seclabel_tests {
             },
         );
         assert!(r.is_err());
-        assert_eq!(props.into_inner(), vec![("service.adb.root".to_string(), "0".to_string())]);
+        assert_eq!(
+            props.into_inner(),
+            vec![("service.adb.root".to_string(), "0".to_string())]
+        );
     }
 
     #[test]
@@ -459,5 +603,40 @@ mod root_seclabel_tests {
     fn inherited_android_socket_env_is_not_init() {
         // Off-device is_android() is false; the descriptor check itself is exercised on devices.
         assert!(!is_managed_by_android_init());
+    }
+
+    #[test]
+    fn probe_cap_last_cap_matches_kernel_proc_value() {
+        let probed = probe_cap_last_cap();
+        assert!(probed >= 30, "expected >= 30 Linux capabilities, got {probed}");
+        if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+            && let Ok(proc_val) = text.trim().parse::<i32>()
+        {
+            assert_eq!(probed, proc_val);
+        }
+    }
+
+    #[test]
+    fn set_cloexec_if_open_applies_fd_cloexec() {
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd0 = fds[0];
+        let fd1 = fds[1];
+        assert_eq!(unsafe { libc::fcntl(fd0, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        set_cloexec_if_open(fd0);
+        assert_ne!(unsafe { libc::fcntl(fd0, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        unsafe {
+            libc::close(fd0);
+            libc::close(fd1);
+        }
+    }
+
+    #[test]
+    fn recovery_banner_arg_detection() {
+        assert!(args_have_recovery_banner(["adbd", "--device_banner=recovery"]));
+        assert!(args_have_recovery_banner(["adbd", "--device_banner", "recovery"]));
+        assert!(args_have_recovery_banner(["adbd", "--device-banner=recovery"]));
+        assert!(!args_have_recovery_banner(["adbd", "--device_banner=device"]));
+        assert!(!args_have_recovery_banner(["adbd", "recovery"]));
     }
 }

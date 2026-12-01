@@ -14,6 +14,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{ProtoError, Result};
 
@@ -139,8 +140,10 @@ impl PeerInfo {
         let end = payload
             .iter()
             .position(|&b| b == 0)
-            .unwrap_or(payload.len());
-        let data = String::from_utf8_lossy(&payload[..end]).into_owned();
+            .ok_or_else(|| ProtoError::Auth("PeerInfo payload is not NUL-terminated".into()))?;
+        let data = std::str::from_utf8(&payload[..end])
+            .map_err(|e| ProtoError::Auth(format!("PeerInfo payload is not valid UTF-8: {e}")))?
+            .to_owned();
         Ok(Self { info_type, data })
     }
 }
@@ -171,17 +174,18 @@ impl Spake2Context {
             Spake2Role::Server => (SPAKE2_SERVER_NAME, SPAKE2_CLIENT_NAME, &SPAKE2_N_BYTES),
         };
 
-        let mut priv_wide = [0u8; 64];
-        rand::thread_rng().fill_bytes(&mut priv_wide);
+        let mut priv_wide = Zeroizing::new([0u8; 64]);
+        rand::thread_rng().fill_bytes(&mut *priv_wide);
         let private_scalar = Scalar::from_bytes_mod_order_wide(&priv_wide);
 
         // BoringSSL multiplies private_key by cofactor 8: P = (8 * s) * B
         let p_point = (ED25519_BASEPOINT_POINT.mul_by_cofactor()) * private_scalar;
 
         // password_hash = SHA512(password)
-        let digest = Sha512::digest(password);
+        let mut digest = Sha512::digest(password);
         let mut password_hash = [0u8; 64];
         password_hash.copy_from_slice(&digest);
+        digest.as_mut_slice().zeroize();
         let w = Scalar::from_bytes_mod_order_wide(&password_hash);
 
         // BoringSSL's `disable_password_scalar_hack == false` adds multiples of subgroup order `l`
@@ -243,7 +247,7 @@ impl Spake2Context {
                 "SPAKE2 peer point yielded identity shared secret".into(),
             ));
         }
-        let dh_shared = dh_point.compress().to_bytes();
+        let dh_shared = Zeroizing::new(dh_point.compress().to_bytes());
 
         let mut sha = Sha512::new();
         match self.role {
@@ -260,30 +264,23 @@ impl Spake2Context {
                 update_len_prefixed(&mut sha, &self.my_msg);
             }
         }
-        update_len_prefixed(&mut sha, &dh_shared);
+        update_len_prefixed(&mut sha, &*dh_shared);
         update_len_prefixed(&mut sha, &self.password_hash);
 
-        let key_digest = sha.finalize();
+        let mut key_digest = sha.finalize();
         let mut key = [0u8; 64];
         key.copy_from_slice(&key_digest);
+        key_digest.as_mut_slice().zeroize();
         Ok(key)
     }
 }
 
 impl Drop for Spake2Context {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.password_hash);
-        self.private_scalar = Scalar::ZERO;
-        self.password_scalar_div8 = Scalar::ZERO;
+        self.password_hash.zeroize();
+        self.private_scalar.zeroize();
+        self.password_scalar_div8.zeroize();
     }
-}
-
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf {
-        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn update_len_prefixed(sha: &mut Sha512, data: &[u8]) {
@@ -296,25 +293,29 @@ pub struct PairingCipher {
     cipher: Aes128Gcm,
     enc_seq: u64,
     dec_seq: u64,
+    poisoned: bool,
 }
 
 impl PairingCipher {
     pub fn from_spake2_key(key_material: &[u8]) -> Result<Self> {
         let hk = Hkdf::<Sha256>::new(None, key_material);
-        let mut okm = [0u8; 16];
-        hk.expand(AES_GCM_HKDF_INFO, &mut okm)
+        let mut okm = Zeroizing::new([0u8; 16]);
+        hk.expand(AES_GCM_HKDF_INFO, &mut *okm)
             .map_err(|e| ProtoError::Auth(format!("HKDF expansion failed: {e}")))?;
-        let key = Key::<Aes128Gcm>::from_slice(&okm);
+        let key = Key::<Aes128Gcm>::from_slice(&*okm);
         let cipher = Aes128Gcm::new(key);
-        zeroize_bytes(&mut okm);
         Ok(Self {
             cipher,
             enc_seq: 0,
             dec_seq: 0,
+            poisoned: false,
         })
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if self.poisoned {
+            return Err(ProtoError::Auth("pairing cipher poisoned after auth error".into()));
+        }
         let next_seq = self
             .enc_seq
             .checked_add(1)
@@ -331,6 +332,9 @@ impl PairingCipher {
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if self.poisoned {
+            return Err(ProtoError::Auth("pairing cipher poisoned after auth error".into()));
+        }
         let next_seq = self
             .dec_seq
             .checked_add(1)
@@ -338,12 +342,17 @@ impl PairingCipher {
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[..8].copy_from_slice(&self.dec_seq.to_le_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let pt = self
-            .cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|_| {
-                ProtoError::Auth("pairing AES-128-GCM authentication failed (wrong PIN?)".into())
-            })?;
+        let pt = match self.cipher.decrypt(nonce, ciphertext) {
+            Ok(pt) => pt,
+            Err(_) => {
+                // Poison the cipher on any authentication error so callers cannot probe the same
+                // nonce with repeated ciphertexts.
+                self.poisoned = true;
+                return Err(ProtoError::Auth(
+                    "pairing AES-128-GCM authentication failed (wrong PIN?)".into(),
+                ));
+            }
+        };
         self.dec_seq = next_seq;
         Ok(pt)
     }
@@ -412,8 +421,8 @@ pub async fn negotiate_pairing_cipher<S: AsyncRead + AsyncWrite + Unpin>(
     write_pairing_packet(stream, PairingPacketType::Spake2Msg, spake.outbound_msg()).await?;
     let peer_spake_msg = read_pairing_packet(stream, PairingPacketType::Spake2Msg).await?;
 
-    let shared_key = spake.finish(&peer_spake_msg)?;
-    PairingCipher::from_spake2_key(&shared_key)
+    let shared_key = Zeroizing::new(spake.finish(&peer_spake_msg)?);
+    PairingCipher::from_spake2_key(&*shared_key)
 }
 
 /// Step 2 (write): encrypt and send our 8192-byte `PeerInfo`.
@@ -450,7 +459,21 @@ pub async fn exchange_pairing_over_tls<S: AsyncRead + AsyncWrite + Unpin>(
 
     // 2. Exchange AES-128-GCM encrypted 8192-byte PeerInfo packets
     send_encrypted_peer_info(stream, &mut cipher, our_info).await?;
-    recv_encrypted_peer_info(stream, &mut cipher).await
+    let peer_info = recv_encrypted_peer_info(stream, &mut cipher).await?;
+
+    // Reject reflected PeerInfo packets: both sides derive the same AES-128-GCM key and seq=0,
+    // so validating the opposite role's expected `PeerInfoType` defeats reflection attacks.
+    let expected_type = match role {
+        Spake2Role::Client => PeerInfoType::AdbDeviceGuid,
+        Spake2Role::Server => PeerInfoType::AdbRsaPubKey,
+    };
+    if peer_info.info_type != expected_type {
+        return Err(ProtoError::Auth(format!(
+            "unexpected PeerInfo type for {role:?}: expected {expected_type:?}, got {:?}",
+            peer_info.info_type
+        )));
+    }
+    Ok(peer_info)
 }
 
 #[cfg(test)]

@@ -71,8 +71,8 @@ impl ServiceHandler {
             }
             other => return format!("reboot: invalid target '{other}'\n"),
         };
-        // SAFETY: sync(2) has no preconditions (AOSP calls it before rebooting).
-        unsafe { libc::sync() };
+        // Offload blocking `sync(2)` off the Tokio worker thread (AOSP calls it before rebooting).
+        let _ = tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await;
         match crate::property::set_property("sys.powerctl", &val).await {
             Ok(()) => String::new(),
             Err(e) => format!("reboot ({val}) failed: {e}\n"),
@@ -139,13 +139,42 @@ impl ServiceHandler {
                 continue;
             }
             let res = tokio::task::spawn_blocking({
-                let (src, mp, fstype) = (src.clone(), mp.clone(), fstype.clone());
+                let (src, mp, fstype, opts) = (src.clone(), mp.clone(), fstype.clone(), opts.clone());
                 move || -> std::io::Result<()> {
+                    // Best-effort clear block-device read-only flag (`BLKROSET = _IO(0x12, 93)` = 0x125d)
+                    // before remounting rw (matches AOSP pre-Q `remount_service.cpp`).
+                    if src.starts_with("/dev/")
+                        && let Ok(c_dev) = std::ffi::CString::new(src.as_str())
+                    {
+                        let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                        if fd >= 0 {
+                            let ro: libc::c_int = 0;
+                            const BLKROSET: libc::c_ulong = 0x125d;
+                            unsafe {
+                                let _ = libc::ioctl(fd, BLKROSET as _, &ro);
+                                libc::close(fd);
+                            }
+                        }
+                    }
+                    // Preserve existing mount flags (except MS_RDONLY) so `nosuid`/`nodev`/`noexec`
+                    // /`noatime`/`relatime` are never silently dropped on remount.
+                    let mut flags: libc::c_ulong = libc::MS_REMOUNT;
+                    for opt in opts.split(',') {
+                        match opt {
+                            "nosuid" => flags |= libc::MS_NOSUID,
+                            "nodev" => flags |= libc::MS_NODEV,
+                            "noexec" => flags |= libc::MS_NOEXEC,
+                            "noatime" => flags |= libc::MS_NOATIME,
+                            "nodiratime" => flags |= libc::MS_NODIRATIME,
+                            "relatime" => flags |= libc::MS_RELATIME,
+                            "sync" => flags |= libc::MS_SYNCHRONOUS,
+                            _ => {}
+                        }
+                    }
                     let c = |s: &str| std::ffi::CString::new(s).map_err(std::io::Error::other);
                     let (src, tgt, fst) = (c(&src)?, c(&mp)?, c(&fstype)?);
-                    // SAFETY: valid NUL-terminated strings; data pointer may be NULL.
                     let rc = unsafe {
-                        libc::mount(src.as_ptr(), tgt.as_ptr(), fst.as_ptr(), libc::MS_REMOUNT, std::ptr::null())
+                        libc::mount(src.as_ptr(), tgt.as_ptr(), fst.as_ptr(), flags, std::ptr::null())
                     };
                     if rc != 0 {
                         return Err(std::io::Error::last_os_error());
@@ -239,6 +268,13 @@ impl ServiceHandler {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setsid();
+                    Ok(())
+                });
+            }
             if let Ok(mut child) = cmd.spawn() {
                 let mut stdin = child.stdin.take();
                 let mut stdout = child.stdout.take();
@@ -318,37 +354,85 @@ impl ServiceHandler {
         stream_w.close().await;
     }
 
-    /// Handle `framebuffer:` (AOSP v2 52-byte `fbinfo` header + RGBA8888 pixels via `screencap` or test frame).
+    /// Handle `framebuffer:` (AOSP v2 56-byte `fbinfo` header + pixels streamed from `screencap`).
     pub async fn handle_framebuffer(stream: DeviceStream) {
-        let (_, stream_w) = stream.split();
+        let (mut stream_r, stream_w) = stream.split();
 
-        // Try real Android `/system/bin/screencap`. Raw output is `width, height, format`
-        // (12 bytes, legacy) or `width, height, format, dataspace` (16 bytes, Android 10+).
+        // Stream `/system/bin/screencap` incrementally (avoids 33+ MiB RAM spike, cancels on peer
+        // CLSE, validates format/dataspace, and handles legacy 12B vs Android 10+ 16B headers).
         if std::path::Path::new("/system/bin/screencap").exists()
-            && let Ok(out) = tokio::process::Command::new("/system/bin/screencap")
+            && let Ok(mut child) = tokio::process::Command::new("/system/bin/screencap")
                 .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
-                .output()
-                .await
-            && out.stdout.len() >= 12
+                .spawn()
         {
-            let width = u32::from_le_bytes(out.stdout[0..4].try_into().unwrap());
-            let height = u32::from_le_bytes(out.stdout[4..8].try_into().unwrap());
-            let pixel_bytes = u64::from(width) * u64::from(height) * 4;
-            let header_len = if out.stdout.len() as u64 == 12 + pixel_bytes {
-                12
-            } else {
-                16.min(out.stdout.len())
-            };
-            let pixels = &out.stdout[header_len..];
-            let hdr = encode_fb_v2_header(width, height, pixels.len() as u32);
-            let _ = stream_w.send(Bytes::copy_from_slice(&hdr)).await;
-            for chunk in pixels.chunks(64 * 1024) {
-                if stream_w.send(Bytes::copy_from_slice(chunk)).await.is_err() {
-                    break;
+            let mut stdout = child.stdout.take();
+            if let Some(ref mut out) = stdout {
+                let mut hdr_buf = [0u8; 16];
+                let mut filled = 0usize;
+                let mut peer_closed = false;
+                while filled < 16 {
+                    tokio::select! {
+                        r = out.read(&mut hdr_buf[filled..]) => match r {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => filled += n,
+                        },
+                        msg = stream_r.recv() => {
+                            if msg.is_none() {
+                                peer_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !peer_closed && filled >= 12 {
+                    let width = u32::from_le_bytes(hdr_buf[0..4].try_into().unwrap());
+                    let height = u32::from_le_bytes(hdr_buf[4..8].try_into().unwrap());
+                    let format = u32::from_le_bytes(hdr_buf[8..12].try_into().unwrap());
+                    let (bpp, color_space) = if filled == 16 {
+                        let ds = u32::from_le_bytes(hdr_buf[12..16].try_into().unwrap());
+                        (fb_format_bpp(format), fb_dataspace_to_colorspace(ds))
+                    } else {
+                        (fb_format_bpp(format), 0u32)
+                    };
+                    let bytes_per_pixel = (bpp / 8).max(2);
+                    let total_pixels = width
+                        .saturating_mul(height)
+                        .saturating_mul(bytes_per_pixel);
+                    let fb_hdr = encode_fb_v2_header_fmt(width, height, total_pixels, format, color_space);
+                    if stream_w.send(Bytes::copy_from_slice(&fb_hdr)).await.is_ok() {
+                        // Legacy Android < 10 emits a 12-byte header (bytes 12..16 are pixels);
+                        // Android 10+ emits a 16-byte header (`width, height, format, dataspace`).
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            tokio::select! {
+                                r = out.read(&mut buf) => match r {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if stream_w.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                            peer_closed = true;
+                                            break;
+                                        }
+                                    }
+                                },
+                                msg = stream_r.recv() => {
+                                    if msg.is_none() {
+                                        peer_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if peer_closed {
+                    let _ = child.start_kill();
                 }
             }
+            drop(stdout);
+            let _ = child.wait().await;
             stream_w.close().await;
             return;
         }
@@ -468,15 +552,11 @@ impl ServiceHandler {
                                 .try_into()
                                 .unwrap();
                         if let Ok((id, len)) = decode_shell_header(hdr_slice) {
-                            if (len as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
-                                inbound_buf.drain(..1);
-                                continue;
-                            }
                             let Some(data_end) =
                                 adb_proto::SHELL_HEADER_SIZE.checked_add(len as usize)
                             else {
-                                inbound_buf.drain(..1);
-                                continue;
+                                peer_closed = false;
+                                break 'input;
                             };
                             if inbound_buf.len() >= data_end {
                                 let sub_data =
@@ -496,12 +576,14 @@ impl ServiceHandler {
                                         }
                                     }
                                     ShellPacketId::CloseStdin => {
-                                        // AOSP: on a PTY, closing stdin is signalled by writing the
-                                        // terminal's VEOF character (keeps the master open so output drains).
-                                        let eof = pty_in.veof_char();
-                                        if pty_in.write_all(&[eof]).await.is_err() {
-                                            peer_closed = false;
-                                            break 'input;
+                                        // Only inject VEOF when the PTY is in canonical (ICANON)
+                                        // mode; in raw mode (e.g. editors) ^D is a normal keystroke.
+                                        if pty_in.is_canonical() {
+                                            let eof = pty_in.veof_char();
+                                            if pty_in.write_all(&[eof]).await.is_err() {
+                                                peer_closed = false;
+                                                break 'input;
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -511,7 +593,9 @@ impl ServiceHandler {
                                 break;
                             }
                         } else {
-                            inbound_buf.drain(..1);
+                            // Reject corrupt shell_v2 framing immediately (avoid O(N^2) drain(..1)).
+                            peer_closed = false;
+                            break 'input;
                         }
                     }
                 } else if pty_in.write_all(&chunk).await.is_err() {
@@ -568,11 +652,20 @@ impl ServiceHandler {
             out_task.abort();
         }
 
-        let status = child
-            .wait()
-            .await
-            .map(|s| exit_status_code(&s))
-            .unwrap_or(1) as u8;
+        // Race `child.wait()` against `peer_closed_rx` so a backgrounded child that closed the
+        // slave PTY but stayed alive can still be terminated when the host sends CLSE.
+        let status = if aborted_by_peer {
+            1u8
+        } else {
+            tokio::select! {
+                w = child.wait() => w.map(|s| exit_status_code(&s)).unwrap_or(1) as u8,
+                _ = &mut peer_closed_rx => {
+                    aborted_by_peer = true;
+                    crate::pty::terminate_child_tree(&mut child, child_pid).await;
+                    1u8
+                }
+            }
+        };
         if !aborted_by_peer && is_v2 {
             let mut payload = Vec::with_capacity(6);
             payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
@@ -605,15 +698,15 @@ impl ServiceHandler {
         if let Some(t) = term {
             command.env("TERM", t);
         }
-        // AOSP `shell_service.cpp`: without the shell protocol (`exec:` / v1 `shell:`) there is
-        // only one socket, so the child's stderr is the same fd as stdout
-        // (`dup2(child_stdinout_sfd, STDERR_FILENO)`).
-        let _ = is_exec;
-        let merge_stderr = !is_v2;
-        let stderr_cfg = if merge_stderr {
-            std::process::Stdio::null()
-        } else {
+        // AOSP `shell_service.cpp`:
+        // - v1 `shell:` merges stderr into stdout (`dup2(1, 2)`).
+        // - `exec:` sends stderr to `/dev/null` (so binary `adb exec-out` streams stay uncorrupted!).
+        // - v2 `shell,v2:` pipes stderr separately into `ShellPacketId::Stderr` frames.
+        let merge_stderr = !is_v2 && !is_exec;
+        let stderr_cfg = if is_v2 {
             std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
         };
         command
             .stdin(std::process::Stdio::piped())
@@ -663,7 +756,8 @@ impl ServiceHandler {
         // 1. Inbound stdin pump (Host WRTE -> Child stdin)
         let in_task = tokio::spawn(async move {
             let mut peer_clse = true;
-            if let Some(mut w) = stdin.take() {
+            let mut w = stdin.take();
+            if w.is_some() {
                 let mut inbound_buf = Vec::new();
                 'recv_loop: while let Some(chunk) = stream_r.recv().await {
                     if is_v2 {
@@ -674,29 +768,30 @@ impl ServiceHandler {
                                     .try_into()
                                     .unwrap();
                             if let Ok((id, len)) = decode_shell_header(hdr_slice) {
-                                if (len as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
-                                    inbound_buf.drain(..1);
-                                    continue;
-                                }
                                 let Some(data_end) =
                                     adb_proto::SHELL_HEADER_SIZE.checked_add(len as usize)
                                 else {
-                                    inbound_buf.drain(..1);
-                                    continue;
+                                    peer_clse = false;
+                                    break 'recv_loop;
                                 };
                                 if inbound_buf.len() >= data_end {
                                     let sub_data =
                                         &inbound_buf[adb_proto::SHELL_HEADER_SIZE..data_end];
                                     match id {
                                         ShellPacketId::Stdin => {
-                                            if w.write_all(sub_data).await.is_err() {
+                                            if let Some(ref mut writer) = w
+                                                && (writer.write_all(sub_data).await.is_err()
+                                                    || writer.flush().await.is_err())
+                                            {
+                                                w = None;
                                                 peer_clse = false;
                                                 break 'recv_loop;
                                             }
-                                            let _ = w.flush().await;
                                         }
                                         ShellPacketId::CloseStdin => {
-                                            let _ = w.shutdown().await;
+                                            // Drop `ChildStdin` to actually close the Unix pipe
+                                            // write fd (`shutdown()` is a no-op on pipes).
+                                            drop(w.take());
                                             peer_clse = false;
                                             break 'recv_loop;
                                         }
@@ -707,15 +802,20 @@ impl ServiceHandler {
                                     break;
                                 }
                             } else {
-                                inbound_buf.drain(..1);
+                                // Stop immediately on corrupt shell_v2 framing (no O(N^2) scan).
+                                peer_clse = false;
+                                break 'recv_loop;
                             }
                         }
-                    } else if w.write_all(&chunk).await.is_err() {
+                    } else if let Some(ref mut writer) = w
+                        && writer.write_all(&chunk).await.is_err()
+                    {
+                        w = None;
                         peer_clse = false;
                         break;
                     }
                 }
-                let _ = w.shutdown().await;
+                drop(w.take());
             }
             if peer_clse {
                 // Keep monitoring until `stream_r` hits None if we didn't already.
@@ -812,11 +912,20 @@ impl ServiceHandler {
             err_task.abort();
         }
 
-        let status = child
-            .wait()
-            .await
-            .map(|s| exit_status_code(&s))
-            .unwrap_or(1) as u8;
+        // Race `child.wait()` against `peer_closed_rx` so children that closed stdout/stderr
+        // but kept running don't hang forever if the host closes the stream.
+        let status = if aborted_by_peer {
+            1u8
+        } else {
+            tokio::select! {
+                w = child.wait() => w.map(|s| exit_status_code(&s)).unwrap_or(1) as u8,
+                _ = &mut peer_closed_rx => {
+                    aborted_by_peer = true;
+                    crate::pty::terminate_child_tree(&mut child, child_pid).await;
+                    1u8
+                }
+            }
+        };
         if !aborted_by_peer && is_v2 {
             let mut payload = Vec::with_capacity(6);
             payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
@@ -838,7 +947,13 @@ impl ServiceHandler {
         reverse_map: &ReverseMap,
         pending_opens: &PendingHostOpens,
     ) -> Vec<u8> {
+        const MAX_REVERSE_LISTENERS: usize = 64;
+        // Serialize reverse bind/replace operations so concurrent `reverse:forward:` calls for
+        // the same listener address cannot race across `bind()`.
+        static REVERSE_OP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         if let Some(rest) = dest.strip_prefix("reverse:forward:") {
+            let _op_guard = REVERSE_OP_LOCK.lock().await;
             let (norebind, pair) = if let Some(p) = rest.strip_prefix("norebind:") {
                 (true, p)
             } else {
@@ -848,11 +963,14 @@ impl ServiceHandler {
                 return smartsocket_fail("bad spec");
             };
 
-            if remote_raw != "tcp:0"
-                && norebind
-                && reverse_map.lock().await.contains_key(remote_raw)
             {
-                return smartsocket_fail("cannot rebind existing socket");
+                let map = reverse_map.lock().await;
+                if remote_raw != "tcp:0" && norebind && map.contains_key(remote_raw) {
+                    return smartsocket_fail("cannot rebind existing socket");
+                }
+                if !map.contains_key(remote_raw) && map.len() >= MAX_REVERSE_LISTENERS {
+                    return smartsocket_fail("too many active reverse listeners");
+                }
             }
 
             // Rebinding: abort the old listener AND wait for it to fully drop (releasing the port /
@@ -892,9 +1010,24 @@ impl ServiceHandler {
                             continue;
                         }
                     };
-                    let local_id = next_id.fetch_add(1, Ordering::Relaxed);
-                    let (rep_tx, rep_rx) = oneshot::channel();
-                    pending_opens.lock().await.insert(local_id, rep_tx);
+                    // Allocate a non-zero `local_id` avoiding collisions with active streams or
+                    // in-flight `pending_opens`.
+                    let (local_id, rep_rx) = {
+                        let streams_guard = ctx.streams.lock().await;
+                        let mut popens = pending_opens.lock().await;
+                        let id = loop {
+                            let cand = next_id.fetch_add(1, Ordering::Relaxed);
+                            if cand != 0
+                                && !streams_guard.contains_key(&cand)
+                                && !popens.contains_key(&cand)
+                            {
+                                break cand;
+                            }
+                        };
+                        let (rep_tx, rep_rx) = oneshot::channel();
+                        popens.insert(id, rep_tx);
+                        (id, rep_rx)
+                    };
 
                     let init_ack = if ctx.delayed_ack {
                         DEVICE_DELAYED_ACK_WINDOW
@@ -909,22 +1042,44 @@ impl ServiceHandler {
                     ));
 
                     // Each accepted connection waits for the host's OKAY in its own task (no
-                    // head-of-line blocking of other reverse clients) with a bounded timeout and
-                    // guaranteed `pending_opens` cleanup.
+                    // head-of-line blocking of other reverse clients) with race-free cleanup.
                     let ctx2 = ctx.clone();
                     let popens = pending_opens.clone();
                     tokio::spawn(async move {
-                        let reply = tokio::time::timeout(Duration::from_secs(10), rep_rx).await;
-                        popens.lock().await.remove(&local_id);
-                        let Ok(Ok(Ok(OpenedHostStream {
+                        let mut rep_rx = rep_rx;
+                        let reply = tokio::time::timeout(Duration::from_secs(10), &mut rep_rx).await;
+                        let opened = match reply {
+                            Ok(Ok(Ok(o))) => Some(o),
+                            Ok(Ok(Err(()))) | Ok(Err(_)) => None,
+                            Err(_) => {
+                                // Timed out: check whether the reader loop already popped our
+                                // `pending_opens` entry and registered `ctx.streams` just now.
+                                let still_pending = popens.lock().await.remove(&local_id).is_some();
+                                if still_pending {
+                                    ctx2.scheduler.push_control(Packet::clse(local_id, 0));
+                                } else if let Ok(Ok(o)) = rep_rx.try_recv() {
+                                    // Reader already registered `local_id` with `o.peer_id`: clean up!
+                                    if let Some(e) = ctx2.streams.lock().await.remove(&local_id) {
+                                        e.send_window.mark_closed();
+                                    }
+                                    ctx2.scheduler.remove_stream(local_id);
+                                    ctx2.scheduler.push_control(Packet::clse(local_id, o.peer_id));
+                                } else {
+                                    if let Some(e) = ctx2.streams.lock().await.remove(&local_id) {
+                                        e.send_window.mark_closed();
+                                    }
+                                    ctx2.scheduler.remove_stream(local_id);
+                                }
+                                None
+                            }
+                        };
+                        let Some(OpenedHostStream {
                             peer_id,
                             data_rx,
                             send_window,
                             in_flight,
-                        }))) = reply
+                        }) = opened
                         else {
-                            // Timed out: tell the host to drop the half-open stream.
-                            ctx2.scheduler.push_control(Packet::clse(local_id, 0));
                             return;
                         };
                         let stream = DeviceStream::new(
@@ -946,10 +1101,13 @@ impl ServiceHandler {
                 .insert(bound_remote, (local_target, task));
             if let Some((_, old_task)) = replaced {
                 old_task.abort();
+                let _ = old_task.await;
             }
 
             let mut out = b"OKAY".to_vec();
-            if let Some(bound_port) = ephemeral_port {
+            if remote_raw == "tcp:0"
+                && let Some(bound_port) = ephemeral_port
+            {
                 let pstr = bound_port.to_string();
                 out.extend_from_slice(format!("{:04x}{pstr}", pstr.len()).as_bytes());
             }
@@ -1046,13 +1204,11 @@ where
     // Outbound from IO Reader -> Host (flow-controlled via DeviceStream!)
     let read_w = stream_w.clone_writer();
     let mut read_task = tokio::spawn(async move {
-        // Without `delayed_ack` only one WRTE per stream is in flight, so throughput is
-        // (payload per WRTE) / RTT: fill WRTEs up to the negotiated max payload with whatever the
-        // service has already produced (never waiting for more), like AOSP's local socket which
-        // reads up to `max_payload` per event. One read per WRTE capped this at ~64-128 KiB and
-        // made `adb pull` over a high-latency link ~4x slower than stock adbd.
-        let cap = read_w.max_payload().clamp(4096, PUMP_MAX_READ);
-        let mut buf = vec![0u8; cap];
+        // Start with a modest 32 KiB slab (avoiding 1 MiB upfront per idle forwarded socket) and
+        // grow dynamically up to `max_payload` whenever back-to-back reads fill the buffer.
+        const INITIAL_PUMP_BUF: usize = 32 * 1024;
+        let max_cap = read_w.max_payload().clamp(4096, PUMP_MAX_READ);
+        let mut buf = vec![0u8; INITIAL_PUMP_BUF.min(max_cap)];
         loop {
             let mut n = match io_r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -1072,12 +1228,20 @@ where
             if read_w.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() || eof {
                 break;
             }
+            if n == buf.len() && buf.len() < max_cap {
+                let next_len = (buf.len() * 2).min(max_cap);
+                buf.resize(next_len, 0);
+            }
         }
     });
 
     tokio::select! {
         _ = &mut read_task => {
-            write_task.abort();
+            // Allow in-flight host->device bytes to flush briefly on one-sided half-close before
+            // tearing down `write_task`.
+            if tokio::time::timeout(Duration::from_millis(200), &mut write_task).await.is_err() {
+                write_task.abort();
+            }
         }
         _ = &mut write_task => {
             if tokio::time::timeout(Duration::from_millis(500), &mut read_task).await.is_err() {
@@ -1089,19 +1253,62 @@ where
     stream_w.close().await;
 }
 
+/// Map Android `PixelFormat` to bits-per-pixel (`framebuffer_service.cpp`).
+fn fb_format_bpp(format: u32) -> u32 {
+    match format {
+        1 | 2 | 5 => 32, // RGBA_8888, RGBX_8888, BGRA_8888
+        3 => 24,         // RGB_888
+        4 => 16,         // RGB_565
+        _ => 32,
+    }
+}
+
+/// Map Android HAL `Dataspace` to AOSP framebuffer v2 `color_space`.
+fn fb_dataspace_to_colorspace(dataspace: u32) -> u32 {
+    // HAL_DATASPACE_STANDARD_DCI_P3 = 10 << 16, SRGB = 1 << 16 (or v0 SRGB = 142671872).
+    if dataspace == 143_261_696 || ((dataspace >> 16) & 0x3f) == 10 {
+        2 // Display P3
+    } else if dataspace != 0 {
+        1 // sRGB
+    } else {
+        0 // unknown
+    }
+}
+
 /// Encode AOSP framebuffer v2 56-byte header (14 little-endian `u32` fields per `framebuffer_service.cpp`).
 fn encode_fb_v2_header(width: u32, height: u32, size: u32) -> [u8; 56] {
+    encode_fb_v2_header_fmt(width, height, size, 1, 0)
+}
+
+fn encode_fb_v2_header_fmt(
+    width: u32,
+    height: u32,
+    size: u32,
+    format: u32,
+    color_space: u32,
+) -> [u8; 56] {
+    let (bpp, r_off, r_len, g_off, g_len, b_off, b_len, a_off, a_len) = match format {
+        2 => (32, 0, 8, 8, 8, 16, 8, 24, 0),  // RGBX_8888
+        3 => (24, 0, 8, 8, 8, 16, 8, 0, 0),   // RGB_888
+        4 => (16, 11, 5, 5, 6, 0, 5, 0, 0),   // RGB_565
+        5 => (32, 16, 8, 8, 8, 0, 8, 24, 8),  // BGRA_8888
+        _ => (32, 0, 8, 8, 8, 16, 8, 24, 8),  // RGBA_8888
+    };
     let fields: [u32; 14] = [
-        2,      // version = 2
-        32,     // bpp = 32 (RGBA_8888)
-        0,      // color_space = 0 (unknown / sRGB)
-        size,   // size in bytes
-        width,  // width
-        height, // height
-        0, 8,   // red_offset, red_length
-        16, 8,  // blue_offset, blue_length
-        8, 8,   // green_offset, green_length
-        24, 8,  // alpha_offset, alpha_length
+        2, // version = 2
+        bpp,
+        color_space,
+        size,
+        width,
+        height,
+        r_off,
+        r_len,
+        b_off,
+        b_len,
+        g_off,
+        g_len,
+        a_off,
+        a_len,
     ];
     let mut out = [0u8; 56];
     for (i, v) in fields.iter().enumerate() {

@@ -20,22 +20,56 @@ pub fn from_tcp_stream(stream: TcpStream) -> (TcpReader, TcpWriter) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
         let enable: libc::c_int = 1;
         unsafe {
             libc::setsockopt(
-                stream.as_raw_fd(),
+                fd,
                 libc::SOL_SOCKET,
                 libc::SO_KEEPALIVE,
                 (&enable as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
+            // Match AOSP TCP keepalive tuning (1s idle, 1s interval, 10 probes) so dead Wi-Fi
+            // transports drop in ~11s instead of Linux's 2-hour default.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let idle: libc::c_int = 1;
+                let intvl: libc::c_int = 1;
+                let cnt: libc::c_int = 10;
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
         }
     }
     let (read_half, write_half) = stream.into_split();
     (
         TcpReader {
             reader: read_half,
-            max_payload: adb_proto::MAX_PAYLOAD_LIMIT,
+            max_payload: adb_proto::MAX_PAYLOAD as usize,
+            raw_hdr: [0u8; HEADER_SIZE],
+            hdr_filled: 0,
+            pending_header: None,
+            payload_buf: BytesMut::new(),
         },
         TcpWriter { writer: write_half },
     )
@@ -52,6 +86,10 @@ pub fn reunite_tcp(
 pub struct TcpReader {
     reader: OwnedReadHalf,
     max_payload: usize,
+    raw_hdr: [u8; HEADER_SIZE],
+    hdr_filled: usize,
+    pending_header: Option<PacketHeader>,
+    payload_buf: BytesMut,
 }
 
 impl TcpReader {
@@ -63,38 +101,58 @@ impl TcpReader {
         self.max_payload = max_payload.min(adb_proto::MAX_PAYLOAD_LIMIT);
     }
 
+    /// Cancel-safe packet read: partial header/payload progress is persisted in `self`, so
+    /// dropping this future under `tokio::select!` or `timeout()` never loses bytes or
+    /// desynchronizes ADB framing.
     pub async fn read_packet(&mut self) -> Result<Packet> {
-        let mut raw_hdr = [0u8; HEADER_SIZE];
-        self.reader.read_exact(&mut raw_hdr).await?;
-        let header = PacketHeader::decode(&raw_hdr)?;
-        let len = header.data_length as usize;
-        if len > self.max_payload {
-            return Err(adb_proto::ProtoError::PayloadTooLarge {
-                len,
-                max: self.max_payload,
+        let header = match self.pending_header {
+            Some(h) => h,
+            None => {
+                while self.hdr_filled < HEADER_SIZE {
+                    let n = self.reader.read(&mut self.raw_hdr[self.hdr_filled..]).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "EOF while reading ADB TCP packet header",
+                        )
+                        .into());
+                    }
+                    self.hdr_filled += n;
+                }
+                self.hdr_filled = 0;
+                let header = PacketHeader::decode(&self.raw_hdr)?;
+                let len = header.data_length as usize;
+                if len > self.max_payload {
+                    return Err(adb_proto::ProtoError::PayloadTooLarge {
+                        len,
+                        max: self.max_payload,
+                    }
+                    .into());
+                }
+                if len == 0 {
+                    return Ok(Packet {
+                        header,
+                        payload: bytes::Bytes::new(),
+                    });
+                }
+                const INITIAL_CAP: usize = 64 * 1024;
+                self.payload_buf = BytesMut::with_capacity(len.min(INITIAL_CAP));
+                self.pending_header = Some(header);
+                header
             }
-            .into());
-        }
-        if len == 0 {
-            return Ok(Packet {
-                header,
-                payload: bytes::Bytes::new(),
-            });
-        }
-        // Read incrementally starting at 64 KiB and doubling only as bytes actually arrive:
-        // a malicious 24B header claiming 1-4 MiB only allocates 64 KiB up front, while legit
-        // 1 MiB packets grow in O(log N) reallocations (64K -> 128K -> 256K -> 512K -> 1M).
+        };
+
+        let len = header.data_length as usize;
         const INITIAL_CAP: usize = 64 * 1024;
-        let mut buf = BytesMut::with_capacity(len.min(INITIAL_CAP));
-        while buf.len() < len {
-            let remaining = len - buf.len();
-            if buf.capacity() == buf.len() {
-                let grow = buf.capacity().max(INITIAL_CAP).min(remaining);
-                buf.reserve(grow);
+        while self.payload_buf.len() < len {
+            let remaining = len - self.payload_buf.len();
+            if self.payload_buf.capacity() == self.payload_buf.len() {
+                let grow = self.payload_buf.capacity().max(INITIAL_CAP).min(remaining);
+                self.payload_buf.reserve(grow);
             }
             let n = (&mut self.reader)
                 .take(remaining as u64)
-                .read_buf(&mut buf)
+                .read_buf(&mut self.payload_buf)
                 .await?;
             if n == 0 {
                 return Err(std::io::Error::new(
@@ -104,10 +162,9 @@ impl TcpReader {
                 .into());
             }
         }
-        Ok(Packet {
-            header,
-            payload: buf.freeze(),
-        })
+        self.pending_header = None;
+        let payload = std::mem::take(&mut self.payload_buf).freeze();
+        Ok(Packet { header, payload })
     }
 }
 
@@ -167,6 +224,11 @@ impl TcpWriter {
 
     pub async fn flush(&mut self) -> Result<()> {
         self.writer.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.writer.shutdown().await?;
         Ok(())
     }
 }

@@ -98,6 +98,18 @@ impl PtyMaster {
         }
     }
 
+    /// Whether the PTY line discipline is currently in canonical (`ICANON`) mode.
+    pub fn is_canonical(&self) -> bool {
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let rc = unsafe { libc::tcgetattr(self.master.as_raw_fd(), tio.as_mut_ptr()) };
+        if rc == 0 {
+            let tio = unsafe { tio.assume_init() };
+            (tio.c_lflag & libc::ICANON) != 0
+        } else {
+            true
+        }
+    }
+
     /// The terminal's `VEOF` control character (default `^D`).
     pub fn veof_char(&self) -> u8 {
         let mut tio = std::mem::MaybeUninit::<libc::termios>::uninit();
@@ -113,11 +125,11 @@ impl PtyMaster {
         0x04
     }
 
-    /// Async non-blocking read from the PTY master.
+    /// Async non-blocking read from the PTY master (retrying `EINTR`).
     pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.master.readable().await?;
-            match guard.try_io(|inner| {
+            match guard.try_io(|inner| loop {
                 let n = unsafe {
                     libc::read(
                         inner.as_raw_fd(),
@@ -127,13 +139,16 @@ impl PtyMaster {
                 };
                 if n < 0 {
                     let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     // On Linux, reading PTY master after slave closes returns EIO (treat as EOF).
                     if err.raw_os_error() == Some(libc::EIO) {
                         return Ok(0);
                     }
-                    Err(err)
+                    return Err(err);
                 } else {
-                    Ok(n as usize)
+                    return Ok(n as usize);
                 }
             }) {
                 Ok(res) => return res,
@@ -142,11 +157,11 @@ impl PtyMaster {
         }
     }
 
-    /// Async non-blocking write_all to the PTY master.
+    /// Async non-blocking write_all to the PTY master (retrying `EINTR`).
     pub async fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
             let mut guard = self.master.writable().await?;
-            match guard.try_io(|inner| {
+            match guard.try_io(|inner| loop {
                 let n = unsafe {
                     libc::write(
                         inner.as_raw_fd(),
@@ -155,9 +170,13 @@ impl PtyMaster {
                     )
                 };
                 if n < 0 {
-                    Err(io::Error::last_os_error())
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 } else {
-                    Ok(n as usize)
+                    return Ok(n as usize);
                 }
             }) {
                 Ok(Ok(0)) => {
@@ -283,7 +302,11 @@ pub fn spawn_pty_shell(
             {
                 return Err(io::Error::last_os_error());
             }
-            if slave_raw > 2 {
+            // If `slave_raw` was already 0, 1, or 2, `dup2(fd, fd)` is a no-op and preserves
+            // `FD_CLOEXEC`; explicitly clear it on stdin/stdout/stderr before exec!
+            if slave_raw <= 2 {
+                let _ = libc::fcntl(slave_raw, libc::F_SETFD, 0);
+            } else {
                 libc::close(slave_raw);
             }
             Ok(())
@@ -322,12 +345,16 @@ pub async fn terminate_child_tree(child: &mut tokio::process::Child, pid: Option
     if let Some(pid) = pid {
         signal_process_group(pid, libc::SIGHUP);
     }
-    let exited = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await.is_ok();
-    if let Some(pid) = pid {
-        // Background jobs left in the group are killed even when the leader exited.
-        signal_process_group(pid, libc::SIGKILL);
-    }
+    let exited = matches!(
+        tokio::time::timeout(TERMINATE_GRACE, child.wait()).await,
+        Ok(Ok(_))
+    );
     if !exited {
+        // Send SIGKILL to the process group ONLY while `child` has not been reaped yet (avoiding
+        // any PID-reuse hazard against an unrelated newly spawned process).
+        if let Some(pid) = pid {
+            signal_process_group(pid, libc::SIGKILL);
+        }
         let _ = child.kill().await;
     }
 }

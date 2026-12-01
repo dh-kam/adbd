@@ -69,22 +69,41 @@ impl AbbProcess {
         Ok(())
     }
 
-    /// Send one service request and receive its socket (AOSP `AbbProcess::sendCommand`).
-    pub(crate) fn send_command(&mut self, command: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    fn reap_if_exited(&mut self) {
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.child = None;
+            self.sock = None;
+        }
+    }
+
+    /// Outcome of sending one command to `/system/bin/abb`: distinguishes pre-dispatch failures
+    /// (safe to fall back to `/system/bin/cmd`) from post-dispatch failures (command already sent
+    /// to `abb`, so retrying/falling back could double-execute non-idempotent binder commands).
+    pub(crate) fn send_command_checked(
+        &mut self,
+        command: &str,
+    ) -> Result<std::os::fd::OwnedFd, (std::io::Error, bool)> {
         use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         if command.len() > 0xffff {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "abb command exceeds 65535 bytes",
+            return Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "abb command exceeds 65535 bytes",
+                ),
+                false,
             ));
         }
         let mut msg = format!("{:04x}", command.len()).into_bytes();
         msg.extend_from_slice(command.as_bytes());
 
+        self.reap_if_exited();
+
         let mut last_err: Option<std::io::Error> = None;
-        for _ in 0..ABB_RETRIES {
-            if self.sock.is_none() {
+        for attempt in 0..ABB_RETRIES {
+            let freshly_started = if self.sock.is_none() {
                 let Some(path) = self.spawn_path.clone() else {
                     break;
                 };
@@ -92,25 +111,55 @@ impl AbbProcess {
                     last_err = Some(e);
                     break;
                 }
-            }
+                true
+            } else {
+                false
+            };
             let Some(sock) = self.sock.as_mut() else {
                 break;
             };
             if let Err(e) = sock.write_all(&msg) {
                 last_err = Some(e);
                 self.reset();
-                continue;
+                // Only retry when an older persistent `abb` socket was already dead before dispatch.
+                if !freshly_started && attempt + 1 < ABB_RETRIES {
+                    continue;
+                }
+                break;
             }
             match crate::jdwp::recv_fd_via_scm_rights(sock.as_raw_fd()) {
                 // SAFETY: the kernel installed a fresh descriptor that we now own exclusively.
                 Ok(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
                 Err(e) => {
-                    last_err = Some(e);
+                    // Only retry if the old persistent `abb` had died before reading our write
+                    // (UnexpectedEof / BrokenPipe / ConnectionReset on a reused socket); never
+                    // retry after timeout or on a freshly spawned process (avoids double-exec!).
+                    let safe_pre_exec_retry = !freshly_started
+                        && attempt + 1 < ABB_RETRIES
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                        );
                     self.reset();
+                    if safe_pre_exec_retry {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err((e, true));
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("abb is unavailable")))
+        Err((
+            last_err.unwrap_or_else(|| std::io::Error::other("abb is unavailable")),
+            false,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_command(&mut self, command: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+        self.send_command_checked(command).map_err(|(e, _)| e)
     }
 }
 
@@ -120,14 +169,30 @@ impl Drop for AbbProcess {
     }
 }
 
-static ABB_PROCESS: std::sync::Mutex<Option<AbbProcess>> = std::sync::Mutex::new(None);
+/// Async mutex serializing `/system/bin/abb` IPC requests without pinning Tokio's blocking pool.
+static ABB_PROCESS: Mutex<Option<AbbProcess>> = Mutex::const_new(None);
 
-/// Blocking: route `command` through the process-wide shared `abb` helper.
-fn abb_send_command(command: &str) -> std::io::Result<std::os::fd::OwnedFd> {
-    let mut guard = ABB_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(|| AbbProcess::new(std::path::PathBuf::from(ABB_DAEMON_PATH)))
-        .send_command(command)
+/// Async: route `command` through the process-wide shared `abb` helper.
+async fn abb_send_command(
+    command: String,
+) -> Result<std::os::fd::OwnedFd, (std::io::Error, bool)> {
+    let mut guard = ABB_PROCESS.lock().await;
+    let mut proc = guard
+        .take()
+        .unwrap_or_else(|| AbbProcess::new(std::path::PathBuf::from(ABB_DAEMON_PATH)));
+    let (proc, res) = match tokio::task::spawn_blocking(move || {
+        let r = proc.send_command_checked(&command);
+        (proc, r)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Err((std::io::Error::other(format!("abb task join error: {e}")), false));
+        }
+    };
+    *guard = Some(proc);
+    res
 }
 
 /// Bridge the service socket returned by `abb` to the ADB stream (bytes pass through unchanged).
@@ -190,14 +255,36 @@ pub async fn handle_abb_service(service_req: &str, is_v2: bool, stream: DeviceSt
     if std::path::Path::new(ABB_DAEMON_PATH).exists()
         && (service_req.starts_with("abb:") || service_req.starts_with("abb_exec:"))
     {
-        let command = service_req.to_string();
-        match tokio::task::spawn_blocking(move || abb_send_command(&command)).await {
-            Ok(Ok(fd)) => {
+        match abb_send_command(service_req.to_string()).await {
+            Ok(fd) => {
                 pump_abb_service_fd(fd, stream).await;
                 return;
             }
-            Ok(Err(e)) => debug!("abb daemon unavailable ({e}); falling back to /system/bin/cmd"),
-            Err(e) => debug!("abb daemon task failed ({e}); falling back to /system/bin/cmd"),
+            Err((e, true)) => {
+                // Do NOT fall back to `/system/bin/cmd` once `abb` may have already started
+                // executing a non-idempotent binder command.
+                debug!("abb request failed after dispatch ({e}); not retrying via /system/bin/cmd");
+                let (_, stream_w) = stream.split();
+                let err_msg = format!("abb failed: {e}\n");
+                if is_v2 {
+                    let mut pkt = Vec::with_capacity(err_msg.len() + 11);
+                    pkt.extend_from_slice(&encode_shell_header(
+                        ShellPacketId::Stderr,
+                        err_msg.len() as u32,
+                    ));
+                    pkt.extend_from_slice(err_msg.as_bytes());
+                    pkt.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
+                    pkt.push(1);
+                    let _ = stream_w.send(Bytes::from(pkt)).await;
+                } else {
+                    let _ = stream_w.send(Bytes::from(err_msg)).await;
+                }
+                stream_w.close().await;
+                return;
+            }
+            Err((e, false)) => {
+                debug!("abb daemon unavailable before dispatch ({e}); falling back to /system/bin/cmd");
+            }
         }
     }
 
@@ -354,13 +441,20 @@ pub async fn handle_abb_service(service_req: &str, is_v2: bool, stream: DeviceSt
 
 async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: DeviceStream) {
     let (mut stream_r, stream_w) = stream.split();
-    let child_res = tokio::process::Command::new(bin)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let child_res = cmd.spawn();
 
     let mut child = match child_res {
         Ok(c) => c,
@@ -391,36 +485,43 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
     let (peer_closed_tx, mut peer_closed_rx) = tokio::sync::oneshot::channel::<()>();
 
     let in_task = tokio::spawn(async move {
-        if let Some(mut w) = stdin.take() {
+        let mut w = stdin.take();
+        let mut peer_clse = true;
+        if w.is_some() {
             let mut inbound_buf = Vec::new();
-            while let Some(chunk) = stream_r.recv().await {
+            'recv_loop: while let Some(chunk) = stream_r.recv().await {
                 if is_v2 {
                     inbound_buf.extend_from_slice(&chunk);
                     while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
                         let hdr: &[u8; 5] = inbound_buf[..5].try_into().unwrap();
                         if let Ok((id, len)) = adb_proto::decode_shell_header(hdr) {
-                            if (len as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
-                                inbound_buf.drain(..1);
-                                continue;
-                            }
                             let Some(data_end) = 5usize.checked_add(len as usize) else {
-                                inbound_buf.drain(..1);
-                                continue;
+                                peer_clse = false;
+                                break 'recv_loop;
                             };
                             if inbound_buf.len() >= data_end {
                                 match id {
                                     ShellPacketId::Stdin => {
-                                        if w.write_all(&inbound_buf[5..data_end]).await.is_err() {
-                                            break;
+                                        if let Some(ref mut writer) = w
+                                            && (writer
+                                                .write_all(&inbound_buf[5..data_end])
+                                                .await
+                                                .is_err()
+                                                || writer.flush().await.is_err())
+                                        {
+                                            // Child closed stdin (EPIPE): do NOT abort child;
+                                            // keep draining `stream_r` until real peer CLSE.
+                                            w = None;
+                                            peer_clse = false;
+                                            break 'recv_loop;
                                         }
-                                        let _ = w.flush().await;
                                     }
                                     ShellPacketId::CloseStdin => {
-                                        let _ = w.shutdown().await;
-                                        // Wait for peer CLSE while child finishes; do not signal abort yet.
-                                        while stream_r.recv().await.is_some() {}
-                                        let _ = peer_closed_tx.send(());
-                                        return;
+                                        // Drop `ChildStdin` to actually close the pipe fd (on Unix
+                                        // `AsyncWriteExt::shutdown` is a no-op on pipes!).
+                                        drop(w.take());
+                                        peer_clse = false;
+                                        break 'recv_loop;
                                     }
                                     _ => {}
                                 }
@@ -429,15 +530,23 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
                                 break;
                             }
                         } else {
-                            inbound_buf.drain(..1);
+                            peer_clse = false;
+                            break 'recv_loop;
                         }
                     }
-                } else if w.write_all(&chunk).await.is_err() {
+                } else if let Some(ref mut writer) = w
+                    && writer.write_all(&chunk).await.is_err()
+                {
+                    w = None;
+                    peer_clse = false;
                     break;
                 }
             }
-            let _ = w.shutdown().await;
+            drop(w.take());
         } else {
+            peer_clse = false;
+        }
+        if !peer_clse {
             while stream_r.recv().await.is_some() {}
         }
         let _ = peer_closed_tx.send(());
@@ -518,13 +627,19 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
         out_task.abort();
         err_task.abort();
     }
-    in_task.abort();
 
-    let status = child
-        .wait()
-        .await
-        .map(|s| crate::service::exit_status_code(&s))
-        .unwrap_or(1) as u8;
+    let status = if aborted_by_peer {
+        1u8
+    } else {
+        tokio::select! {
+            w = child.wait() => w.map(|s| crate::service::exit_status_code(&s)).unwrap_or(1) as u8,
+            _ = &mut peer_closed_rx => {
+                aborted_by_peer = true;
+                crate::pty::terminate_child_tree(&mut child, child_pid).await;
+                1u8
+            }
+        }
+    };
     if !aborted_by_peer && is_v2 {
         let mut payload = Vec::with_capacity(6);
         payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
@@ -533,6 +648,7 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
     }
 
     stream_w.close().await;
+    in_task.abort();
 }
 
 /// In-memory `incfs` Incremental Install v4 verification harness (for Linux/test environments
@@ -642,7 +758,7 @@ async fn handle_incfs_verification_harness(
             }
         }
         let payload_len = u32::from_be_bytes(rx_buf[0..4].try_into().unwrap()) as usize;
-        if !(10..=16 * 1024).contains(&payload_len) {
+        if !(10..=256 * 1024).contains(&payload_len) {
             return "Failure [BAD_BLOCK_FRAME]\n".to_string();
         }
         while rx_buf.len() < 4 + payload_len {
@@ -654,42 +770,59 @@ async fn handle_incfs_verification_harness(
         let frame = rx_buf[4..4 + payload_len].to_vec();
         rx_buf.drain(..4 + payload_len);
 
-        let frame_file_id = i16::from_be_bytes(frame[0..2].try_into().unwrap());
-        let block_type = frame[2];
-        let comp_type = frame[3];
-        let block_idx = i32::from_be_bytes(frame[4..8].try_into().unwrap());
-        // `block_size` is an unsigned 16-bit length (never sign-extend into a huge usize!).
-        let block_len = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
-        let Some(end) = 10usize.checked_add(block_len).filter(|&e| e <= frame.len()) else {
-            return "Failure [TRUNCATED_BLOCK]\n".to_string();
-        };
-        if block_type != 0 {
-            // Merkle tree (hash) block: incfs stores it; our harness re-derives the tree below.
-            continue;
-        }
-        let Some(fi) = specs.iter().position(|(fid, _, _)| *fid == frame_file_id) else {
-            return "Failure [UNKNOWN_FILE_ID]\n".to_string();
-        };
-        let Ok(bi) = usize::try_from(block_idx) else {
-            return "Failure [NEGATIVE_BLOCK_INDEX]\n".to_string();
-        };
-        if bi >= num_blocks[fi] {
-            return "Failure [BLOCK_OUT_OF_RANGE]\n".to_string();
-        }
-        let raw_block = if comp_type == COMP_LZ4 {
-            match adb_proto::compress::decompress_lz4_raw_block(&frame[10..end], INCFS_BLOCK) {
-                Ok(v) => v,
-                Err(e) => return format!("Failure [LZ4_DECODE: {e}]\n"),
+        // A single length-prefixed AOSP incremental chunk may batch multiple block responses.
+        let mut pos = 0usize;
+        while pos < frame.len() {
+            if pos + 10 > frame.len() {
+                return "Failure [TRUNCATED_BLOCK]\n".to_string();
             }
-        } else {
-            frame[10..end].to_vec()
-        };
-        if blocks[fi][bi].is_none() {
-            blocks[fi][bi] = Some(raw_block);
-            remaining -= 1;
-        }
-        if outstanding == Some((fi, bi)) {
-            outstanding = None;
+            let frame_file_id = i16::from_be_bytes(frame[pos..pos + 2].try_into().unwrap());
+            let block_type = frame[pos + 2];
+            let comp_type = frame[pos + 3];
+            let block_idx = i32::from_be_bytes(frame[pos + 4..pos + 8].try_into().unwrap());
+            // `block_size` is an unsigned 16-bit length (never sign-extend into a huge usize!).
+            let block_len = u16::from_be_bytes(frame[pos + 8..pos + 10].try_into().unwrap()) as usize;
+            let Some(end) = (pos + 10).checked_add(block_len).filter(|&e| e <= frame.len()) else {
+                return "Failure [TRUNCATED_BLOCK]\n".to_string();
+            };
+            let block_data = &frame[pos + 10..end];
+            pos = end;
+
+            if frame_file_id == -1 {
+                // `SendDone` termination sentinel.
+                break;
+            }
+            if block_type != 0 {
+                // Kernel IncFS (`incfs_process_new_hash_block`) rejects compressed Merkle tree blocks.
+                if comp_type != 0 {
+                    return "Failure [COMPRESSED_TREE_BLOCK_EINVAL]\n".to_string();
+                }
+                continue;
+            }
+            let Some(fi) = specs.iter().position(|(fid, _, _)| *fid == frame_file_id) else {
+                return "Failure [UNKNOWN_FILE_ID]\n".to_string();
+            };
+            let Ok(bi) = usize::try_from(block_idx) else {
+                return "Failure [NEGATIVE_BLOCK_INDEX]\n".to_string();
+            };
+            if bi >= num_blocks[fi] {
+                return "Failure [BLOCK_OUT_OF_RANGE]\n".to_string();
+            }
+            let raw_block = if comp_type == COMP_LZ4 {
+                match adb_proto::compress::decompress_lz4_raw_block(block_data, INCFS_BLOCK) {
+                    Ok(v) => v,
+                    Err(e) => return format!("Failure [LZ4_DECODE: {e}]\n"),
+                }
+            } else {
+                block_data.to_vec()
+            };
+            if blocks[fi][bi].is_none() {
+                blocks[fi][bi] = Some(raw_block);
+                remaining -= 1;
+            }
+            if outstanding == Some((fi, bi)) {
+                outstanding = None;
+            }
         }
     }
 

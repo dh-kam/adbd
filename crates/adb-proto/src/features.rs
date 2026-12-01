@@ -84,17 +84,29 @@ pub struct DeviceBanner {
     pub features: HashSet<String>,
 }
 
+/// Maximum CNXN banner bytes parsed to prevent heap amplification on 1 MiB banners.
+const MAX_BANNER_PARSE_BYTES: usize = 64 * 1024;
+/// Maximum property entries and feature entries parsed from a single CNXN banner.
+const MAX_BANNER_ENTRIES: usize = 128;
+
 impl DeviceBanner {
     pub fn parse(raw: &[u8]) -> Self {
         let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
-        let text = String::from_utf8_lossy(trimmed);
+        let bounded = &trimmed[..trimmed.len().min(MAX_BANNER_PARSE_BYTES)];
+        let text = String::from_utf8_lossy(bounded);
 
         // Upstream AOSP format is `<type>:<serial>:<prop1=val1;...;features=...>`.
-        // Note `<serial>` is typically empty (`device::...`) but may be non-empty on recovery/older devices.
+        // Also support legacy single-colon `<type>:<prop1=val1;...>` banners where the second
+        // segment contains `=`.
         let mut parts = text.splitn(3, ':');
         let conn_type = parts.next().unwrap_or("").to_string();
-        let _serial = parts.next();
-        let rest = parts.next().unwrap_or("");
+        let second = parts.next();
+        let third = parts.next();
+        let rest = match (second, third) {
+            (_, Some(r)) => r,
+            (Some(s), None) if s.contains('=') => s,
+            _ => "",
+        };
 
         let mut properties = BTreeMap::new();
         let mut features = HashSet::new();
@@ -103,9 +115,12 @@ impl DeviceBanner {
             if let Some((k, v)) = part.split_once('=') {
                 if k == "features" {
                     for f in v.split(',').filter(|s| !s.is_empty()) {
+                        if features.len() >= MAX_BANNER_ENTRIES {
+                            break;
+                        }
                         features.insert(f.to_string());
                     }
-                } else {
+                } else if properties.len() < MAX_BANNER_ENTRIES {
                     properties.insert(k.to_string(), v.to_string());
                 }
             }

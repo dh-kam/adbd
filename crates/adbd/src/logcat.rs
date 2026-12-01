@@ -8,13 +8,10 @@ use crate::stream::DeviceStream;
 pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream) {
     let (mut stream_r, stream_w) = stream.split();
 
-    let make_packet = |chunk: Bytes| -> Bytes {
+    let make_packet = |id: adb_proto::ShellPacketId, chunk: Bytes| -> Bytes {
         if is_v2 {
             let mut v = Vec::with_capacity(adb_proto::SHELL_HEADER_SIZE + chunk.len());
-            v.extend_from_slice(&adb_proto::encode_shell_header(
-                adb_proto::ShellPacketId::Stdout,
-                chunk.len() as u32,
-            ));
+            v.extend_from_slice(&adb_proto::encode_shell_header(id, chunk.len() as u32));
             v.extend_from_slice(&chunk);
             Bytes::from(v)
         } else {
@@ -40,7 +37,7 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
         .args(&arg_list)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
     {
@@ -49,13 +46,12 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
             if !crate::android_os::mock_services() {
                 if is_v2 {
                     let msg = b"logcat: failed to execute /system/bin/logcat\n";
-                    let mut v = Vec::with_capacity(adb_proto::SHELL_HEADER_SIZE + msg.len());
-                    v.extend_from_slice(&adb_proto::encode_shell_header(
-                        adb_proto::ShellPacketId::Stderr,
-                        msg.len() as u32,
-                    ));
-                    v.extend_from_slice(msg);
-                    let _ = stream_w.send(Bytes::from(v)).await;
+                    let _ = stream_w
+                        .send(make_packet(
+                            adb_proto::ShellPacketId::Stderr,
+                            Bytes::from_static(msg),
+                        ))
+                        .await;
                     let mut ex = Vec::with_capacity(6);
                     ex.extend_from_slice(&adb_proto::encode_shell_header(
                         adb_proto::ShellPacketId::Exit,
@@ -72,7 +68,12 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
             let simulated_header = format!(
                 "--------- beginning of main\n01-01 12:00:00.000  1000  1000 I radbd: logcat service active (args: {args})\n"
             );
-            let _ = stream_w.send(make_packet(Bytes::from(simulated_header))).await;
+            let _ = stream_w
+                .send(make_packet(
+                    adb_proto::ShellPacketId::Stdout,
+                    Bytes::from(simulated_header),
+                ))
+                .await;
 
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(200));
             let mut seq = 1u64;
@@ -85,7 +86,11 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
                             (seq * 200) % 1000
                         );
                         seq += 1;
-                        if stream_w.send(make_packet(Bytes::from(line))).await.is_err() {
+                        if stream_w
+                            .send(make_packet(adb_proto::ShellPacketId::Stdout, Bytes::from(line)))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -113,22 +118,50 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
     };
 
     let mut stdout = child.stdout.take();
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut stderr = child.stderr.take();
+    let mut out_buf = vec![0u8; 16 * 1024];
+    let mut err_buf = vec![0u8; 8 * 1024];
     let mut peer_closed = false;
-    loop {
+    while stdout.is_some() || stderr.is_some() {
         tokio::select! {
             res = async {
                 if let Some(ref mut out) = stdout {
-                    out.read(&mut buf).await
+                    out.read(&mut out_buf).await
                 } else {
                     std::future::pending().await
                 }
             } => {
                 match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => stdout = None,
                     Ok(n) => {
-                        let chunk = Bytes::copy_from_slice(&buf[..n]);
-                        if stream_w.send(make_packet(chunk)).await.is_err() {
+                        let chunk = Bytes::copy_from_slice(&out_buf[..n]);
+                        if stream_w
+                            .send(make_packet(adb_proto::ShellPacketId::Stdout, chunk))
+                            .await
+                            .is_err()
+                        {
+                            peer_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            res = async {
+                if let Some(ref mut err) = stderr {
+                    err.read(&mut err_buf).await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                match res {
+                    Ok(0) | Err(_) => stderr = None,
+                    Ok(n) => {
+                        let chunk = Bytes::copy_from_slice(&err_buf[..n]);
+                        if stream_w
+                            .send(make_packet(adb_proto::ShellPacketId::Stderr, chunk))
+                            .await
+                            .is_err()
+                        {
                             peer_closed = true;
                             break;
                         }
@@ -146,6 +179,7 @@ pub async fn handle_logcat_service(args: &str, is_v2: bool, stream: DeviceStream
     }
 
     drop(stdout);
+    drop(stderr);
     if peer_closed {
         let _ = child.start_kill();
     }

@@ -29,6 +29,7 @@ pub const FUSE_INIT: u32 = 26;
 pub const FUSE_OPENDIR: u32 = 27;
 pub const FUSE_READDIR: u32 = 28;
 pub const FUSE_RELEASEDIR: u32 = 29;
+pub const FUSE_INTERRUPT: u32 = 36;
 pub const FUSE_DESTROY: u32 = 38;
 pub const FUSE_BATCH_FORGET: u32 = 42;
 
@@ -64,11 +65,18 @@ impl SideloadBlockProvider for MemoryBlockProvider {
     }
 
     fn read_block(&mut self, block_index: u32) -> io::Result<Vec<u8>> {
-        let start = (block_index as usize) * (self.block_size as usize);
+        let Some(start_u64) = (block_index as u64).checked_mul(self.block_size as u64) else {
+            return Ok(Vec::new());
+        };
+        let Ok(start) = usize::try_from(start_u64) else {
+            return Ok(Vec::new());
+        };
         if start >= self.data.len() {
             return Ok(Vec::new());
         }
-        let end = (start + self.block_size as usize).min(self.data.len());
+        let end = start
+            .saturating_add(self.block_size as usize)
+            .min(self.data.len());
         Ok(self.data[start..end].to_vec())
     }
 }
@@ -88,7 +96,7 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
             provider,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
-            max_cached_blocks: max_cached_blocks.max(4),
+            max_cached_blocks: max_cached_blocks.max(1),
             exit_requested: false,
         }
     }
@@ -96,7 +104,9 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
     /// Expected length of block `block_idx` (full block except possibly the last one).
     fn expected_block_len(&self, block_idx: u32) -> usize {
         let blk_sz = self.provider.block_size() as u64;
-        let start = block_idx as u64 * blk_sz;
+        let Some(start) = (block_idx as u64).checked_mul(blk_sz) else {
+            return 0;
+        };
         self.provider.file_size().saturating_sub(start).min(blk_sz) as usize
     }
 
@@ -136,14 +146,21 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
         if offset >= file_size || size == 0 {
             return Ok(Vec::new());
         }
-        let to_read = ((file_size - offset) as usize).min(size);
         let blk_sz = self.provider.block_size() as u64;
+        if blk_sz == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        // Clamp in u64 BEFORE casting to usize so >=4 GiB OTA zips never truncate on 32-bit CPUs.
+        let to_read = (file_size - offset).min(size as u64) as usize;
         let mut out = Vec::with_capacity(to_read);
         let mut cur = offset;
-        let end = offset + to_read as u64;
+        let end = offset
+            .checked_add(to_read as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
 
         while cur < end {
-            let blk_idx = (cur / blk_sz) as u32;
+            let blk_idx = u32::try_from(cur / blk_sz)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
             let in_blk_off = (cur % blk_sz) as usize;
             let blk = self.get_block_cached(blk_idx)?;
             if in_blk_off >= blk.len() {
@@ -173,8 +190,8 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
 
         match opcode {
             FUSE_INIT => Some(self.handle_init(unique, body)),
-            // FORGET / BATCH_FORGET never get a reply (the kernel does not wait for one).
-            FUSE_FORGET | FUSE_BATCH_FORGET => None,
+            // FORGET / BATCH_FORGET / INTERRUPT never get a reply (the kernel does not wait for one).
+            FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT => None,
             FUSE_LOOKUP => {
                 let name = body
                     .split(|&b| b == 0)
@@ -496,11 +513,15 @@ pub fn run_fuse_loop<P: SideloadBlockProvider>(
         if n == 0 {
             break;
         }
-        if let Some(resp) = server.handle_kernel_request(&req_buf[..n as usize])
-            && let Err(e) = write_fuse_reply(fuse_fd.as_raw_fd(), &resp)
-        {
-            result = Err(e);
-            break;
+        if let Some(resp) = server.handle_kernel_request(&req_buf[..n as usize]) {
+            match write_fuse_reply(fuse_fd.as_raw_fd(), &resp) {
+                Ok(true) => {}
+                Ok(false) => break, // ENODEV: unmounted concurrently — clean loop exit
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
         }
     }
 
@@ -509,16 +530,18 @@ pub fn run_fuse_loop<P: SideloadBlockProvider>(
 }
 
 /// Write one complete reply to `/dev/fuse`, retrying on `EINTR`.
-/// `ENOENT` means the request was interrupted/aborted by the kernel and is not fatal.
+/// - `Ok(true)`: reply written, or `ENOENT` (single request interrupted/aborted — non-fatal).
+/// - `Ok(false)`: `ENODEV` (filesystem unmounted concurrently — clean loop exit).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn write_fuse_reply(fd: std::os::fd::RawFd, resp: &[u8]) -> io::Result<()> {
+fn write_fuse_reply(fd: std::os::fd::RawFd, resp: &[u8]) -> io::Result<bool> {
     loop {
         let n = unsafe { libc::write(fd, resp.as_ptr().cast::<libc::c_void>(), resp.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::ENOENT) => return Ok(()),
+                Some(libc::ENOENT) => return Ok(true),
+                Some(libc::ENODEV) => return Ok(false),
                 _ => return Err(err),
             }
         }
@@ -528,7 +551,7 @@ fn write_fuse_reply(fd: std::os::fd::RawFd, resp: &[u8]) -> io::Result<()> {
                 "short write of FUSE reply to /dev/fuse",
             ));
         }
-        return Ok(());
+        return Ok(true);
     }
 }
 
@@ -758,5 +781,68 @@ mod tests {
             vec![1],
             "block 1 must have been evicted"
         );
+    }
+
+    /// Virtual provider advertising a >4 GiB file without allocating 4 GiB of RAM.
+    struct LargeVirtualProvider {
+        size: u64,
+        blk_sz: u32,
+    }
+
+    impl SideloadBlockProvider for LargeVirtualProvider {
+        fn file_size(&self) -> u64 {
+            self.size
+        }
+        fn block_size(&self) -> u32 {
+            self.blk_sz
+        }
+        fn read_block(&mut self, block_index: u32) -> io::Result<Vec<u8>> {
+            let start = (block_index as u64) * (self.blk_sz as u64);
+            if start >= self.size {
+                return Ok(Vec::new());
+            }
+            let len = (self.size - start).min(self.blk_sz as u64) as usize;
+            let fill = (block_index & 0xff) as u8;
+            Ok(vec![fill; len])
+        }
+    }
+
+    /// Regression for H-19 (>4 GiB 64-bit offsets) and M-16 (FUSE_INTERRUPT no-reply).
+    #[test]
+    fn fuse_sideload_over_4gib_offsets_and_interrupt() {
+        let blk_sz = 65536u32;
+        // Choose size = 4 GiB + 65536 + 7 so at offset 65536 remaining is 0x1_0000_0007
+        // (truncation modulo 2^32 would have yielded only 7 bytes instead of 4096!).
+        let file_size: u64 = (1u64 << 32) + u64::from(blk_sz) + 7;
+        let provider = LargeVirtualProvider {
+            size: file_size,
+            blk_sz,
+        };
+        let mut srv = FuseSideloadServer::new(provider, 2);
+
+        // 1. FUSE_INTERRUPT (opcode 36) expects no reply.
+        assert!(
+            srv.handle_kernel_request(&make_fuse_in(FUSE_INTERRUPT, 1, 0, &[0u8; 8]))
+                .is_none()
+        );
+
+        // 2. Read 4096 bytes when remaining > 4 GiB.
+        let r1 = srv
+            .handle_kernel_request(&read_req(2, u64::from(blk_sz), 4096))
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(r1[4..8].try_into().unwrap()), 0);
+        assert_eq!(r1.len() - 16, 4096);
+        assert!(r1[16..].iter().all(|&b| b == 1));
+
+        // 3. Read across the final block boundary past 4 GiB (block 65536 -> block 65537 tail).
+        let tail_off = (1u64 << 32) + u64::from(blk_sz) - 6;
+        let r2 = srv
+            .handle_kernel_request(&read_req(3, tail_off, 4096))
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(r2[4..8].try_into().unwrap()), 0);
+        assert_eq!(r2.len() - 16, 13);
+        // First 6 bytes from block 65536 (0x10000 & 0xff == 0), last 7 bytes from block 65537 (1).
+        assert_eq!(&r2[16..22], &[0u8; 6]);
+        assert_eq!(&r2[22..29], &[1u8; 7]);
     }
 }

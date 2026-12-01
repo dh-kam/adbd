@@ -204,6 +204,9 @@ pub struct DeviceStreamWrite {
     peer_id: u32,
     send_window: Arc<StreamSendWindow>,
     guard: Arc<DeviceStreamGuard>,
+    /// Serializes multi-WRTE `send()` calls across cloned writers (e.g. concurrent `shell_v2` /
+    /// `abb:` stdout and stderr tasks) so frames > `max_payload` / 8 KiB can never interleave.
+    send_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DeviceStream {
@@ -237,6 +240,7 @@ impl DeviceStream {
                 peer_id,
                 send_window,
                 guard,
+                send_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         }
     }
@@ -317,11 +321,13 @@ impl DeviceStreamWrite {
             peer_id: self.peer_id,
             send_window: self.send_window.clone(),
             guard: self.guard.clone(),
+            send_lock: self.send_lock.clone(),
         }
     }
 
     #[allow(clippy::result_unit_err)]
     pub async fn send(&self, mut data: Bytes) -> Result<(), ()> {
+        let _frame_guard = self.send_lock.lock().await;
         while !data.is_empty() {
             let chunk_limit = self.ctx.scheduler.recommended_chunk_size(self.ctx.max_payload);
             let allowed = self

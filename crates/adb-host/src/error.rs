@@ -19,7 +19,7 @@ pub enum HostError {
     #[error("{0}")]
     AmbiguousDevice(&'static str),
 
-    #[error("device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set\nTry 'adb kill-server' if that seems wrong.\nOtherwise check for a confirmation dialog on your device.")]
+    #[error("{}", format_unauthorized_error())]
     Unauthorized,
 
     #[error("device offline")]
@@ -39,3 +39,12 @@ pub enum HostError {
 }
 
 pub type Result<T> = std::result::Result<T, HostError>;
+
+fn format_unauthorized_error() -> String {
+    match std::env::var("ADB_VENDOR_KEYS") {
+        Ok(val) if !val.is_empty() => format!(
+            "device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is set to '{val}'\nTry 'adb kill-server' if that seems wrong.\nOtherwise check for a confirmation dialog on your device."
+        ),
+        _ => "device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set\nTry 'adb kill-server' if that seems wrong.\nOtherwise check for a confirmation dialog on your device.".to_string(),
+    }
+}

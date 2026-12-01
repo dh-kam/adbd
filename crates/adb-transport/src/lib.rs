@@ -18,9 +18,11 @@ pub use usb::{
     discover_adb_usb_devices, open_usb_device,
 };
 #[cfg(unix)]
-pub use usb_ffs::{UsbFfsReader, UsbFfsWriter, from_ffs_endpoints};
+pub use usb_ffs::{UsbFfsReader, UsbFfsWriter, from_ffs_endpoints, try_from_ffs_endpoints};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use vsock::{VsockReader, VsockStream, VsockWriter, from_vsock_stream};
 
-/// Zero-overhead static-dispatch packet reader across USB, USB-FFS, TCP, and TLS transports.
+/// Zero-overhead static-dispatch packet reader across USB, USB-FFS, TCP, TLS, and VSOCK transports.
 pub enum PacketReader {
     #[cfg(not(target_os = "android"))]
     Usb(UsbReader),
@@ -28,19 +30,26 @@ pub enum PacketReader {
     UsbFfs(UsbFfsReader),
     Tcp(TcpReader),
     Tls(TlsReader),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Vsock(VsockReader),
     /// In-process packet channel (e.g. a session multiplexed over a persistent USB link).
     Channel(tokio::sync::mpsc::Receiver<Packet>),
 }
 
 impl PacketReader {
-    /// Reject inbound packets larger than `max_payload` (AOSP closes the transport when
-    /// `data_length` exceeds the payload size it advertised). Only byte-stream transports parse
-    /// lengths themselves; USB/channel readers already bound by transfer size.
+    /// Reject inbound packets larger than `max_payload` across ALL wire transports (USB,
+    /// FunctionFS, TCP, TLS, VSOCK) so peers cannot exceed negotiated `max_payload`.
     pub fn set_max_payload(&mut self, max_payload: usize) {
         match self {
+            #[cfg(not(target_os = "android"))]
+            Self::Usb(r) => r.set_max_payload(max_payload),
+            #[cfg(unix)]
+            Self::UsbFfs(r) => r.set_max_payload(max_payload),
             Self::Tcp(r) => r.set_max_payload(max_payload),
             Self::Tls(r) => r.set_max_payload(max_payload),
-            _ => {}
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(r) => r.set_max_payload(max_payload),
+            Self::Channel(_) => {}
         }
     }
 
@@ -53,12 +62,14 @@ impl PacketReader {
             Self::UsbFfs(r) => r.read_packet().await,
             Self::Tcp(r) => r.read_packet().await,
             Self::Tls(r) => r.read_packet().await,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(r) => r.read_packet().await,
             Self::Channel(rx) => rx.recv().await.ok_or(TransportError::Closed),
         }
     }
 }
 
-/// Zero-overhead static-dispatch packet writer across USB, USB-FFS, TCP, and TLS transports.
+/// Zero-overhead static-dispatch packet writer across USB, USB-FFS, TCP, TLS, and VSOCK transports.
 pub enum PacketWriter {
     #[cfg(not(target_os = "android"))]
     Usb(UsbWriter),
@@ -66,6 +77,8 @@ pub enum PacketWriter {
     UsbFfs(UsbFfsWriter),
     Tcp(TcpWriter),
     Tls(TlsWriter),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Vsock(VsockWriter),
     /// In-process packet channel (see [`PacketReader::Channel`]).
     Channel(tokio::sync::mpsc::Sender<Packet>),
 }
@@ -80,6 +93,8 @@ impl PacketWriter {
             Self::UsbFfs(w) => w.write_packet(packet).await,
             Self::Tcp(w) => w.write_packet(packet).await,
             Self::Tls(w) => w.write_packet(packet).await,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(w) => w.write_packet(packet).await,
             Self::Channel(tx) => tx
                 .send(packet.clone())
                 .await
@@ -96,7 +111,21 @@ impl PacketWriter {
             Self::UsbFfs(w) => w.flush().await,
             Self::Tcp(w) => w.flush().await,
             Self::Tls(w) => w.flush().await,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(w) => w.flush().await,
             Self::Channel(_) => Ok(()),
+        }
+    }
+
+    /// Gracefully shut down the write half (emitting TLS `close_notify` on TLS transports).
+    #[inline]
+    pub async fn shutdown(&mut self) -> Result<()> {
+        match self {
+            Self::Tcp(w) => w.shutdown().await,
+            Self::Tls(w) => w.shutdown().await,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(w) => w.shutdown().await,
+            _ => Ok(()),
         }
     }
 }

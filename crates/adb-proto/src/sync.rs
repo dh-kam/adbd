@@ -82,7 +82,7 @@ impl SyncStatV1 {
 }
 
 /// 64-bit Extended File metadata in Sync Protocol v2 (`STA2` / `LST2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncStatV2 {
     pub id: [u8; 4],
     pub error: u32,
@@ -96,6 +96,25 @@ pub struct SyncStatV2 {
     pub atime: i64,
     pub mtime: i64,
     pub ctime: i64,
+}
+
+impl Default for SyncStatV2 {
+    fn default() -> Self {
+        Self {
+            id: ID_STAT_V2,
+            error: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0,
+            nlink: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        }
+    }
 }
 
 impl SyncStatV2 {
@@ -179,6 +198,27 @@ impl SyncDentV1 {
         buf.freeze()
     }
 
+    /// Strictly validate magic (`DENT`) and `namelen == name_bytes.len()` before decoding.
+    pub fn try_decode(header: &[u8; Self::HEADER_SIZE], name_bytes: &[u8]) -> Option<Self> {
+        if header[0..4] != ID_DENT_V1 {
+            return None;
+        }
+        let namelen = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;
+        if namelen != name_bytes.len() {
+            return None;
+        }
+        let mode = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let size = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let mtime = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let name = String::from_utf8_lossy(name_bytes).to_string();
+        Some(Self {
+            mode,
+            size,
+            mtime,
+            name,
+        })
+    }
+
     pub fn decode(header: &[u8; Self::HEADER_SIZE], name_bytes: &[u8]) -> Self {
         let mode = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let size = u32::from_le_bytes(header[8..12].try_into().unwrap());
@@ -231,6 +271,18 @@ impl SyncDentV2 {
         buf.put_u32_le(name_bytes.len() as u32);
         buf.put_slice(name_bytes);
         buf.freeze()
+    }
+
+    /// Strictly validate magic (`DNT2`) and `namelen == name_bytes.len()` before decoding.
+    pub fn try_decode(header: &[u8; Self::HEADER_SIZE], name_bytes: &[u8]) -> Option<Self> {
+        if header[0..4] != ID_DENT_V2 {
+            return None;
+        }
+        let namelen = u32::from_le_bytes(header[72..76].try_into().ok()?) as usize;
+        if namelen != name_bytes.len() {
+            return None;
+        }
+        Some(Self::decode(header, name_bytes))
     }
 
     pub fn decode(header: &[u8; Self::HEADER_SIZE], name_bytes: &[u8]) -> Self {

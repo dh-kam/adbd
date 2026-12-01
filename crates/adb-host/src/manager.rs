@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use adb_proto::{AdbKeyPair, TransportTarget};
 use adb_transport::{PacketReader, PacketWriter, UsbAdbDeviceInfo, connect_tcp, open_usb_device};
@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::device::{ConnectOutcome, DeviceKind, DeviceSession, DeviceState, HandshakeConfig};
+use crate::emulator::EmulatorRegistry;
 use crate::error::{HostError, Result};
 use crate::forward::{ForwardManager, ReverseRegistry, spawn_reverse_dispatcher};
 use crate::mdns::MdnsDiscovery;
@@ -23,8 +24,19 @@ pub struct ManagedDevice {
     pub session: Option<DeviceSession>,
     pub reverse_registry: Arc<ReverseRegistry>,
     _reverse_task: Option<JoinHandle<()>>,
-    /// Background task keeping an `Unauthorized` connection open until the user taps "Allow".
-    _pending_auth_task: Option<JoinHandle<()>>,
+    /// Watch-based cancellation signal for a background `PendingAuthApproval` promotion task
+    /// (never self-aborts when replaced during promotion).
+    pending_auth_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    /// True while the background `PendingAuthApproval` promotion task is still running.
+    pending_auth_active: Option<Arc<AtomicBool>>,
+}
+
+impl ManagedDevice {
+    pub(crate) fn is_pending_auth_active(&self) -> bool {
+        self.pending_auth_active
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 impl Drop for ManagedDevice {
@@ -32,12 +44,20 @@ impl Drop for ManagedDevice {
         if let Some(h) = self._reverse_task.take() {
             h.abort();
         }
-        if let Some(h) = self._pending_auth_task.take() {
-            h.abort();
+        if let Some(cancel) = self.pending_auth_cancel.take() {
+            let _ = cancel.send(true);
         }
         if let Some(ref s) = self.session {
             s.shutdown();
         }
+    }
+}
+
+struct ActiveResetGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -62,36 +82,67 @@ pub struct DeviceManager {
     handshake_config: HandshakeConfig,
     device_change_tx: tokio::sync::broadcast::Sender<()>,
     mdns: Arc<MdnsDiscovery>,
+    emulator_registry: Arc<EmulatorRegistry>,
+    usb_enabled: AtomicBool,
     /// `adb connect`-ed TCP endpoints that are reconnected automatically after they drop
     /// (AOSP `ReconnectHandler`: e.g. adbd restarting for `adb root`), until `adb disconnect`.
-    reconnect_targets: std::sync::Mutex<std::collections::HashSet<String>>,
+    reconnect_targets: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Per-endpoint connect locks preventing duplicate concurrent connects/handshakes to the
+    /// same physical endpoint (TCP/VSOCK serial or USB path).
+    connect_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DeviceManager {
     pub fn new(handshake_config: HandshakeConfig) -> Self {
-        let (device_change_tx, _) = tokio::sync::broadcast::channel(128);
-        Self {
-            next_transport_id: AtomicU64::new(1),
-            devices: Arc::new(Mutex::new(HashMap::new())),
-            forwards: Arc::new(ForwardManager::new()),
-            handshake_config,
-            device_change_tx,
-            mdns: Arc::new(MdnsDiscovery::new_inactive()),
-            reconnect_targets: Default::default(),
-        }
+        Self::new_with_mdns(handshake_config, MdnsDiscovery::new_inactive())
     }
 
     pub fn with_mdns(handshake_config: HandshakeConfig) -> Self {
+        Self::new_with_mdns(handshake_config, MdnsDiscovery::start())
+    }
+
+    fn new_with_mdns(handshake_config: HandshakeConfig, mdns: MdnsDiscovery) -> Self {
         let (device_change_tx, _) = tokio::sync::broadcast::channel(128);
+        let usb_enabled = std::env::var("ADB_USB").as_deref() != Ok("0");
         Self {
             next_transport_id: AtomicU64::new(1),
             devices: Arc::new(Mutex::new(HashMap::new())),
             forwards: Arc::new(ForwardManager::new()),
             handshake_config,
             device_change_tx,
-            mdns: Arc::new(MdnsDiscovery::start()),
-            reconnect_targets: Default::default(),
+            mdns: Arc::new(mdns),
+            emulator_registry: Arc::new(EmulatorRegistry::new()),
+            usb_enabled: AtomicBool::new(usb_enabled),
+            reconnect_targets: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            connect_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_usb_enabled(&self, enabled: bool) {
+        self.usb_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_usb_enabled(&self) -> bool {
+        self.usb_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn emulator_registry(&self) -> &Arc<EmulatorRegistry> {
+        &self.emulator_registry
+    }
+
+    fn endpoint_connect_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .connect_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Periodically prune uncontended entries so long-running servers don't accumulate keys.
+        if locks.len() > 256 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// AOSP `ReconnectHandler`: re-establish dropped `adb connect` transports (1 s cadence,
@@ -110,7 +161,6 @@ impl DeviceManager {
                     .cloned()
                     .collect();
                 for t in targets {
-                    // Live, awaiting approval, or detached: nothing to do.
                     mgr.prune_dead().await;
                     if mgr.is_tracked_or_detached(&t).await {
                         failures.remove(&t);
@@ -119,6 +169,15 @@ impl DeviceManager {
                     match mgr.connect_tcp_device_checked(&t).await {
                         Ok(_) => {
                             failures.remove(&t);
+                        }
+                        Err(HostError::Unauthorized) => {
+                            // Device revoked authorization or is awaiting interactive approval:
+                            // stop auto-reconnecting so we never spam approval dialogs for hours.
+                            failures.remove(&t);
+                            mgr.reconnect_targets
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&t);
                         }
                         Err(e) => {
                             let n = failures.entry(t.clone()).or_insert(0);
@@ -144,7 +203,7 @@ impl DeviceManager {
         if !self.mdns.is_available() {
             return None;
         }
-        // AOSP `adb_DNSServiceShouldAutoConnect`: comma-separated service names; "1" = all,
+        // AOSP `adb_DNSServiceShouldAutoConnect`: comma-separated service names; "1" or "all" = all,
         // "0" = none; default: only `adb-tls-connect`.
         let allowed_raw = std::env::var("ADB_MDNS_AUTO_CONNECT")
             .unwrap_or_else(|_| "adb-tls-connect".to_string());
@@ -152,7 +211,9 @@ impl DeviceManager {
             return None;
         }
         let allowed: Vec<String> = allowed_raw.split(',').map(|s| s.trim().to_string()).collect();
-        let all = allowed_raw == "1";
+        let all = allowed_raw == "1"
+            || allowed_raw.eq_ignore_ascii_case("all")
+            || allowed.iter().any(|s| s.eq_ignore_ascii_case("all"));
         let allow_tls = all || allowed.iter().any(|s| s == "adb-tls-connect");
         let allow_legacy = all || allowed.iter().any(|s| s == "adb");
         let mgr = self.clone();
@@ -166,7 +227,9 @@ impl DeviceManager {
             loop {
                 interval.tick().await;
                 let svcs = mgr.mdns().list_services();
-                let known = crate::pairing::known_hosts();
+                let known = tokio::task::spawn_blocking(crate::pairing::known_hosts)
+                    .await
+                    .unwrap_or_default();
                 for svc in svcs {
                     // Never auto-connect emulators (they are discovered via the console scan).
                     if svc.instance_name.starts_with("adb-EMULATOR") {
@@ -199,11 +262,8 @@ impl DeviceManager {
                     let m = mgr.clone();
                     let backoff = backoff.clone();
                     tokio::spawn(async move {
-                        if m.connect_tcp_device(&addr_str).await.is_ok() {
-                            backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr_str);
-                            // Android 17 (8f522bf9 / transport_emulator.cpp): transports found via
-                            // mDNS are not reconnected; mDNS rediscovery reconnects them instead.
-                            m.reconnect_targets
+                        if m.connect_tcp_device_inner(&addr_str, false).await.is_ok() {
+                            backoff
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&addr_str);
@@ -248,13 +308,13 @@ impl DeviceManager {
 
     /// Remove any prior entry representing the exact same physical endpoint (`usb_path` for USB,
     /// `serial` for Local TCP/emulator) without clobbering distinct physical devices that happen
-    /// to share an OEM serial.
+    /// to share an OEM serial. Returns the displaced `transport_id`s for forward cleanup.
     fn remove_same_endpoint(
         map: &mut HashMap<u64, Arc<ManagedDevice>>,
         kind: DeviceKind,
         serial: &str,
         usb_path: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Vec<u64> {
         let to_remove: Vec<u64> = map
             .iter()
             .filter(|(_, d)| match kind {
@@ -266,16 +326,13 @@ impl DeviceManager {
             })
             .map(|(id, _)| *id)
             .collect();
-        let mut serials = Vec::new();
-        for id in to_remove {
-            if let Some(d) = map.remove(&id) {
-                serials.push(d.serial.clone());
-            }
+        for id in &to_remove {
+            map.remove(id);
         }
-        serials
+        to_remove
     }
 
-    /// Attach an already-opened `(PacketReader, PacketWriter)` pair (USB or TCP).
+    /// Attach an already-opened `(PacketReader, PacketWriter)` pair (USB, TCP, or VSOCK).
     pub async fn attach_transport(
         &self,
         serial: String,
@@ -283,6 +340,19 @@ impl DeviceManager {
         usb_path: Option<String>,
         reader: PacketReader,
         writer: PacketWriter,
+    ) -> Result<Arc<ManagedDevice>> {
+        self.attach_transport_inner(serial, kind, usb_path, reader, writer, false)
+            .await
+    }
+
+    async fn attach_transport_inner(
+        &self,
+        serial: String,
+        kind: DeviceKind,
+        usb_path: Option<String>,
+        reader: PacketReader,
+        writer: PacketWriter,
+        reconnect_on_online: bool,
     ) -> Result<Arc<ManagedDevice>> {
         let transport_id = self.alloc_transport_id();
         let res = DeviceSession::connect_or_pending(
@@ -297,7 +367,7 @@ impl DeviceManager {
         .await;
 
         let reverse_registry = Arc::new(ReverseRegistry::new());
-        let managed = match res {
+        match res {
             Ok(ConnectOutcome::Online(session, incoming_rx)) => {
                 info!(
                     %serial,
@@ -315,7 +385,7 @@ impl DeviceManager {
                 let state = DeviceState::from_banner_connection_type(
                     &session.banner().connection_type,
                 );
-                Arc::new(ManagedDevice {
+                let managed = Arc::new(ManagedDevice {
                     serial: serial.clone(),
                     transport_id,
                     kind,
@@ -324,18 +394,70 @@ impl DeviceManager {
                     session: Some(session),
                     reverse_registry,
                     _reverse_task: Some(rev_task),
-                    _pending_auth_task: None,
-                })
+                    pending_auth_cancel: None,
+                    pending_auth_active: None,
+                });
+
+                let replaced = {
+                    let mut map = self.devices.lock().await;
+                    let displaced =
+                        Self::remove_same_endpoint(&mut map, kind, &serial, usb_path.as_deref());
+                    map.insert(transport_id, managed.clone());
+                    displaced
+                };
+                for old_tid in replaced {
+                    self.forwards.remove_all_for_transport(old_tid).await;
+                }
+                self.notify_device_change();
+                Ok(managed)
             }
             Ok(ConnectOutcome::PendingApproval(pending)) => {
                 warn!(%serial, transport_id, "device unauthorized (awaiting user approval)");
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                let active = Arc::new(AtomicBool::new(true));
+                let managed = Arc::new(ManagedDevice {
+                    serial: serial.clone(),
+                    transport_id,
+                    kind,
+                    state: DeviceState::Unauthorized,
+                    usb_path: usb_path.clone(),
+                    session: None,
+                    reverse_registry: reverse_registry.clone(),
+                    _reverse_task: None,
+                    pending_auth_cancel: Some(cancel_tx),
+                    pending_auth_active: Some(active.clone()),
+                });
+
+                // Insert the `Unauthorized` entry atomically BEFORE spawning `promo_task` so
+                // early approvals/disconnects can never race map insertion and leave zombies.
+                let replaced = {
+                    let mut map = self.devices.lock().await;
+                    let displaced =
+                        Self::remove_same_endpoint(&mut map, kind, &serial, usb_path.as_deref());
+                    map.insert(transport_id, managed.clone());
+                    displaced
+                };
+                for old_tid in replaced {
+                    self.forwards.remove_all_for_transport(old_tid).await;
+                }
+                self.notify_device_change();
+
                 let devices = self.devices.clone();
                 let change_tx = self.device_change_tx.clone();
+                let reconnect_targets = self.reconnect_targets.clone();
                 let p_serial = serial.clone();
                 let p_usb = usb_path.clone();
-                let p_rev = reverse_registry.clone();
-                let promo_task = tokio::spawn(async move {
-                    match pending.wait().await {
+                let p_rev = reverse_registry;
+                tokio::spawn(async move {
+                    let _active_guard = ActiveResetGuard(active);
+                    let wait_res = tokio::select! {
+                        _ = cancel_rx.wait_for(|&c| c) => {
+                            // Entry was disconnected or replaced; dropping `pending` aborts its reader.
+                            return;
+                        }
+                        res = pending.wait() => res,
+                    };
+                    match wait_res {
                         Ok((session, incoming_rx)) => {
                             let mut map = devices.lock().await;
                             let still_pending = map
@@ -355,11 +477,15 @@ impl DeviceManager {
                             let state = DeviceState::from_banner_connection_type(
                                 &session.banner().connection_type,
                             );
-                            info!(serial = %p_serial, transport_id, "unauthorized device approved and now online");
+                            info!(
+                                serial = %p_serial,
+                                transport_id,
+                                "unauthorized device approved and now online"
+                            );
                             map.insert(
                                 transport_id,
                                 Arc::new(ManagedDevice {
-                                    serial: p_serial,
+                                    serial: p_serial.clone(),
                                     transport_id,
                                     kind,
                                     state,
@@ -367,10 +493,17 @@ impl DeviceManager {
                                     session: Some(session),
                                     reverse_registry: p_rev,
                                     _reverse_task: Some(rev_task),
-                                    _pending_auth_task: None,
+                                    pending_auth_cancel: None,
+                                    pending_auth_active: None,
                                 }),
                             );
                             drop(map);
+                            if reconnect_on_online && !p_serial.starts_with("emulator-") {
+                                reconnect_targets
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(p_serial);
+                            }
                             let _ = change_tx.send(());
                         }
                         Err(e) => {
@@ -388,21 +521,12 @@ impl DeviceManager {
                         }
                     }
                 });
-                Arc::new(ManagedDevice {
-                    serial: serial.clone(),
-                    transport_id,
-                    kind,
-                    state: DeviceState::Unauthorized,
-                    usb_path: usb_path.clone(),
-                    session: None,
-                    reverse_registry,
-                    _reverse_task: None,
-                    _pending_auth_task: Some(promo_task),
-                })
+
+                Ok(managed)
             }
             Err(HostError::Unauthorized) => {
                 warn!(%serial, "device unauthorized");
-                Arc::new(ManagedDevice {
+                let managed = Arc::new(ManagedDevice {
                     serial: serial.clone(),
                     transport_id,
                     kind,
@@ -411,23 +535,24 @@ impl DeviceManager {
                     session: None,
                     reverse_registry,
                     _reverse_task: None,
-                    _pending_auth_task: None,
-                })
+                    pending_auth_cancel: None,
+                    pending_auth_active: None,
+                });
+                let replaced = {
+                    let mut map = self.devices.lock().await;
+                    let displaced =
+                        Self::remove_same_endpoint(&mut map, kind, &serial, usb_path.as_deref());
+                    map.insert(transport_id, managed.clone());
+                    displaced
+                };
+                for old_tid in replaced {
+                    self.forwards.remove_all_for_transport(old_tid).await;
+                }
+                self.notify_device_change();
+                Ok(managed)
             }
-            Err(e) => return Err(e),
-        };
-
-        let mut map = self.devices.lock().await;
-        let replaced = Self::remove_same_endpoint(&mut map, kind, &serial, usb_path.as_deref());
-        drop(map);
-        // AOSP removes a transport's forwards when it goes away: the replaced session is dead,
-        // so its listeners must not keep the ports (before the new device is published).
-        for s in &replaced {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+            Err(e) => Err(e),
         }
-        self.devices.lock().await.insert(transport_id, managed.clone());
-        self.notify_device_change();
-        Ok(managed)
     }
 
     /// Canonicalize a TCP target address (handles IPv4, bare IPv6, bracketed IPv6, optional port).
@@ -448,66 +573,105 @@ impl DeviceManager {
         }
     }
 
-    /// Connect to a TCP/IP `adbd` (e.g. `127.0.0.1:5555`).
+    /// Connect to a TCP/IP (or VSOCK) `adbd` (e.g. `127.0.0.1:5555`, `vsock:3:5555`).
     /// Returns `(device, already_connected)` without clobbering an already-live session.
+    ///
+    /// On unauthorized devices, keeps the pending `Unauthorized` entry alive in `self.devices`
+    /// (so `adb devices` shows `unauthorized` and tapping Allow promotes it live) while returning
+    /// `Err(HostError::Unauthorized)` so `adb connect` reports `"failed to authenticate to ..."`
+    /// instead of `"connected to ..."` and does not register the unapproved target for auto-reconnect.
     pub async fn connect_tcp_device_checked(
         &self,
         addr: &str,
+    ) -> Result<(Arc<ManagedDevice>, bool)> {
+        self.connect_tcp_device_inner(addr, true).await
+    }
+
+    async fn connect_tcp_device_inner(
+        &self,
+        addr: &str,
+        add_reconnect: bool,
     ) -> Result<(Arc<ManagedDevice>, bool)> {
         // AOSP host: `adb connect vsock:<cid>:<port>`.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some((cid, port)) = adb_transport::vsock::parse_vsock_serial(addr) {
             let serial = format!("vsock:{cid}:{port}");
-            if let Some(existing) = self.devices.lock().await.values().find(|d| {
-                d.serial == serial && d.session.as_ref().is_some_and(|s| s.is_alive())
-            }) {
-                return Ok((existing.clone(), true));
+            let ep_lock = self.endpoint_connect_lock(&serial);
+            let _guard = ep_lock.lock().await;
+
+            if let Some(existing) = self.find_existing_local(&serial).await? {
+                return Ok((existing, true));
             }
             let stream = adb_transport::vsock::connect(cid, port).await?;
-            let (r, w) = adb_transport::from_tcp_stream(stream);
+            let (r, w) = adb_transport::from_vsock_stream(stream);
             let dev = self
-                .attach_transport(
+                .attach_transport_inner(
                     serial.clone(),
                     DeviceKind::Local,
                     None,
-                    PacketReader::Tcp(r),
-                    PacketWriter::Tcp(w),
+                    PacketReader::Vsock(r),
+                    PacketWriter::Vsock(w),
+                    add_reconnect,
                 )
                 .await?;
-            self.reconnect_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(serial);
+            if dev.state == DeviceState::Unauthorized {
+                return Err(HostError::Unauthorized);
+            }
+            if add_reconnect {
+                self.reconnect_targets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(serial);
+            }
             return Ok((dev, false));
         }
+
         let canonical = Self::canonicalize_tcp_addr(addr);
-        {
-            let map = self.devices.lock().await;
-            if let Some(existing) = map.values().find(|d| {
-                d.kind == DeviceKind::Local
-                    && d.serial == canonical
-                    && d.session.as_ref().map(|s| s.is_alive()).unwrap_or(false)
-            }) {
-                return Ok((existing.clone(), true));
-            }
+        let ep_lock = self.endpoint_connect_lock(&canonical);
+        let _guard = ep_lock.lock().await;
+
+        if let Some(existing) = self.find_existing_local(&canonical).await? {
+            return Ok((existing, true));
         }
         let (r, w) = connect_tcp(&canonical).await?;
+        let reconnect_on_online = add_reconnect && !canonical.starts_with("emulator-");
         let dev = self
-            .attach_transport(
+            .attach_transport_inner(
                 canonical.clone(),
                 DeviceKind::Local,
                 None,
                 PacketReader::Tcp(r),
                 PacketWriter::Tcp(w),
+                reconnect_on_online,
             )
             .await?;
-        if !canonical.starts_with("emulator-") {
+        if dev.state == DeviceState::Unauthorized {
+            return Err(HostError::Unauthorized);
+        }
+        if reconnect_on_online {
             self.reconnect_targets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(canonical);
         }
         Ok((dev, false))
+    }
+
+    /// Check whether `serial` is already live (`Ok(Some(dev))`) or awaiting user approval
+    /// (`Err(HostError::Unauthorized)` — reusing the pending prompt without redialing).
+    async fn find_existing_local(&self, serial: &str) -> Result<Option<Arc<ManagedDevice>>> {
+        let map = self.devices.lock().await;
+        for d in map.values() {
+            if d.kind == DeviceKind::Local && d.serial == serial {
+                if d.session.as_ref().is_some_and(|s| s.is_alive()) {
+                    return Ok(Some(d.clone()));
+                }
+                if d.state == DeviceState::Unauthorized && d.is_pending_auth_active() {
+                    return Err(HostError::Unauthorized);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Connect to a TCP/IP `adbd` (e.g. `127.0.0.1:5555`).
@@ -519,12 +683,15 @@ impl DeviceManager {
     /// Open and attach a discovered USB ADB device.
     pub async fn connect_usb_device(&self, info: &UsbAdbDeviceInfo) -> Result<Arc<ManagedDevice>> {
         let usb_path = info.usb_path();
+        let ep_lock = self.endpoint_connect_lock(&format!("usb:{usb_path}"));
+        let _guard = ep_lock.lock().await;
         {
             let map = self.devices.lock().await;
             if let Some(existing) = map.values().find(|d| {
                 d.kind == DeviceKind::Usb
                     && d.usb_path.as_deref() == Some(usb_path.as_str())
-                    && d.session.as_ref().map(|s| s.is_alive()).unwrap_or(false)
+                    && (d.session.as_ref().is_some_and(|s| s.is_alive())
+                        || (d.state == DeviceState::Unauthorized && d.is_pending_auth_active()))
             }) {
                 return Ok(existing.clone());
             }
@@ -551,56 +718,65 @@ impl DeviceManager {
 
     async fn register_usb_no_permissions(&self, info: &UsbAdbDeviceInfo) {
         let usb_path = info.usb_path();
-        let mut map = self.devices.lock().await;
-        if map.values().any(|d| {
-            d.kind == DeviceKind::Usb
-                && d.usb_path.as_deref() == Some(usb_path.as_str())
-                && d.state == DeviceState::NoPermissions
-        }) {
-            return;
-        }
-        let transport_id = self.alloc_transport_id();
-        let managed = Arc::new(ManagedDevice {
-            serial: info.serial.clone(),
-            transport_id,
-            kind: DeviceKind::Usb,
-            state: DeviceState::NoPermissions,
-            usb_path: Some(usb_path.clone()),
-            session: None,
-            reverse_registry: Arc::new(ReverseRegistry::new()),
-            _reverse_task: None,
-            _pending_auth_task: None,
-        });
-        let replaced =
-            Self::remove_same_endpoint(&mut map, DeviceKind::Usb, &info.serial, Some(&usb_path));
-        map.insert(transport_id, managed);
-        drop(map);
-        for s in &replaced {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+        let replaced = {
+            let mut map = self.devices.lock().await;
+            if map.values().any(|d| {
+                d.kind == DeviceKind::Usb
+                    && d.usb_path.as_deref() == Some(usb_path.as_str())
+                    && d.state == DeviceState::NoPermissions
+            }) {
+                return;
+            }
+            let transport_id = self.alloc_transport_id();
+            let managed = Arc::new(ManagedDevice {
+                serial: info.serial.clone(),
+                transport_id,
+                kind: DeviceKind::Usb,
+                state: DeviceState::NoPermissions,
+                usb_path: Some(usb_path.clone()),
+                session: None,
+                reverse_registry: Arc::new(ReverseRegistry::new()),
+                _reverse_task: None,
+                pending_auth_cancel: None,
+                pending_auth_active: None,
+            });
+            let displaced = Self::remove_same_endpoint(
+                &mut map,
+                DeviceKind::Usb,
+                &info.serial,
+                Some(&usb_path),
+            );
+            map.insert(transport_id, managed);
+            displaced
+        };
+        for old_tid in replaced {
+            self.forwards.remove_all_for_transport(old_tid).await;
         }
         self.notify_device_change();
     }
 
     /// Remove any tracked USB devices whose physical `usb_path` is no longer present on the bus.
     pub async fn prune_missing_usb_paths(&self, present_paths: &HashSet<String>) {
-        let mut map = self.devices.lock().await;
-        let gone: Vec<(u64, String)> = map
-            .iter()
-            .filter(|(_, d)| {
-                d.kind == DeviceKind::Usb
-                    && d.usb_path
-                        .as_deref()
-                        .map(|p| !present_paths.contains(p))
-                        .unwrap_or(true)
-            })
-            .map(|(id, d)| (*id, d.serial.clone()))
-            .collect();
-        for (id, _) in &gone {
-            map.remove(id);
-        }
-        drop(map);
-        for (_, s) in &gone {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+        let gone: Vec<u64> = {
+            let mut map = self.devices.lock().await;
+            let gone: Vec<u64> = map
+                .iter()
+                .filter(|(_, d)| {
+                    d.kind == DeviceKind::Usb
+                        && d.usb_path
+                            .as_deref()
+                            .map(|p| !present_paths.contains(p))
+                            .unwrap_or(true)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &gone {
+                map.remove(id);
+            }
+            gone
+        };
+        for tid in &gone {
+            self.forwards.remove_all_for_transport(*tid).await;
         }
         if !gone.is_empty() {
             self.notify_device_change();
@@ -609,87 +785,104 @@ impl DeviceManager {
 
     /// Remove any tracked USB devices whose serial is no longer present on the bus.
     pub async fn prune_missing_usb(&self, present_serials: &HashSet<String>) {
-        let mut map = self.devices.lock().await;
-        let gone: Vec<(u64, String)> = map
-            .iter()
-            .filter(|(_, d)| d.kind == DeviceKind::Usb && !present_serials.contains(&d.serial))
-            .map(|(id, d)| (*id, d.serial.clone()))
-            .collect();
-        for (id, _) in &gone {
-            map.remove(id);
-        }
-        drop(map);
-        for (_, s) in &gone {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+        let gone: Vec<u64> = {
+            let mut map = self.devices.lock().await;
+            let gone: Vec<u64> = map
+                .iter()
+                .filter(|(_, d)| d.kind == DeviceKind::Usb && !present_serials.contains(&d.serial))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &gone {
+                map.remove(id);
+            }
+            gone
+        };
+        for tid in &gone {
+            self.forwards.remove_all_for_transport(*tid).await;
         }
         if !gone.is_empty() {
             self.notify_device_change();
         }
     }
 
-    /// Disconnect a specific serial (or all TCP/IP non-emulator devices if `serial` is `None`).
+    /// Disconnect a specific TCP/VSOCK serial (or all non-emulator TCP/VSOCK devices if `None`).
+    ///
+    /// Never disconnects USB devices or local emulators, and always clears matching entries
+    /// from `reconnect_targets` even when the device is currently offline.
     pub async fn disconnect(&self, serial: Option<&str>) -> bool {
-        let mut map = self.devices.lock().await;
-        let removed_entries: Vec<(u64, String)> = match serial {
-            Some(s) => {
-                let canon = Self::canonicalize_tcp_addr(s);
-                let exact_ids: Vec<(u64, String)> = map
-                    .iter()
-                    .filter(|(_, d)| d.serial == s)
-                    .map(|(id, d)| (*id, d.serial.clone()))
-                    .collect();
-                if !exact_ids.is_empty() {
-                    exact_ids
-                } else {
-                    map.iter()
-                        .filter(|(_, d)| d.serial == canon)
-                        .map(|(id, d)| (*id, d.serial.clone()))
-                        .collect()
-                }
-            }
-            None => {
-                // Upstream `adb disconnect` (no args) only drops `adb connect`-ed TCP transports,
-                // never locally-scanned emulators.
-                map.iter()
-                    .filter(|(_, d)| d.kind == DeviceKind::Local && !d.serial.starts_with("emulator-"))
-                    .map(|(id, d)| (*id, d.serial.clone()))
-                    .collect()
-            }
+        let is_disconnectable = |d: &ManagedDevice| {
+            d.kind == DeviceKind::Local && !d.serial.starts_with("emulator-")
         };
-        for (id, _) in &removed_entries {
-            map.remove(id);
-        }
-        drop(map);
+        let removed_entries: Vec<(u64, String)> = {
+            let mut map = self.devices.lock().await;
+            let list: Vec<(u64, String)> = match serial {
+                Some(s) => {
+                    let canon = Self::canonicalize_tcp_addr(s);
+                    let exact_ids: Vec<(u64, String)> = map
+                        .iter()
+                        .filter(|(_, d)| is_disconnectable(d) && d.serial == s)
+                        .map(|(id, d)| (*id, d.serial.clone()))
+                        .collect();
+                    if !exact_ids.is_empty() {
+                        exact_ids
+                    } else {
+                        map.iter()
+                            .filter(|(_, d)| is_disconnectable(d) && d.serial == canon)
+                            .map(|(id, d)| (*id, d.serial.clone()))
+                            .collect()
+                    }
+                }
+                None => map
+                    .iter()
+                    .filter(|(_, d)| is_disconnectable(d))
+                    .map(|(id, d)| (*id, d.serial.clone()))
+                    .collect(),
+            };
+            for (id, _) in &list {
+                map.remove(id);
+            }
+            list
+        };
+        let mut removed_from_reconnect = false;
         {
-            let mut rt = self.reconnect_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self
+                .reconnect_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match serial {
-                None => rt.clear(),
-                Some(_) => {
-                    for (_, s) in &removed_entries {
-                        rt.remove(s);
+                None => {
+                    removed_from_reconnect = !rt.is_empty();
+                    rt.clear();
+                }
+                Some(s) => {
+                    let canon = Self::canonicalize_tcp_addr(s);
+                    removed_from_reconnect |= rt.remove(s);
+                    removed_from_reconnect |= rt.remove(&canon);
+                    for (_, rem_s) in &removed_entries {
+                        removed_from_reconnect |= rt.remove(rem_s);
                     }
                 }
             }
         }
-        for (_, s) in &removed_entries {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+        for (tid, _) in &removed_entries {
+            self.forwards.remove_all_for_transport(*tid).await;
         }
         if !removed_entries.is_empty() {
             self.notify_device_change();
             true
         } else {
-            false
+            removed_from_reconnect
         }
     }
 
-    /// True if `serial` is tracked as live, awaiting interactive approval, or explicitly detached.
+    /// True if `serial` is tracked as live, actively awaiting interactive approval, or detached.
     pub async fn is_tracked_or_detached(&self, serial: &str) -> bool {
         let map = self.devices.lock().await;
         map.values().any(|d| {
             d.serial == serial
                 && (d.state == DeviceState::Detached
-                    || (d.state == DeviceState::Unauthorized && d._pending_auth_task.is_some())
-                    || d.session.as_ref().map(|s| s.is_alive()).unwrap_or(false))
+                    || (d.state == DeviceState::Unauthorized && d.is_pending_auth_active())
+                    || d.session.as_ref().is_some_and(|s| s.is_alive()))
         })
     }
 
@@ -700,31 +893,34 @@ impl DeviceManager {
             d.kind == DeviceKind::Usb
                 && d.usb_path.as_deref() == Some(usb_path)
                 && (d.state == DeviceState::Detached
-                    || (d.state == DeviceState::Unauthorized && d._pending_auth_task.is_some())
-                    || d.session.as_ref().map(|s| s.is_alive()).unwrap_or(false))
+                    || (d.state == DeviceState::Unauthorized && d.is_pending_auth_active())
+                    || d.session.as_ref().is_some_and(|s| s.is_alive()))
         })
     }
 
-    /// Prune any devices whose transport has closed.
+    /// Prune any devices whose transport has closed or whose pending auth task finished.
     pub async fn prune_dead(&self) {
-        let mut map = self.devices.lock().await;
-        let dead: Vec<(u64, String)> = map
-            .iter()
-            .filter(|(_, d)| {
-                d.session
-                    .as_ref()
-                    .map(|s| !s.is_alive())
-                    .unwrap_or(false)
-            })
-            .map(|(id, d)| (*id, d.serial.clone()))
-            .collect();
-        for (id, s) in &dead {
-            debug!(serial = %s, transport_id = *id, "pruning disconnected device");
-            map.remove(id);
-        }
-        drop(map);
-        for (_, s) in &dead {
-            self.forwards.remove_all_for_serial(Some(s)).await;
+        let dead: Vec<u64> = {
+            let mut map = self.devices.lock().await;
+            let dead: Vec<(u64, String)> = map
+                .iter()
+                .filter(|(_, d)| {
+                    d.session.as_ref().is_some_and(|s| !s.is_alive())
+                        || (d.state == DeviceState::Unauthorized
+                            && d.pending_auth_active
+                                .as_ref()
+                                .is_some_and(|a| !a.load(Ordering::Acquire)))
+                })
+                .map(|(id, d)| (*id, d.serial.clone()))
+                .collect();
+            for (id, s) in &dead {
+                debug!(serial = %s, transport_id = *id, "pruning disconnected device");
+                map.remove(id);
+            }
+            dead.into_iter().map(|(id, _)| id).collect()
+        };
+        for tid in &dead {
+            self.forwards.remove_all_for_transport(*tid).await;
         }
         if !dead.is_empty() {
             self.notify_device_change();
@@ -734,12 +930,13 @@ impl DeviceManager {
     pub async fn has_live_serial(&self, serial: &str) -> bool {
         let map = self.devices.lock().await;
         map.values().any(|d| {
-            d.serial == serial && d.session.as_ref().map(|s| s.is_alive()).unwrap_or(false)
+            d.serial == serial && d.session.as_ref().is_some_and(|s| s.is_alive())
         })
     }
 
     /// Connect to a local Android Emulator ADB port and map it to `emulator-<port-1>`.
     pub async fn connect_emulator_port(&self, adb_port: u16) -> Result<Arc<ManagedDevice>> {
+        self.emulator_registry.register_port(adb_port);
         let serial = crate::emulator::emulator_serial_for_adb_port(adb_port);
         let addr = format!("127.0.0.1:{adb_port}");
         let (r, w) = connect_tcp(&addr).await?;
@@ -791,7 +988,7 @@ impl DeviceManager {
     }
 
     /// Resolve a device in ANY state (including `recovery`, `sideload`, `offline`, `unauthorized`)
-    /// for `host:wait-for-*` and `host:get-state`.
+    /// for `host:get-state`, `host:get-serialno`, etc.
     pub async fn resolve_device_any_state(
         &self,
         target: &TransportTarget,
@@ -806,11 +1003,37 @@ impl DeviceManager {
             0 if had_noperm => Err(HostError::NoPermissions),
             0 => Err(not_found_error(target)),
             1 => Ok(matched.into_iter().next().unwrap()),
-            _ => Err(HostError::AmbiguousDevice(match target {
-                TransportTarget::Local => "more than one emulator",
-                TransportTarget::Any => "more than one device/emulator",
-                _ => "more than one device",
-            })),
+            _ => Err(ambiguous_error(target)),
+        }
+    }
+
+    /// Resolve a device matching `target` and state constraints for `host:wait-for-*`.
+    ///
+    /// - When `is_disconnect` is `true`, matches devices regardless of state so callers wait until
+    ///   none match (`DeviceNotFound`).
+    /// - When `is_disconnect` is `false`, filters candidates to `desired_state` (or online states
+    ///   when `desired_state` is `None`, matching AOSP `kCsAny`) so e.g. `wait-for-recovery` is
+    ///   not blocked as ambiguous by another device in `device` state.
+    pub async fn resolve_device_for_wait(
+        &self,
+        target: &TransportTarget,
+        desired_state: Option<DeviceState>,
+        is_disconnect: bool,
+    ) -> Result<Arc<ManagedDevice>> {
+        self.prune_dead().await;
+        let map = self.devices.lock().await;
+        let mut matched = match_target(&map, target);
+        matched.retain(|d| d.state != DeviceState::NoPermissions);
+        if !is_disconnect {
+            match desired_state {
+                Some(st) => matched.retain(|d| d.state == st),
+                None => matched.retain(|d| d.state.is_online()),
+            }
+        }
+        match matched.len() {
+            0 => Err(not_found_error(target)),
+            1 => Ok(matched.into_iter().next().unwrap()),
+            _ => Err(ambiguous_error(target)),
         }
     }
 
@@ -821,7 +1044,7 @@ impl DeviceManager {
         let tid = dev.transport_id;
         let kind = dev.kind;
         self.devices.lock().await.remove(&tid);
-        self.forwards.remove_all_for_serial(Some(&serial)).await;
+        self.forwards.remove_all_for_transport(tid).await;
         self.notify_device_change();
         if kind == DeviceKind::Local {
             if let Some(console_port) = crate::emulator::emulator_console_port(&serial) {
@@ -853,10 +1076,14 @@ impl DeviceManager {
         let mut msgs = Vec::new();
         for (tid, serial, kind) in targets {
             self.devices.lock().await.remove(&tid);
-            self.forwards.remove_all_for_serial(Some(&serial)).await;
+            self.forwards.remove_all_for_transport(tid).await;
             self.notify_device_change();
             if kind == DeviceKind::Local {
-                let _ = self.connect_tcp_device(&serial).await;
+                if let Some(console_port) = crate::emulator::emulator_console_port(&serial) {
+                    let _ = self.connect_emulator_port(console_port + 1).await;
+                } else {
+                    let _ = self.connect_tcp_device(&serial).await;
+                }
             }
             msgs.push(format!("reconnecting {serial}"));
         }
@@ -877,18 +1104,23 @@ impl DeviceManager {
             session: None,
             reverse_registry: Arc::new(ReverseRegistry::new()),
             _reverse_task: None,
-            _pending_auth_task: None,
+            pending_auth_cancel: None,
+            pending_auth_active: None,
         });
-        self.forwards.remove_all_for_serial(Some(&serial)).await;
+        self.forwards.remove_all_for_transport(tid).await;
         self.devices.lock().await.insert(tid, detached);
         self.notify_device_change();
         Ok(format!("{serial} detached"))
     }
 
-    /// Re-attach a previously detached device.
+    /// Re-attach a previously detached device (no-op if already attached & online).
     pub async fn attach_device(&self, target: &TransportTarget) -> Result<String> {
         let dev = self.resolve_device_any_state(target).await?;
         let serial = dev.serial.clone();
+        if dev.state != DeviceState::Detached && dev.session.as_ref().is_some_and(|s| s.is_alive())
+        {
+            return Ok(format!("{serial} attached"));
+        }
         let tid = dev.transport_id;
         let kind = dev.kind;
         if kind == DeviceKind::Local {
@@ -991,6 +1223,14 @@ fn match_target(
             .collect(),
         TransportTarget::Any => map.values().cloned().collect(),
     }
+}
+
+fn ambiguous_error(target: &TransportTarget) -> HostError {
+    HostError::AmbiguousDevice(match target {
+        TransportTarget::Local => "more than one emulator",
+        TransportTarget::Any => "more than one device/emulator",
+        _ => "more than one device",
+    })
 }
 
 /// AOSP-exact `FAIL` strings for unmatched targets (parsed by DDMLib / Android Studio / scrcpy).
