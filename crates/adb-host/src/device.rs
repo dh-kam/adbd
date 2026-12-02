@@ -50,6 +50,12 @@ pub enum DeviceState {
     Rescue,
     Bootloader,
     Detached,
+    /// AOSP `kCsConnecting`.
+    Connecting,
+    /// AOSP `kCsAuthorizing`: AUTH token received, signing with our keys.
+    Authorizing,
+    /// AOSP `kCsHost` (the peer's banner says `host`).
+    Host,
 }
 
 impl DeviceState {
@@ -64,7 +70,41 @@ impl DeviceState {
             Self::Rescue => "rescue",
             Self::Bootloader => "bootloader",
             Self::Detached => "detached",
+            Self::Connecting => "connecting",
+            Self::Authorizing => "authorizing",
+            Self::Host => "host",
         }
+    }
+
+    /// AOSP `to_string(ConnectionState)`: like [`Self::as_str`] but `no permissions` carries the
+    /// udev help text (`UsbNoPermissionsShortHelpText()`).
+    pub fn display(self) -> String {
+        match self {
+            Self::NoPermissions => crate::error::usb_no_permissions_short_help_text(),
+            other => other.as_str().to_string(),
+        }
+    }
+
+    pub(crate) fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        const ALL: [DeviceState; 12] = [
+            DeviceState::Device,
+            DeviceState::Unauthorized,
+            DeviceState::Offline,
+            DeviceState::NoPermissions,
+            DeviceState::Recovery,
+            DeviceState::Sideload,
+            DeviceState::Rescue,
+            DeviceState::Bootloader,
+            DeviceState::Detached,
+            DeviceState::Connecting,
+            DeviceState::Authorizing,
+            DeviceState::Host,
+        ];
+        ALL.get(v as usize).copied().unwrap_or(DeviceState::Offline)
     }
 
     pub fn from_banner_connection_type(conn_type: &str) -> Self {
@@ -73,14 +113,21 @@ impl DeviceState {
             "sideload" => Self::Sideload,
             "rescue" => Self::Rescue,
             "bootloader" => Self::Bootloader,
-            _ => Self::Device,
+            "device" => Self::Device,
+            // AOSP `parse_banner`: any other connection type is `kCsHost`.
+            _ => Self::Host,
         }
     }
 
     pub fn is_online(self) -> bool {
         matches!(
             self,
-            Self::Device | Self::Recovery | Self::Rescue | Self::Sideload | Self::Bootloader
+            Self::Device
+                | Self::Recovery
+                | Self::Rescue
+                | Self::Sideload
+                | Self::Bootloader
+                | Self::Host
         )
     }
 
@@ -96,6 +143,9 @@ impl DeviceState {
             Self::Rescue => ConnectionState::Rescue,
             Self::Bootloader => ConnectionState::Bootloader,
             Self::Detached => ConnectionState::Detached,
+            Self::Connecting => ConnectionState::Connecting,
+            Self::Authorizing => ConnectionState::Authorizing,
+            Self::Host => ConnectionState::Host,
         }
     }
 }
@@ -433,8 +483,34 @@ impl DeviceSession {
         kind: DeviceKind,
         usb_path: Option<String>,
         reader: PacketReader,
+        writer: PacketWriter,
+        config: HandshakeConfig,
+    ) -> Result<ConnectOutcome> {
+        Self::connect_or_pending_with_progress(
+            serial,
+            transport_id,
+            kind,
+            usb_path,
+            reader,
+            writer,
+            config,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::connect_or_pending`], publishing AOSP handshake progress into `progress`
+    /// (`DeviceState::Authorizing` once the device sends `AUTH(TOKEN)`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_or_pending_with_progress(
+        serial: String,
+        transport_id: u64,
+        kind: DeviceKind,
+        usb_path: Option<String>,
+        reader: PacketReader,
         mut writer: PacketWriter,
         config: HandshakeConfig,
+        progress: Option<Arc<std::sync::atomic::AtomicU8>>,
     ) -> Result<ConnectOutcome> {
         let features: Vec<&str> = if config.enable_delayed_ack {
             HOST_FEATURES.to_vec()
@@ -512,6 +588,9 @@ impl DeviceSession {
                         debug!(%serial, "mTLS (STLS) upgrade complete; awaiting device CNXN");
                     }
                     Command::Auth if pkt.header.arg0 == AUTH_TOKEN => {
+                        if let Some(p) = &progress {
+                            p.store(DeviceState::Authorizing.to_u8(), Ordering::Release);
+                        }
                         let keys = match &mut key_candidates {
                             Some(k) => k,
                             None => key_candidates
@@ -1004,31 +1083,22 @@ impl DeviceSession {
         self.shared.tx_sched.send_control(Packet::clse(0, remote_id));
     }
 
-    /// Format a `devices -l` info suffix (sanitizing spaces/special chars to `_` per AOSP).
+    /// Format a `devices -l` info suffix (AOSP `append_transport`: `model:` maps every
+    /// non-alphanumeric byte to `_`, `product:`/`device:` only `\n`).
     pub fn format_long_info(&self) -> String {
-        fn sanitize_qualifier(s: &str) -> String {
-            s.chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        }
         let mut parts = Vec::new();
         if let Some(usb) = &self.shared.usb_path {
-            parts.push(format!("usb:{usb}"));
+            parts.push(format!("usb:{}", crate::manager::sanitize(usb, false)));
         }
-        if let Some(p) = self.shared.banner.product() {
-            parts.push(format!("product:{}", sanitize_qualifier(p)));
-        }
-        if let Some(m) = self.shared.banner.model() {
-            parts.push(format!("model:{}", sanitize_qualifier(m)));
-        }
-        if let Some(d) = self.shared.banner.device() {
-            parts.push(format!("device:{}", sanitize_qualifier(d)));
+        let b = &self.shared.banner;
+        for (key, value, alnum) in [
+            ("product:", b.product(), false),
+            ("model:", b.model(), true),
+            ("device:", b.device(), false),
+        ] {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                parts.push(format!("{key}{}", crate::manager::sanitize(v, alnum)));
+            }
         }
         parts.push(format!("transport_id:{}", self.shared.transport_id));
         parts.join(" ")

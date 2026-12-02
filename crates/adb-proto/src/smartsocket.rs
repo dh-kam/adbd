@@ -105,7 +105,13 @@ pub async fn read_status<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ForwardSpec {
     Tcp(u16),
+    /// AOSP `tcp:<host>:<port>` / `tcp:[<v6>]:<port>` / `tcp:<host>` (port 5555), stored as
+    /// `(port, host)`.
     TcpHost(u16, String),
+    /// AOSP `local:<path>` (host: filesystem namespace; device: reserved namespace).
+    Local(String),
+    /// AOSP listen spec `vsock:<port>` (any CID).
+    VsockPort(u32),
     LocalAbstract(String),
     LocalReserved(String),
     LocalFilesystem(String),
@@ -138,18 +144,23 @@ fn has_forbidden_forward_chars(s: &str) -> bool {
 impl ForwardSpec {
     pub fn parse(s: &str) -> Result<Self> {
         if let Some(rest) = s.strip_prefix("tcp:") {
-            if let Some((port_str, host)) = rest.split_once(':') {
-                if has_forbidden_forward_chars(host) || host.chars().any(char::is_whitespace) {
-                    return Err(ProtoError::InvalidForwardSpec(s.to_string()));
-                }
-                let port = parse_ascii_u16(port_str)
-                    .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
-                Ok(Self::TcpHost(port, host.to_string()))
-            } else {
+            // AOSP `parse_tcp_socket_spec`: `tcp:<port>`, else `ParseNetAddress(<rest>)`.
+            if rest.bytes().all(|b| b.is_ascii_digit()) {
                 let port = parse_ascii_u16(rest)
                     .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
-                Ok(Self::Tcp(port))
+                return Ok(Self::Tcp(port));
             }
+            if has_forbidden_forward_chars(rest) || rest.chars().any(char::is_whitespace) {
+                return Err(ProtoError::InvalidForwardSpec(s.to_string()));
+            }
+            let (host, port) = parse_net_address_with_default(rest, 5555)
+                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            Ok(Self::TcpHost(port, host))
+        } else if let Some(path) = s.strip_prefix("local:") {
+            if has_forbidden_forward_chars(path) {
+                return Err(ProtoError::InvalidForwardSpec(s.to_string()));
+            }
+            Ok(Self::Local(path.to_string()))
         } else if let Some(name) = s.strip_prefix("localabstract:") {
             if has_forbidden_forward_chars(name) {
                 return Err(ProtoError::InvalidForwardSpec(s.to_string()));
@@ -166,9 +177,11 @@ impl ForwardSpec {
             }
             Ok(Self::LocalFilesystem(path.to_string()))
         } else if let Some(rest) = s.strip_prefix("vsock:") {
-            let (cid_s, port_s) = rest
-                .split_once(':')
-                .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
+            let Some((cid_s, port_s)) = rest.split_once(':') else {
+                let port = parse_ascii_u32(rest)
+                    .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
+                return Ok(Self::VsockPort(port));
+            };
             let cid = parse_ascii_u32(cid_s)
                 .ok_or_else(|| ProtoError::InvalidForwardSpec(s.to_string()))?;
             let port = parse_ascii_u32(port_s)
@@ -205,7 +218,10 @@ impl ForwardSpec {
     pub fn to_wire_string(&self) -> String {
         match self {
             Self::Tcp(p) => format!("tcp:{p}"),
-            Self::TcpHost(p, h) => format!("tcp:{p}:{h}"),
+            Self::TcpHost(p, h) if h.contains(':') => format!("tcp:[{h}]:{p}"),
+            Self::TcpHost(p, h) => format!("tcp:{h}:{p}"),
+            Self::Local(p) => format!("local:{p}"),
+            Self::VsockPort(p) => format!("vsock:{p}"),
             Self::LocalAbstract(n) => format!("localabstract:{n}"),
             Self::LocalReserved(n) => format!("localreserved:{n}"),
             Self::LocalFilesystem(p) => format!("localfilesystem:{p}"),
@@ -217,6 +233,32 @@ impl ForwardSpec {
             Self::HttpProxy(o) => format!("http-proxy:{o}"),
         }
     }
+}
+
+/// `android::base::ParseNetAddress`: `[v6]:port`, `[v6]`, `host:port` (exactly one `:`), or a
+/// bare host / IPv6 literal (`default_port`). Returns `(host, port)`.
+pub fn parse_net_address_with_default(address: &str, default_port: u16) -> Option<(String, u16)> {
+    let parse_port = |p: &str| parse_ascii_u16(p).filter(|&p| p != 0);
+    if let Some(rest) = address.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host.to_string(), default_port));
+        }
+        return Some((host.to_string(), parse_port(after.strip_prefix(':')?)?));
+    }
+    let (host, port) = if address.matches(':').count() == 1 {
+        let (h, p) = address.split_once(':')?;
+        (h, parse_port(p)?)
+    } else {
+        (address, default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
 }
 
 /// Target selector parsed from a host command prefix (`host:`, `host-serial:`, `host-usb:`, etc.).
@@ -392,9 +434,32 @@ mod tests {
             ForwardSpec::parse("localabstract:my_sock").unwrap(),
             ForwardSpec::LocalAbstract("my_sock".into())
         );
-        assert!(ForwardSpec::parse("tcp:notaport").is_err());
-        assert!(ForwardSpec::parse("tcp:+8080").is_err());
+        // AOSP `parse_tcp_socket_spec`: a non-numeric rest is a `<host>[:port]` (port 5555).
+        assert_eq!(
+            ForwardSpec::parse("tcp:notaport").unwrap(),
+            ForwardSpec::TcpHost(5555, "notaport".into())
+        );
+        assert!(ForwardSpec::parse("tcp:").is_err());
         assert!(ForwardSpec::parse("localabstract:bad;inject").is_err());
         assert!(ForwardSpec::parse("dev:/dev/null;x").is_err());
+    }
+
+    #[test]
+    fn tcp_specs_use_aosp_host_port_order() {
+        assert_eq!(
+            ForwardSpec::parse("tcp:localhost:8080").unwrap(),
+            ForwardSpec::TcpHost(8080, "localhost".into())
+        );
+        assert_eq!(ForwardSpec::parse("tcp:localhost:8080").unwrap().to_wire_string(), "tcp:localhost:8080");
+        assert_eq!(
+            ForwardSpec::parse("tcp:[::1]:9").unwrap().to_wire_string(),
+            "tcp:[::1]:9"
+        );
+        assert_eq!(ForwardSpec::parse("tcp:example").unwrap(), ForwardSpec::TcpHost(5555, "example".into()));
+        assert!(ForwardSpec::parse("tcp:8080:localhost").is_err());
+        assert!(ForwardSpec::parse("tcp:65536").is_err());
+        assert_eq!(ForwardSpec::parse("local:/tmp/s").unwrap(), ForwardSpec::Local("/tmp/s".into()));
+        assert_eq!(ForwardSpec::parse("vsock:5000").unwrap(), ForwardSpec::VsockPort(5000));
+        assert_eq!(ForwardSpec::parse("vsock:2:5000").unwrap(), ForwardSpec::Vsock(2, 5000));
     }
 }

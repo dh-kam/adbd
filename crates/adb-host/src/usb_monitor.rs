@@ -38,6 +38,17 @@ pub fn spawn_usb_monitor_filtered(
     manager: Arc<DeviceManager>,
     one_device: Option<String>,
 ) -> JoinHandle<()> {
+    spawn_usb_monitor_notify(manager, one_device, None)
+}
+
+/// Like [`spawn_usb_monitor_filtered`], firing `initialized` once the initial bus scan finished
+/// and every USB device it found has completed its handshake (AOSP
+/// `adb_notify_device_scan_complete` + `update_transport_status`).
+pub fn spawn_usb_monitor_notify(
+    manager: Arc<DeviceManager>,
+    one_device: Option<String>,
+    initialized: Option<tokio::sync::oneshot::Sender<()>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let last_attempt: Arc<Mutex<HashMap<String, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -51,6 +62,20 @@ pub fn spawn_usb_monitor_filtered(
             one_device.as_deref(),
         )
         .await;
+        if let Some(tx) = initialized {
+            let in_flight = in_flight.clone();
+            let mgr = manager.clone();
+            tokio::spawn(async move {
+                loop {
+                    let busy = !in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                    if !busy && !mgr.has_usb_handshake_in_progress().await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = tx.send(());
+            });
+        }
 
         let watcher = nusb::watch_devices();
         match watcher {

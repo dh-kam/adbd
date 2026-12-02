@@ -355,7 +355,12 @@ impl AdbKeyPair {
                         .collect();
                     paths.sort();
                     for f in paths {
-                        if f.extension().and_then(|e| e.to_str()) != Some("adb_key") {
+                        // AOSP: `EndsWith(name, ".adb_key")`.
+                        if !f
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".adb_key"))
+                        {
                             continue;
                         }
                         if let Ok(k) = Self::from_file(&f) {
@@ -654,17 +659,22 @@ pub fn encode_android_pubkey_raw(pubkey: &RsaPublicKey) -> Result<[u8; ANDROID_P
         .map_err(|_| ProtoError::Auth("unexpected encoded android pubkey length".into()))
 }
 
-pub fn default_adbkey_path() -> Result<PathBuf> {
-    if let Some(android_home) = std::env::var_os("ANDROID_USER_HOME")
-        && !android_home.is_empty()
-    {
-        return Ok(PathBuf::from(android_home).join("adbkey"));
+/// AOSP `adb_get_android_dir_path()`: always `$HOME/.android` (`%USERPROFILE%` on Windows);
+/// `ANDROID_USER_HOME` / `ANDROID_SDK_HOME` are deliberately ignored, like adb.
+pub fn android_dir_path() -> Result<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| ProtoError::Auth("HOME environment variable not set".into()))?;
-    Ok(home.join(".android").join("adbkey"))
+    .filter(|h| !h.is_empty())
+    .map(PathBuf::from)
+    .ok_or_else(|| ProtoError::Auth("HOME environment variable not set".into()))?;
+    Ok(home.join(".android"))
+}
+
+pub fn default_adbkey_path() -> Result<PathBuf> {
+    Ok(android_dir_path()?.join("adbkey"))
 }
 
 pub fn default_user_host() -> String {

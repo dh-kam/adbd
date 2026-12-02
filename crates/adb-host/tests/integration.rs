@@ -1211,14 +1211,19 @@ async fn test_track_devices_long_polling_event_stream() {
         .unwrap();
     assert!(connect_resp.contains("connected to"));
 
-    // 4. Tracker must immediately receive updated snapshot containing the new device
-    let update1 = adb_proto::read_protocol_string(&mut tracker).await.unwrap();
+    // 4. Like AOSP, the transport is listed `offline` while its handshake runs, then `device`.
+    let first = adb_proto::read_protocol_string(&mut tracker).await.unwrap();
     assert!(
-        update1.contains(&adbd.addr.to_string()),
-        "update1 should contain {}: {update1:?}",
+        first.contains(&adbd.addr.to_string()),
+        "first update should contain {}: {first:?}",
         adbd.addr
     );
-    assert!(update1.contains("device"));
+    let mut update1 = first;
+    while !update1.contains("\tdevice") {
+        assert!(update1.contains("\toffline"), "unexpected state: {update1:?}");
+        update1 = adb_proto::read_protocol_string(&mut tracker).await.unwrap();
+    }
+    assert!(update1.contains(&adbd.addr.to_string()));
 
     // 5. Disconnect the device
     let disconnect_resp = client

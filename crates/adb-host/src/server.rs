@@ -152,23 +152,50 @@ fn parse_ipv4_loopback_bind_port(bind_addr: &str) -> Option<u16> {
     }
 }
 
+/// AOSP `MAX_PAYLOAD`: smart-socket requests longer than this (or empty) close the connection.
+const MAX_SMART_SOCKET_REQUEST: usize = adb_proto::MAX_PAYLOAD as usize;
+
+/// Read one smart-socket request (`<4-hex-len><payload>`). `Ok(None)` means AOSP
+/// `smart_socket_enqueue` would tear the connection down silently (EOF, bad hex, length 0 or
+/// above `MAX_PAYLOAD`).
+async fn read_smart_socket_request(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    match stream.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let Some(len) = std::str::from_utf8(&len_buf)
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| usize::from_str_radix(s, 16).ok())
+    else {
+        return Ok(None);
+    };
+    if len == 0 || len > MAX_SMART_SOCKET_REQUEST {
+        debug!(len, "smart socket: bad request size; closing");
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; len];
+    match stream.read_exact(&mut payload).await {
+        Ok(_) => Ok(Some(payload)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn handle_client(
     mut stream: TcpStream,
     manager: Arc<DeviceManager>,
     shutdown: Arc<watch::Sender<bool>>,
 ) -> Result<()> {
-    let mut selected_device: Option<Arc<ManagedDevice>> = None;
+    // AOSP `s->transport`: the transport selected by `host:transport*` / `host:tport:*`.
+    let mut selected: Option<u64> = None;
 
     loop {
         // AOSP treats the request as bytes: route on a lossy view, forward the raw bytes.
-        let request_raw = match adb_proto::read_protocol_bytes(&mut stream).await {
-            Ok(req) => req,
-            Err(adb_proto::ProtoError::Io(e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+        let Some(request_raw) = read_smart_socket_request(&mut stream).await? else {
+            return Ok(());
         };
         let request = String::from_utf8_lossy(&request_raw).into_owned();
 
@@ -182,7 +209,7 @@ async fn handle_client(
                 &shutdown,
                 target,
                 subcmd,
-                &mut selected_device,
+                &mut selected,
             )
             .await?
             {
@@ -192,18 +219,25 @@ async fn handle_client(
         }
 
         // 2. Device-level service commands (requires prior `host:transport*` selection)
-        let Some(dev) = selected_device.as_ref() else {
-            write_fail(&mut stream, "no device selected").await?;
+        let Some(tid) = selected else {
+            write_fail(&mut stream, "device offline (no transport)").await?;
             return Ok(());
         };
-        let Some(session) = dev.session.as_ref() else {
-            write_fail(&mut stream, "device offline or unauthorized").await?;
+        let Some(dev) = manager.get_by_transport_id(tid).await else {
+            write_fail(&mut stream, "device offline (no transport)").await?;
             return Ok(());
+        };
+        let session = match dev.session.as_ref() {
+            Some(s) if dev.current_state().is_online() && s.is_alive() => s.clone(),
+            _ => {
+                write_fail(&mut stream, "device offline (transport offline)").await?;
+                return Ok(());
+            }
         };
 
         // Intercept `reverse:*` to keep `ReverseRegistry` synchronized with `adbd`!
         if request.starts_with("reverse:") {
-            handle_reverse_service(&mut stream, dev, &request).await?;
+            handle_reverse_service(&mut stream, &dev, &request).await?;
             return Ok(());
         }
 
@@ -215,7 +249,9 @@ async fn handle_client(
                 return Ok(());
             }
             Err(e) => {
-                write_fail(&mut stream, &e.to_string()).await?;
+                // AOSP `local_socket_close_notify`: the device refused the OPEN.
+                debug!(%request, "device service OPEN failed: {e}");
+                write_fail(&mut stream, "closed").await?;
                 return Ok(());
             }
         }
@@ -227,64 +263,114 @@ enum HostAction {
     Close,
 }
 
+/// AOSP host requests use `s->transport` when the socket already selected one, else
+/// `acquire_one_transport(type, serial, transport_id, ...)`.
+async fn pick_transport(
+    manager: &Arc<DeviceManager>,
+    target: &TransportTarget,
+    selected: Option<u64>,
+    accept_any_state: bool,
+) -> std::result::Result<Arc<ManagedDevice>, String> {
+    if let Some(tid) = selected {
+        return manager
+            .get_by_transport_id(tid)
+            .await
+            .ok_or_else(|| "device offline (no transport)".to_string());
+    }
+    manager
+        .acquire(target, accept_any_state)
+        .await
+        .map_err(|(e, _)| e.to_string())
+}
+
+/// Write `OKAY` + a length-prefixed payload (AOSP `SendOkay(fd, s)`).
+async fn send_okay_str(stream: &mut TcpStream, s: &str) -> Result<()> {
+    write_okay(stream).await?;
+    write_protocol_string(stream, s).await?;
+    Ok(())
+}
+
+fn format_device_list(list: &[crate::manager::DeviceSummary], long: bool) -> String {
+    list.iter()
+        .map(|d| {
+            let serial = if d.serial.is_empty() { "(no serial number)" } else { d.serial.as_str() };
+            if long {
+                format!("{:<22} {} {}\n", serial, d.state.display(), d.long_info)
+            } else {
+                format!("{}\t{}\n", serial, d.state.display())
+            }
+        })
+        .collect()
+}
+
+/// Wait until the client hangs up (any readable byte is ignored, EOF/error resolves).
+async fn client_gone(stream: &mut TcpStream) {
+    let mut probe = [0u8; 1];
+    loop {
+        match stream.read(&mut probe).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
 async fn handle_host_command(
     stream: &mut TcpStream,
     manager: &Arc<DeviceManager>,
     shutdown: &Arc<watch::Sender<bool>>,
     target: TransportTarget,
     subcmd: &str,
-    selected_device: &mut Option<Arc<ManagedDevice>>,
+    selected: &mut Option<u64>,
 ) -> Result<HostAction> {
-    // Transport selection commands keep the TCP connection open for subsequent device commands.
-    if let Some((sel, send_transport_id)) = parse_transport_select(subcmd) {
-        match manager.resolve_device(&sel).await {
+    if subcmd == "kill" {
+        // AOSP `ADB_REJECT_KILL_SERVER=1`.
+        if std::env::var("ADB_REJECT_KILL_SERVER").as_deref() == Ok("1") {
+            warn!("adb server ignoring kill-server");
+            write_fail(stream, "kill-server rejected by remote server").await?;
+            return Ok(HostAction::Close);
+        }
+        info!("adb server killed by remote request");
+        write_okay(stream).await?;
+        shutdown.send_replace(true);
+        return Ok(HostAction::Close);
+    }
+
+    // Transport selection keeps the TCP connection open for subsequent requests.
+    if subcmd.starts_with("transport") || subcmd.starts_with("tport:") {
+        let (sel, send_transport_id) = match parse_transport_select(subcmd, &target) {
+            Ok(v) => v,
+            Err(msg) => {
+                write_fail(stream, msg).await?;
+                return Ok(HostAction::Close);
+            }
+        };
+        return match manager.acquire(&sel, false).await {
             Ok(dev) => {
                 let tid = dev.transport_id;
-                *selected_device = Some(dev);
+                *selected = Some(tid);
                 write_okay(stream).await?;
                 if send_transport_id {
                     // Modern `host:tport:*` returns an 8-byte LE transport_id after `OKAY`.
                     stream.write_all(&tid.to_le_bytes()).await?;
                     stream.flush().await?;
                 }
-                return Ok(HostAction::Continue);
+                Ok(HostAction::Continue)
             }
-            Err(e) => {
+            Err((e, _)) => {
                 write_fail(stream, &e.to_string()).await?;
-                return Ok(HostAction::Close);
+                Ok(HostAction::Close)
             }
-        }
+        };
     }
 
     match subcmd {
         "version" => {
-            write_okay(stream).await?;
-            write_protocol_string(stream, &format!("{ADB_SERVER_VERSION:04x}")).await?;
+            send_okay_str(stream, &format!("{ADB_SERVER_VERSION:04x}")).await?;
             Ok(HostAction::Close)
         }
-        "kill" => {
-            write_okay(stream).await?;
-            shutdown.send_replace(true);
-            Ok(HostAction::Close)
-        }
-        "devices" => {
+        "devices" | "devices-l" => {
             let list = manager.list_devices().await;
-            let body: String = list
-                .into_iter()
-                .map(|d| format!("{}\t{}\n", d.serial, d.state.as_str()))
-                .collect();
-            write_okay(stream).await?;
-            write_protocol_string(stream, &body).await?;
-            Ok(HostAction::Close)
-        }
-        "devices-l" => {
-            let list = manager.list_devices().await;
-            let body: String = list
-                .into_iter()
-                .map(|d| format!("{:<22} {} {}\n", d.serial, d.state.as_str(), d.long_info))
-                .collect();
-            write_okay(stream).await?;
-            write_protocol_string(stream, &body).await?;
+            send_okay_str(stream, &format_device_list(&list, subcmd == "devices-l")).await?;
             Ok(HostAction::Close)
         }
         "track-devices" | "track-devices-l" => {
@@ -292,44 +378,28 @@ async fn handle_host_command(
             write_okay(stream).await?;
 
             let mut rx = manager.subscribe_device_changes();
-
+            let mut last: Option<String> = None;
             loop {
-                let list = manager.list_devices().await;
-                let body: String = if is_long {
-                    list.into_iter()
-                        .map(|d| format!("{:<22} {} {}\n", d.serial, d.state.as_str(), d.long_info))
-                        .collect()
-                } else {
-                    list.into_iter()
-                        .map(|d| format!("{}\t{}\n", d.serial, d.state.as_str()))
-                        .collect()
-                };
-
-                if write_protocol_string(stream, &body).await.is_err() {
-                    break;
-                }
-
-                let mut probe_buf = [0u8; 1];
-                tokio::select! {
-                    change_res = rx.recv() => {
-                        match change_res {
-                            Ok(()) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = wait_shutdown(shutdown) => {
+                let body = format_device_list(&manager.list_devices().await, is_long);
+                // AOSP `device_tracker_send` only sends when the list changed.
+                if last.as_deref() != Some(body.as_str()) {
+                    if write_protocol_string(stream, &body).await.is_err() {
                         break;
                     }
-                    read_res = stream.read(&mut probe_buf) => {
-                        match read_res {
-                            Ok(0) | Err(_) => break,
-                            _ => {}
+                    last = Some(body);
+                }
+                tokio::select! {
+                    change_res = rx.recv() => {
+                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = change_res {
+                            break;
                         }
                     }
+                    // Handshake progress (`offline` -> `authorizing`) is not broadcast; poll it.
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    _ = wait_shutdown(shutdown) => break,
+                    _ = client_gone(stream) => break,
                 }
             }
-
             Ok(HostAction::Close)
         }
         "track-devices-proto-binary" | "track-devices-proto-text" => {
@@ -338,6 +408,7 @@ async fn handle_host_command(
             write_okay(stream).await?;
 
             let mut rx = manager.subscribe_device_changes();
+            let mut last: Option<Vec<u8>> = None;
             loop {
                 let devices_proto = manager.list_devices_proto().await;
                 let bytes = if is_binary {
@@ -345,26 +416,22 @@ async fn handle_host_command(
                 } else {
                     devices_proto.to_text_format().into_bytes()
                 };
-                if let Err(e) = adb_proto::write_protocol_bytes(stream, &bytes).await {
-                    warn!("failed writing {subcmd} frame ({} bytes): {e}", bytes.len());
-                    break;
+                if last.as_deref() != Some(bytes.as_slice()) {
+                    if let Err(e) = adb_proto::write_protocol_bytes(stream, &bytes).await {
+                        warn!("failed writing {subcmd} frame ({} bytes): {e}", bytes.len());
+                        break;
+                    }
+                    last = Some(bytes);
                 }
-
-                let mut probe_buf = [0u8; 1];
                 tokio::select! {
                     change_res = rx.recv() => {
-                        match change_res {
-                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = change_res {
+                            break;
                         }
                     }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                     _ = wait_shutdown(shutdown) => break,
-                    read_res = stream.read(&mut probe_buf) => {
-                        match read_res {
-                            Ok(0) | Err(_) => break,
-                            _ => {}
-                        }
-                    }
+                    _ = client_gone(stream) => break,
                 }
             }
             Ok(HostAction::Close)
@@ -387,16 +454,16 @@ async fn handle_host_command(
             };
             let status = adb_proto::proto::AdbServerStatus {
                 usb_backend: usb_backend as i32,
-                usb_backend_forced: false,
+                usb_backend_forced: std::env::var_os("ADB_LIBUSB").is_some(),
                 mdns_backend: mdns_backend as i32,
-                mdns_backend_forced: false,
-                version: format!("1.0.{ADB_SERVER_VERSION}"),
+                mdns_backend_forced: std::env::var_os("ADB_MDNS_OPENSCREEN").is_some(),
+                version: platform_tools_version(),
                 build: env!("CARGO_PKG_VERSION").to_string(),
                 executable_absolute_path: exe,
-                log_absolute_path: String::new(),
-                os: std::env::consts::OS.to_string(),
-                trace_level: std::env::var("ADB_TRACE").ok(),
-                burst_mode: Some(manager.handshake_config().enable_delayed_ack),
+                log_absolute_path: server_log_path(),
+                os: os_version(),
+                trace_level: Some(std::env::var("ADB_TRACE").unwrap_or_default()),
+                burst_mode: Some(std::env::var("ADB_BURST_MODE").as_deref() == Ok("1")),
                 mdns_enabled: Some(manager.mdns().is_available()),
                 keystore_path: adb_proto::auth::default_adbkey_path()
                     .ok()
@@ -413,176 +480,62 @@ async fn handle_host_command(
             adb_proto::write_protocol_bytes(stream, &bytes).await?;
             Ok(HostAction::Close)
         }
-        "features" => match manager.resolve_device(&target).await {
-            Ok(dev) => {
-                let enable_da = manager.handshake_config().enable_delayed_ack;
-                let host_feats: Vec<&str> = adb_proto::HOST_FEATURES
-                    .iter()
-                    .copied()
-                    .filter(|&f| enable_da || f != adb_proto::FEATURE_DELAYED_ACK)
-                    .collect();
-                let feats: Vec<&str> = dev
-                    .session
-                    .as_ref()
-                    .map(|s| adb_proto::intersect_features(&host_feats, &s.banner().features))
-                    .unwrap_or_default();
-                write_okay(stream).await?;
-                write_protocol_string(stream, &feats.join(",")).await?;
-                Ok(HostAction::Close)
-            }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
-        "host-features" => {
-            let enable_da = manager.handshake_config().enable_delayed_ack;
-            let feats: Vec<&str> = adb_proto::HOST_FEATURES
-                .iter()
-                .copied()
-                .filter(|&f| enable_da || f != adb_proto::FEATURE_DELAYED_ACK)
-                .collect();
-            write_okay(stream).await?;
-            write_protocol_string(stream, &feats.join(",")).await?;
-            Ok(HostAction::Close)
-        }
-        "get-state" => match manager.resolve_device_any_state(&target).await {
-            Ok(dev) => {
-                write_okay(stream).await?;
-                write_protocol_string(stream, dev.state.as_str()).await?;
-                Ok(HostAction::Close)
-            }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
-        "get-serialno" => match manager.resolve_device_any_state(&target).await {
-            Ok(dev) => {
-                write_okay(stream).await?;
-                write_protocol_string(stream, &dev.serial).await?;
-                Ok(HostAction::Close)
-            }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
-        s if s.starts_with("wait-for-") => {
-            let rest = &s["wait-for-".len()..];
-            let (wait_transport, wait_state) = match rest.split_once('-') {
-                Some((t, st)) if matches!(t, "any" | "usb" | "local") => (t, st),
-                _ => ("any", rest),
-            };
-            let effective_target = if matches!(target, TransportTarget::Any) {
-                match wait_transport {
-                    "usb" => TransportTarget::Usb,
-                    "local" => TransportTarget::Local,
-                    _ => TransportTarget::Any,
-                }
-            } else {
-                target.clone()
-            };
-            let is_disconnect = wait_state == "disconnect";
-            let desired_state = match wait_state {
-                "device" => Some(crate::device::DeviceState::Device),
-                "recovery" => Some(crate::device::DeviceState::Recovery),
-                "rescue" => Some(crate::device::DeviceState::Rescue),
-                "sideload" => Some(crate::device::DeviceState::Sideload),
-                "bootloader" => Some(crate::device::DeviceState::Bootloader),
-                "any" | "disconnect" => None,
-                other => {
-                    write_fail(stream, &format!("unknown wait-for state: {other}")).await?;
-                    return Ok(HostAction::Close);
-                }
-            };
-            write_okay(stream).await?;
-
-            let mut rx = manager.subscribe_device_changes();
-            let mut probe_buf = [0u8; 1];
-            loop {
-                let resolved = manager
-                    .resolve_device_for_wait(&effective_target, desired_state, is_disconnect)
-                    .await;
-                let condition_met = match resolved {
-                    Err(crate::error::HostError::DeviceNotFound(_)) => is_disconnect,
-                    Err(e @ crate::error::HostError::AmbiguousDevice(_)) => {
-                        if is_disconnect {
-                            false
-                        } else {
-                            write_fail(stream, &e.to_string()).await?;
-                            return Ok(HostAction::Close);
-                        }
-                    }
-                    Err(_) => false,
-                    Ok(_) => !is_disconnect,
-                };
-
-                if condition_met {
-                    write_okay(stream).await?;
-                    break;
-                }
-
-                tokio::select! {
-                    change_res = rx.recv() => {
-                        match change_res {
-                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = wait_shutdown(shutdown) => break,
-                    read_res = stream.read(&mut probe_buf) => {
-                        match read_res {
-                            Ok(0) | Err(_) => break,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(HostAction::Close)
-        }
-        "reconnect" => match manager.reconnect(&target).await {
-            Ok(msg) => {
-                write_okay(stream).await?;
-                write_protocol_string(stream, &msg).await?;
-                Ok(HostAction::Close)
-            }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
         "reconnect-offline" => {
             let msg = manager.reconnect_offline().await;
-            write_okay(stream).await?;
-            write_protocol_string(stream, &msg).await?;
+            send_okay_str(stream, &msg).await?;
             Ok(HostAction::Close)
         }
-        "detach" => match manager.detach_device(&target).await {
-            Ok(msg) => {
-                write_okay(stream).await?;
-                write_protocol_string(stream, &msg).await?;
-                Ok(HostAction::Close)
+        // AOSP: the transport's raw feature list (`FeatureSetToString(t->features())`); the
+        // client intersects it with `host-features` itself.
+        "features" => {
+            match pick_transport(manager, &target, *selected, false).await {
+                Ok(dev) => {
+                    let feats = dev
+                        .session
+                        .as_ref()
+                        .map(|s| s.banner().feature_list.join(","))
+                        .unwrap_or_default();
+                    send_okay_str(stream, &feats).await?;
+                }
+                Err(e) => write_fail(stream, &e).await?,
             }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
+            Ok(HostAction::Close)
+        }
+        "host-features" => {
+            let burst = manager.handshake_config().enable_delayed_ack;
+            send_okay_str(stream, &adb_proto::host_features_reply(burst)).await?;
+            Ok(HostAction::Close)
+        }
+        _ if subcmd.starts_with("disconnect:") => {
+            let address = &subcmd["disconnect:".len()..];
+            let reply = manager.disconnect_request(address).await;
+            match reply {
+                Ok(msg) => send_okay_str(stream, &msg).await?,
+                Err(msg) => write_fail(stream, &msg).await?,
             }
-        },
-        "attach" => match manager.attach_device(&target).await {
-            Ok(msg) => {
-                write_okay(stream).await?;
-                write_protocol_string(stream, &msg).await?;
-                Ok(HostAction::Close)
+            Ok(HostAction::Close)
+        }
+        "get-serialno" | "get-devpath" | "get-state" => {
+            match pick_transport(manager, &target, *selected, false).await {
+                Ok(dev) => {
+                    let value = match subcmd {
+                        "get-serialno" if dev.serial.is_empty() => "unknown".to_string(),
+                        "get-serialno" => dev.serial.clone(),
+                        "get-devpath" => {
+                            let p = dev.devpath();
+                            if p.is_empty() { "unknown".to_string() } else { p }
+                        }
+                        _ => dev.current_state().display(),
+                    };
+                    send_okay_str(stream, &value).await?;
+                }
+                Err(e) => write_fail(stream, &e).await?,
             }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
+            Ok(HostAction::Close)
+        }
+        // AOSP: no reply at all.
         _ if subcmd.starts_with("emulator:") => {
-            let port_str = &subcmd["emulator:".len()..];
-            match port_str.parse::<u16>() {
+            match subcmd["emulator:".len()..].parse::<u16>() {
                 Ok(port) => {
                     // Register in the shared emulator registry so retries & post-`adb root`
                     // reconnects keep working even if the initial probe races emulator startup.
@@ -591,142 +544,92 @@ async fn handle_host_command(
                     tokio::spawn(async move {
                         let _ = crate::emulator::probe_port(&mgr, port).await;
                     });
-                    write_okay(stream).await?;
                 }
-                Err(_) => {
-                    write_fail(stream, "invalid emulator port").await?;
-                }
+                Err(_) => warn!("received invalid port for emulator: {subcmd}"),
             }
             Ok(HostAction::Close)
         }
-        "get-devpath" => match manager.resolve_device_any_state(&target).await {
-            Ok(dev) => {
-                let path = dev
-                    .usb_path
-                    .as_ref()
-                    .map(|p| format!("usb:{p}"))
-                    .unwrap_or_else(|| "unknown".to_string());
-                write_okay(stream).await?;
-                write_protocol_string(stream, &path).await?;
-                Ok(HostAction::Close)
-            }
-            Err(e) => {
-                write_fail(stream, &e.to_string()).await?;
-                Ok(HostAction::Close)
-            }
-        },
-        // AOSP `list-forward` covers ALL devices (no transport selection).
-        "list-forward" => {
-            let body = manager.forwards().list_forwards(None).await;
-            write_okay(stream).await?;
-            write_protocol_string(stream, &body).await?;
+        "reconnect" => {
+            // AOSP: OKAY + "reconnecting <serial> [<state>]\n", or OKAY + the selection error.
+            let response = match pick_transport(manager, &target, *selected, true).await {
+                Ok(dev) => manager.reconnect_transport(&dev).await,
+                Err(e) => e,
+            };
+            send_okay_str(stream, &response).await?;
             Ok(HostAction::Close)
         }
-        // Unlike list-forward, AOSP `killforward-all` is scoped to the selected transport
-        // (`adb forward --remove-all` with two devices fails with "more than one device"),
-        // while still allowing 0-device orphan cleanup when `target == Any`.
-        "killforward-all" => {
-            let tid_filter = match forward_transport_filter(manager, &target).await {
-                Ok(f) => f,
+        "attach" | "detach" => {
+            let dev = match pick_transport(manager, &target, *selected, true).await {
+                Ok(d) => d,
                 Err(e) => {
-                    write_fail(stream, &e.to_string()).await?;
+                    write_fail(stream, &e).await?;
                     return Ok(HostAction::Close);
                 }
             };
-            match tid_filter {
-                Some(tid) => manager.forwards().remove_all_for_transport(tid).await,
-                None => manager.forwards().remove_all_for_serial(None).await,
-            }
-            // Official adb protocol sends OKAY (request accepted) + OKAY (operation succeeded).
-            write_okay(stream).await?;
-            write_okay(stream).await?;
-            Ok(HostAction::Close)
-        }
-        _ if subcmd.starts_with("forward:") => {
-            handle_host_forward(stream, manager, &target, &subcmd["forward:".len()..]).await?;
-            Ok(HostAction::Close)
-        }
-        _ if subcmd.starts_with("killforward:") => {
-            let local_spec = &subcmd["killforward:".len()..];
-            let tid_filter = match forward_transport_filter(manager, &target).await {
-                Ok(f) => f,
-                Err(e) => {
-                    write_fail(stream, &e.to_string()).await?;
-                    return Ok(HostAction::Close);
-                }
+            let res = if subcmd == "attach" {
+                manager.attach_transport_by_entry(&dev).await
+            } else {
+                *selected = None;
+                manager.detach_transport(&dev).await
             };
-            write_okay(stream).await?;
-            match manager
-                .forwards()
-                .remove_forward_for_transport(tid_filter, local_spec)
-                .await
-            {
-                Ok(()) => write_okay(stream).await?,
+            match res {
+                Ok(msg) => send_okay_str(stream, &msg).await?,
                 Err(e) => write_fail(stream, &e.to_string()).await?,
             }
             Ok(HostAction::Close)
         }
-        _ if subcmd.starts_with("connect:") => {
-            let addr = &subcmd["connect:".len()..];
-            match manager.connect_tcp_device_checked(addr).await {
-                Ok((dev, true)) => {
-                    write_okay(stream).await?;
-                    write_protocol_string(stream, &format!("already connected to {}", dev.serial))
-                        .await?;
-                }
-                Ok((dev, false)) => {
-                    write_okay(stream).await?;
-                    write_protocol_string(stream, &format!("connected to {}", dev.serial)).await?;
-                }
-                Err(e) => {
-                    // AOSP texts: "failed to connect to '<host:port>': <strerror>" /
-                    // "failed to authenticate to <host:port>".
-                    let canonical = DeviceManager::canonicalize_tcp_addr(addr);
-                    let msg = match &e {
-                        crate::error::HostError::Unauthorized => {
-                            format!("failed to authenticate to {canonical}")
-                        }
-                        crate::error::HostError::Transport(adb_transport::TransportError::Io(io))
-                        | crate::error::HostError::Io(io) => {
-                            let t = io.to_string();
-                            let t = t.split(" (os error").next().unwrap_or(&t).to_string();
-                            format!("failed to connect to '{canonical}': {t}")
-                        }
-                        other => format!("failed to connect to '{canonical}': {other}"),
-                    };
-                    write_okay(stream).await?;
-                    write_protocol_string(stream, &msg).await?;
-                }
-            }
+        // AOSP `list-forward` covers ALL devices (no transport selection).
+        "list-forward" => {
+            let body = manager.forwards().list_forwards(None).await;
+            send_okay_str(stream, &body).await?;
             Ok(HostAction::Close)
         }
-        _ if subcmd.starts_with("disconnect:") => {
-            let addr = &subcmd["disconnect:".len()..];
-            let target_serial = if addr.is_empty() { None } else { Some(addr) };
-            let removed = manager.disconnect(target_serial).await;
+        // AOSP `killforward-all` removes every listener and never selects a transport (whatever
+        // the prefix): OKAY (connect) + OKAY (status).
+        "killforward-all" => {
+            manager.forwards().remove_all_for_serial(None).await;
             write_okay(stream).await?;
-            let msg = match (target_serial, removed) {
-                (None, _) => "disconnected everything".to_string(),
-                (Some(s), true) => format!("disconnected {s}"),
-                (Some(s), false) => format!("error: no such device '{s}'"),
-            };
-            write_protocol_string(stream, &msg).await?;
+            write_okay(stream).await?;
             Ok(HostAction::Close)
         }
-        "disconnect" => {
-            manager.disconnect(None).await;
-            write_okay(stream).await?;
-            write_protocol_string(stream, "disconnected everything").await?;
+        _ if subcmd.starts_with("forward:") || subcmd.starts_with("killforward:") => {
+            handle_host_forward(stream, manager, &target, *selected, subcmd).await?;
             Ok(HostAction::Close)
         }
         "mdns:check" => {
-            write_okay(stream).await?;
-            write_protocol_string(stream, &manager.mdns().check_string()).await?;
+            send_okay_str(stream, &manager.mdns().check_string()).await?;
             Ok(HostAction::Close)
         }
         "mdns:services" => {
+            send_okay_str(stream, &manager.mdns().format_services()).await?;
+            Ok(HostAction::Close)
+        }
+        // ---- AOSP `host_service_to_socket` services: OKAY first, then the service output ----
+        _ if subcmd.starts_with("wait-for-") => {
             write_okay(stream).await?;
-            write_protocol_string(stream, &manager.mdns().format_services()).await?;
+            wait_for_service(stream, manager, shutdown, &target, &subcmd["wait-for-".len()..])
+                .await?;
+            Ok(HostAction::Close)
+        }
+        _ if subcmd.starts_with("connect:") => {
+            write_okay(stream).await?;
+            let response = manager.connect_request(&subcmd["connect:".len()..]).await;
+            write_protocol_string(stream, &response).await?;
+            Ok(HostAction::Close)
+        }
+        _ if subcmd.starts_with("pair:") => {
+            let rest = &subcmd["pair:".len()..];
+            let Some((password, host)) = rest.split_once(':') else {
+                write_fail(stream, &format!("unknown host service '{subcmd}'")).await?;
+                return Ok(HostAction::Close);
+            };
+            write_okay(stream).await?;
+            let response = pair_service(manager, host, password).await;
+            if response.starts_with("Successful") {
+                write_protocol_string(stream, &response).await?;
+            } else {
+                write_fail(stream, &response).await?;
+            }
             Ok(HostAction::Close)
         }
         // Android 17 `host:list-mdns-known-hosts`: the raw `adb_known_hosts.pb` as one
@@ -757,139 +660,299 @@ async fn handle_host_command(
                     warn!("failed writing track-mdns-services frame ({} bytes): {e}", bytes.len());
                     break;
                 }
-                let mut probe_buf = [0u8; 1];
                 tokio::select! {
                     r = rx.recv() => match r {
                         Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
                     _ = wait_shutdown(shutdown) => break,
-                    r = stream.read(&mut probe_buf) => if matches!(r, Ok(0) | Err(_)) { break },
-                }
-            }
-            Ok(HostAction::Close)
-        }
-        _ if subcmd.starts_with("pair:") => {
-            let rest = &subcmd["pair:".len()..];
-            let Some((password, addr)) = rest.split_once(':') else {
-                write_fail(stream, "invalid pair format (expected pair:<password>:<addr>)").await?;
-                return Ok(HostAction::Close);
-            };
-            let cfg = manager.handshake_config();
-            match crate::pairing::pair_device(addr, password, cfg.keypair.clone(), &cfg.user_host)
-                .await
-            {
-                Ok(peer_info) => {
-                    write_okay(stream).await?;
-                    write_protocol_string(
-                        stream,
-                        &format!("Successfully paired to {addr} [guid={}]", peer_info.data),
-                    )
-                    .await?;
-                }
-                Err(e) => {
-                    write_okay(stream).await?;
-                    write_protocol_string(stream, &format!("Failed: {e}")).await?;
+                    _ = client_gone(stream) => break,
                 }
             }
             Ok(HostAction::Close)
         }
         other => {
-            write_fail(stream, &format!("unsupported host service: {other}")).await?;
+            write_fail(stream, &format!("unknown host service '{other}'")).await?;
             Ok(HostAction::Close)
         }
     }
 }
 
-/// Parse `host:transport*` (returns `(target, false)`) or `host:tport:*` (returns `(target, true)`).
-fn parse_transport_select(subcmd: &str) -> Option<(TransportTarget, bool)> {
-    match subcmd {
-        "transport-any" => Some((TransportTarget::Any, false)),
-        "transport-usb" => Some((TransportTarget::Usb, false)),
-        "transport-local" => Some((TransportTarget::Local, false)),
-        "tport:any" => Some((TransportTarget::Any, true)),
-        "tport:usb" => Some((TransportTarget::Usb, true)),
-        "tport:local" => Some((TransportTarget::Local, true)),
+/// AOSP `PLATFORM_TOOLS_VERSION` equivalent (also printed by `adb --version`).
+fn platform_tools_version() -> String {
+    format!("{}-radb", env!("CARGO_PKG_VERSION"))
+}
+
+/// AOSP `GetOSVersion()`: `<sysname> <release> (<machine>)`.
+fn os_version() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `uname` fills a zeroed `utsname`; the fields are NUL-terminated.
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut uts) } == 0 {
+            let f = |c: &[libc::c_char]| {
+                unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return format!("{} {} ({})", f(&uts.sysname), f(&uts.release), f(&uts.machine));
+        }
+    }
+    format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// AOSP `GetLogFilePath()`: `$ANDROID_ADB_LOG_PATH`, else `$TMPDIR/adb.<uid>.log` (`/tmp`).
+pub fn server_log_path() -> String {
+    if let Some(p) = std::env::var_os("ANDROID_ADB_LOG_PATH") {
+        return p.to_string_lossy().into_owned();
+    }
+    #[cfg(unix)]
+    {
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        format!("{tmp}/adb.{uid}.log")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("adb.log").display().to_string()
+    }
+}
+
+/// AOSP `pair_service` / `adb_wifi_pair_device` replies.
+async fn pair_service(manager: &Arc<DeviceManager>, host: &str, password: &str) -> String {
+    // An mDNS pairing service instance name resolves to its discovered endpoint.
+    let addr = match manager.mdns().pairing_service_info(host) {
+        Some(svc) => match svc.v4 {
+            Some(v4) => format!("{v4}:{}", svc.port),
+            None => svc.addr.to_string(),
+        },
+        None => match crate::manager::parse_net_address(host, None) {
+            Some((h, p)) if host.contains(':') => {
+                if h.contains(':') {
+                    format!("[{h}]:{p}")
+                } else {
+                    format!("{h}:{p}")
+                }
+            }
+            Some(_) => return format!("Invalid port while parsing address [{host}]"),
+            None => {
+                return format!(
+                    "Failed to parse address for pairing: failed to parse address '{host}'"
+                );
+            }
+        },
+    };
+    let cfg = manager.handshake_config();
+    match crate::pairing::pair_device(&addr, password, cfg.keypair.clone(), &cfg.user_host).await {
+        Ok(peer_info) => format!(
+            "Successfully paired to {host} [guid={}]",
+            peer_info.data.trim_end_matches('\0')
+        ),
+        Err(e) => {
+            debug!(%host, "pairing failed: {e}");
+            "Failed: Wrong password or connection was dropped.".to_string()
+        }
+    }
+}
+
+/// AOSP `wait_service` (services.cpp): `OKAY` was already sent; replies `OKAY` once the
+/// condition holds, or `FAIL <error>`.
+async fn wait_for_service(
+    stream: &mut TcpStream,
+    manager: &Arc<DeviceManager>,
+    shutdown: &Arc<watch::Sender<bool>>,
+    target: &TransportTarget,
+    spec: &str,
+) -> Result<()> {
+    let components: Vec<&str> = spec.split('-').collect();
+    if components.len() < 2 {
+        write_fail(stream, &format!("short wait-for-: {spec}")).await?;
+        return Ok(());
+    }
+    let transport = match components[0] {
+        "local" => TransportTarget::Local,
+        "usb" => TransportTarget::Usb,
+        "any" => TransportTarget::Any,
         _ => {
-            if let Some(serial) = subcmd.strip_prefix("transport:") {
-                Some((TransportTarget::Serial(serial.to_string()), false))
-            } else if let Some(serial) = subcmd.strip_prefix("tport:serial:") {
-                Some((TransportTarget::Serial(serial.to_string()), true))
-            } else if let Some(id_str) = subcmd.strip_prefix("transport-id:") {
-                id_str
-                    .parse::<u64>()
-                    .ok()
-                    .map(|id| (TransportTarget::TransportId(id), false))
-            } else if let Some(id_str) = subcmd.strip_prefix("tport:id:") {
-                id_str
-                    .parse::<u64>()
-                    .ok()
-                    .map(|id| (TransportTarget::TransportId(id), true))
-            } else {
-                None
+            write_fail(stream, &format!("bad wait-for- transport: {spec}")).await?;
+            return Ok(());
+        }
+    };
+    use crate::device::DeviceState as S;
+    // `None` = `any`; `Some(Offline)` = `disconnect`.
+    let mut states: Vec<Option<S>> = Vec::new();
+    for c in &components[1..] {
+        states.push(match *c {
+            "device" => Some(S::Device),
+            "recovery" => Some(S::Recovery),
+            "rescue" => Some(S::Rescue),
+            "sideload" => Some(S::Sideload),
+            "bootloader" => Some(S::Bootloader),
+            "any" => None,
+            "disconnect" => Some(S::Offline),
+            _ => {
+                write_fail(stream, &format!("bad wait-for- state: {spec}")).await?;
+                return Ok(());
+            }
+        });
+    }
+    // The serial / transport id come from the request prefix; the type from the spec.
+    let effective = match target {
+        TransportTarget::Serial(_) | TransportTarget::TransportId(_) => target.clone(),
+        _ => transport,
+    };
+
+    let mut rx = manager.subscribe_device_changes();
+    loop {
+        let (found, error) = match manager.acquire(&effective, false).await {
+            Ok(d) => (Some(d), String::new()),
+            Err((e, true)) => {
+                write_fail(stream, &e.to_string()).await?;
+                return Ok(());
+            }
+            Err((e, false)) => (None, e.to_string()),
+        };
+        let done = states.iter().any(|st| match st {
+            Some(S::Offline) => found.is_none(),
+            None => found.is_some(),
+            Some(want) => found.as_ref().is_some_and(|d| d.current_state() == *want),
+        });
+        if done {
+            write_okay(stream).await?;
+            return Ok(());
+        }
+        tokio::select! {
+            r = rx.recv() => {
+                if let Err(tokio::sync::broadcast::error::RecvError::Closed) = r {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            _ = wait_shutdown(shutdown) => return Ok(()),
+            _ = client_gone(stream) => {
+                let _ = write_fail(stream, &error).await;
+                return Ok(());
             }
         }
     }
+}
+
+/// Parse AOSP transport selection (`transport*` / `tport:*`); returns `(target, send_id)`.
+fn parse_transport_select(
+    subcmd: &str,
+    prefix: &TransportTarget,
+) -> std::result::Result<(TransportTarget, bool), &'static str> {
+    // The prefix's serial / transport id stay in effect unless the command names its own.
+    let typed = |t: TransportTarget| match prefix {
+        TransportTarget::Serial(_) | TransportTarget::TransportId(_) => prefix.clone(),
+        _ => t,
+    };
+    if let Some(rest) = subcmd.strip_prefix("tport:") {
+        let t = if let Some(serial) = rest.strip_prefix("serial:") {
+            TransportTarget::Serial(serial.to_string())
+        } else if let Some(id) = rest.strip_prefix("id:").and_then(|s| s.parse::<u64>().ok()) {
+            // radb extension (AOSP leaves selection by id unimplemented).
+            TransportTarget::TransportId(id)
+        } else {
+            typed(match rest {
+                "usb" => TransportTarget::Usb,
+                "local" => TransportTarget::Local,
+                _ => TransportTarget::Any,
+            })
+        };
+        return Ok((t, true));
+    }
+    let t = if let Some(id) = subcmd.strip_prefix("transport-id:") {
+        // AOSP `ParseUint`: decimal digits only.
+        match id.parse::<u64>() {
+            Ok(n) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+                TransportTarget::TransportId(n)
+            }
+            _ => return Err("invalid transport id"),
+        }
+    } else if let Some(serial) = subcmd.strip_prefix("transport:") {
+        TransportTarget::Serial(serial.to_string())
+    } else {
+        typed(match subcmd {
+            "transport-usb" => TransportTarget::Usb,
+            "transport-local" => TransportTarget::Local,
+            _ => TransportTarget::Any,
+        })
+    };
+    Ok((t, false))
 }
 
 async fn handle_host_forward(
     stream: &mut TcpStream,
     manager: &Arc<DeviceManager>,
     target: &TransportTarget,
-    spec_str: &str,
+    selected: Option<u64>,
+    service: &str,
 ) -> Result<()> {
-    let dev = match manager.resolve_device(target).await {
+    // AOSP `handle_forward_request`: acquire the transport first.
+    let dev = match pick_transport(manager, target, selected, false).await {
         Ok(d) => d,
         Err(e) => {
-            write_fail(stream, &e.to_string()).await?;
+            write_fail(stream, &e).await?;
             return Ok(());
         }
     };
-    let Some(session) = dev.session.clone() else {
-        write_fail(stream, "device offline").await?;
-        return Ok(());
-    };
 
+    if let Some(local) = service.strip_prefix("killforward:") {
+        if local.is_empty() || local.contains(';') {
+            write_fail(stream, &format!("bad killforward: {local}")).await?;
+            return Ok(());
+        }
+        match manager
+            .forwards()
+            .remove_forward_for_transport(Some(dev.transport_id), local)
+            .await
+        {
+            Ok(()) => {
+                write_okay(stream).await?;
+                write_okay(stream).await?;
+            }
+            Err(e) => write_fail(stream, &e.to_string()).await?,
+        }
+        return Ok(());
+    }
+
+    let spec_str = &service["forward:".len()..];
     let (no_rebind, pair) = match spec_str.strip_prefix("norebind:") {
         Some(rest) => (true, rest),
         None => (false, spec_str),
     };
-    let Some((local_raw, remote_raw)) = pair.split_once(';') else {
-        write_fail(stream, &format!("bad forward spec: {spec_str}")).await?;
+    let pieces: Vec<&str> = pair.split(';').collect();
+    if pieces.len() != 2 || pieces[0].is_empty() || pieces[1].is_empty() || pieces[1].starts_with('*')
+    {
+        write_fail(stream, &format!("bad forward: {pair}")).await?;
+        return Ok(());
+    }
+    let (local_raw, remote_raw) = (pieces[0], pieces[1]);
+    let Some(session) = dev.session.clone() else {
+        write_fail(stream, "device offline").await?;
         return Ok(());
     };
 
     let local_spec = match ForwardSpec::parse(local_raw) {
         Ok(s) => s,
         Err(e) => {
-            write_fail(stream, &e.to_string()).await?;
+            write_fail(stream, &format!("cannot bind listener: {e}")).await?;
             return Ok(());
         }
     };
-    let remote_spec = match ForwardSpec::parse(remote_raw) {
-        Ok(s) => s,
-        Err(e) => {
-            write_fail(stream, &e.to_string()).await?;
-            return Ok(());
-        }
-    };
-
-    // AOSP `handle_forward_request`: the resolved port follows the status for EVERY `tcp:` local.
-    let is_tcp = matches!(local_spec, ForwardSpec::Tcp(_));
-
-    // Official ADB server protocol: first OKAY accepts the request, second OKAY/FAIL reports bind result.
-    write_okay(stream).await?;
     match manager
         .forwards()
-        .add_forward(session, &local_spec, &remote_spec, no_rebind)
+        .install_forward(session, &local_spec, remote_raw, no_rebind)
         .await
     {
-        Ok(bound_wire) => {
+        Ok(resolved_port) => {
             write_okay(stream).await?;
-            if is_tcp
-                && let Some(port_str) = bound_wire.strip_prefix("tcp:")
-            {
-                write_protocol_string(stream, port_str).await?;
+            write_okay(stream).await?;
+            // AOSP: the resolved port follows only when a new TCP listener was bound.
+            if let Some(port) = resolved_port {
+                write_protocol_string(stream, &port.to_string()).await?;
             }
         }
         Err(e) => {
@@ -970,23 +1033,4 @@ async fn handle_reverse_service(
 async fn wait_shutdown(shutdown: &Arc<watch::Sender<bool>>) {
     let mut rx = shutdown.subscribe();
     let _ = rx.wait_for(|v| *v).await;
-}
-
-/// Resolve `TransportTarget` to an owning `transport_id` filter for forward kill commands.
-///
-/// Matches AOSP `adb 34`: multi-device ambiguity is an error, while `TransportTarget::Any` with
-/// zero connected devices returns `Ok(None)` so orphaned forwards can still be cleaned up.
-async fn forward_transport_filter(
-    manager: &Arc<DeviceManager>,
-    target: &TransportTarget,
-) -> std::result::Result<Option<u64>, crate::error::HostError> {
-    match manager.resolve_device_any_state(target).await {
-        Ok(d) => Ok(Some(d.transport_id)),
-        Err(crate::error::HostError::DeviceNotFound(_))
-            if matches!(target, TransportTarget::Any) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
 }

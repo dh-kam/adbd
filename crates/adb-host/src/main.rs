@@ -2029,6 +2029,10 @@ async fn run_server(
     reply_fd: Option<i32>,
     one_device: Option<String>,
 ) -> adb_host::Result<()> {
+    #[cfg(unix)]
+    if reply_fd.is_some() {
+        setup_daemon_logging();
+    }
     // Bind the smart socket(s) FIRST (clients waiting for `start-server` can connect at once; the
     // kernel queues them) — generating a fresh RSA-2048 adbkey can take a while.
     let (early_listener, extra_listener) = AdbServer::bind_tcp_listeners(&bind_host, port).await?;
@@ -2060,6 +2064,10 @@ async fn run_server(
     });
     let usb_disabled = no_usb || std::env::var("ADB_USB").ok().as_deref() == Some("0");
     manager.set_usb_enabled(!usb_disabled);
+    // AOSP `gListenAll` (`adb -a`): forward listeners bind every interface too.
+    manager
+        .forwards()
+        .set_listen_all(matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]"));
 
     let _reconnect_task = manager.spawn_tcp_reconnector();
     let _mdns_task = if one_device.is_none() {
@@ -2067,21 +2075,30 @@ async fn run_server(
     } else {
         None
     };
+    let (usb_ready_tx, usb_ready_rx) = tokio::sync::oneshot::channel();
     let _usb_task = if !usb_disabled {
-        Some(adb_host::usb_monitor::spawn_usb_monitor_filtered(
+        Some(adb_host::usb_monitor::spawn_usb_monitor_notify(
             manager.clone(),
             one_device.clone(),
+            Some(usb_ready_tx),
         ))
     } else {
+        // AOSP: no USB means the device scan is complete immediately.
+        let _ = usb_ready_tx.send(());
         None
     };
-    let _emu_task = if !no_emulator_scan && one_device.is_none() {
+    // AOSP `ADB_EMU=0` disables the local emulator scan.
+    let emu_disabled = std::env::var("ADB_EMU").as_deref() == Ok("0");
+    let _emu_task = if !no_emulator_scan && !emu_disabled && one_device.is_none() {
         Some(adb_host::emulator::spawn_emulator_scanner(manager.clone()))
     } else {
         None
     };
 
     let (server, listener) = AdbServer::from_listeners(early_listener, extra_listener, manager)?;
+    // AOSP `adb_wait_for_device_initialization`: neither ack `--reply-fd` nor accept clients
+    // until the initial USB scan finished and its transports are online (at most 3 s).
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), usb_ready_rx).await;
     #[cfg(unix)]
     if let Some(fd) = reply_fd {
         unsafe {
@@ -2092,6 +2109,29 @@ async fn run_server(
     #[cfg(not(unix))]
     let _ = reply_fd;
     server.serve(listener).await
+}
+
+/// AOSP `setup_daemon_logging()` (fork-server mode): append stdout/stderr to
+/// `$ANDROID_ADB_LOG_PATH` or `$TMPDIR/adb.<uid>.log`.
+#[cfg(unix)]
+fn setup_daemon_logging() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = adb_host::server::server_log_path();
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .open(&path)
+    else {
+        eprintln!("cannot open {path}");
+        return;
+    };
+    unsafe {
+        libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO);
+        libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    eprintln!("--- adb starting (pid {}) ---", std::process::id());
 }
 
 fn resolve_cli_compression(

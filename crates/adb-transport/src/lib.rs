@@ -1,6 +1,8 @@
 pub mod error;
 pub mod tcp;
 pub mod tls;
+#[cfg(unix)]
+pub mod unix;
 #[cfg(not(target_os = "android"))]
 pub mod usb;
 #[cfg(unix)]

@@ -28,31 +28,46 @@ pub const FEATURE_LIBUSB: &str = "libusb";
 /// Android 17: the host server can track and stream mDNS services (`host:track-mdns-services`).
 pub const FEATURE_TRACK_MDNS: &str = "track_mdns";
 
-/// Default features advertised by `radb` host during `CNXN`.
+/// Features advertised by the `radb` host server in `CNXN` and `host:host-features`, in AOSP
+/// `supported_features()` order (transport.cpp). `delayed_ack` is last and only advertised in
+/// burst mode (`ADB_BURST_MODE=1`); callers filter it out otherwise.
 pub const HOST_FEATURES: &[&str] = &[
     FEATURE_SHELL_V2,
     FEATURE_CMD,
-    FEATURE_DELAYED_ACK,
     FEATURE_STAT_V2,
     FEATURE_LS_V2,
+    FEATURE_FIXED_PUSH_MKDIR,
+    FEATURE_APEX,
+    FEATURE_ABB,
+    FEATURE_FIXED_PUSH_SYMLINK_TIMESTAMP,
+    FEATURE_ABB_EXEC,
+    FEATURE_REMOUNT_SHELL,
+    FEATURE_TRACK_APP,
     FEATURE_SENDRECV_V2,
     FEATURE_SENDRECV_V2_BROTLI,
     FEATURE_SENDRECV_V2_LZ4,
     FEATURE_SENDRECV_V2_ZSTD,
     FEATURE_SENDRECV_V2_DRY_RUN_SEND,
-    FEATURE_ABB,
-    FEATURE_ABB_EXEC,
-    FEATURE_REMOUNT_SHELL,
-    FEATURE_TRACK_APP,
-    FEATURE_FIXED_PUSH_MKDIR,
-    FEATURE_FIXED_PUSH_SYMLINK_TIMESTAMP,
-    FEATURE_APEX,
-    FEATURE_DEVRAW,
     FEATURE_OPENSCREEN_MDNS,
     FEATURE_DEVICE_TRACKER_PROTO_FORMAT,
+    FEATURE_DEVRAW,
+    FEATURE_APP_INFO,
     FEATURE_SERVER_STATUS,
     FEATURE_TRACK_MDNS,
+    FEATURE_DELAYED_ACK,
 ];
+
+/// AOSP `host:host-features`: `supported_features()` (+ `delayed_ack` in burst mode), then
+/// `libusb` when the libusb backend is active (never for radb), then `push_sync`.
+pub fn host_features_reply(burst_mode: bool) -> String {
+    let mut v: Vec<&str> = HOST_FEATURES
+        .iter()
+        .copied()
+        .filter(|&f| burst_mode || f != FEATURE_DELAYED_ACK)
+        .collect();
+    v.push(FEATURE_PUSH_SYNC);
+    v.join(",")
+}
 
 /// Compute the intersection `host_features ∩ device_features` (matching upstream `host:features`).
 pub fn intersect_features<'a>(
@@ -82,6 +97,9 @@ pub struct DeviceBanner {
     pub connection_type: String,
     pub properties: BTreeMap<String, String>,
     pub features: HashSet<String>,
+    /// The device's feature list in banner order (AOSP `FeatureSet`, reported verbatim by
+    /// `host:features`).
+    pub feature_list: Vec<String>,
 }
 
 /// Maximum CNXN banner bytes parsed to prevent heap amplification on 1 MiB banners.
@@ -110,6 +128,7 @@ impl DeviceBanner {
 
         let mut properties = BTreeMap::new();
         let mut features = HashSet::new();
+        let mut feature_list = Vec::new();
 
         for part in rest.split(';').filter(|s| !s.is_empty()) {
             if let Some((k, v)) = part.split_once('=') {
@@ -118,7 +137,9 @@ impl DeviceBanner {
                         if features.len() >= MAX_BANNER_ENTRIES {
                             break;
                         }
-                        features.insert(f.to_string());
+                        if features.insert(f.to_string()) {
+                            feature_list.push(f.to_string());
+                        }
                     }
                 } else if properties.len() < MAX_BANNER_ENTRIES {
                     properties.insert(k.to_string(), v.to_string());
@@ -130,6 +151,7 @@ impl DeviceBanner {
             connection_type: conn_type,
             properties,
             features,
+            feature_list,
         }
     }
 
@@ -192,5 +214,16 @@ mod tests {
         assert_eq!(banner.device(), Some("raven"));
         assert!(banner.supports_delayed_ack());
         assert!(banner.features.contains("shell_v2"));
+        assert_eq!(banner.feature_list, ["shell_v2", "cmd", "delayed_ack"]);
+    }
+
+    #[test]
+    fn host_features_match_aosp_supported_features() {
+        let r = host_features_reply(false);
+        assert!(r.contains("app_info"), "{r}");
+        assert!(!r.contains("delayed_ack"), "{r}");
+        assert!(r.ends_with(",track_mdns,push_sync"), "{r}");
+        assert!(r.starts_with("shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,"), "{r}");
+        assert!(host_features_reply(true).ends_with(",track_mdns,delayed_ack,push_sync"));
     }
 }

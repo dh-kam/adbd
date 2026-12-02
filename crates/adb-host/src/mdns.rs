@@ -294,6 +294,28 @@ impl MdnsDiscovery {
             .unwrap_or_default()
     }
 
+    /// AOSP `DiscoveredServices::FindInstance(service, instance)`.
+    pub fn find_instance(&self, service_type: &str, instance: &str) -> Option<DiscoveredMdnsService> {
+        self.list_services()
+            .into_iter()
+            .find(|s| s.service_type == service_type && s.instance_name == instance)
+    }
+
+    /// AOSP `mdns_get_connect_service_info(name)`: `name` must carry its service
+    /// (`<instance>.<service>.<_tcp|_udp>[.local[.]]`).
+    pub fn connect_service_info(&self, name: &str) -> Option<DiscoveredMdnsService> {
+        let inst = parse_instance_name(name)?;
+        let service = inst.service?;
+        self.find_instance(&service, &inst.instance)
+    }
+
+    /// AOSP `mdns_get_pairing_service_info(name)`: the instance of `name` among the discovered
+    /// `_adb-tls-pairing._tcp` services.
+    pub fn pairing_service_info(&self, name: &str) -> Option<DiscoveredMdnsService> {
+        let inst = parse_instance_name(name)?;
+        self.find_instance("_adb-tls-pairing._tcp", &inst.instance)
+    }
+
     /// Notified whenever a service is created, changes or disappears.
     pub fn subscribe_changes(&self) -> broadcast::Receiver<()> {
         self.changes.subscribe()
@@ -334,6 +356,59 @@ impl MdnsDiscovery {
         }
         out
     }
+}
+
+/// A parsed mDNS instance name (AOSP `MdnsInstance`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsInstanceName {
+    pub instance: String,
+    /// `<service>.<transport>` (e.g. `_adb-tls-connect._tcp`) when the name carried it.
+    pub service: Option<String>,
+}
+
+/// AOSP `mdns_parse_instance_name` (client/mdns_utils.cpp): accepts `<instance>`,
+/// `<instance>.<service>.<_tcp|_udp>` and the same with a `.local[.]` domain suffix.
+pub fn parse_instance_name(name: &str) -> Option<MdnsInstanceName> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut name = name;
+    let mut has_local = false;
+    let local_suffix = if name.ends_with('.') { ".local." } else { ".local" };
+    if let Some(rest) = name.strip_suffix(local_suffix) {
+        if rest.is_empty() {
+            return None;
+        }
+        name = rest;
+        has_local = true;
+    }
+    let mut transport = None;
+    let dot = if !has_local && name.ends_with('.') { "." } else { "" };
+    for t in ["._tcp", "._udp"] {
+        if let Some(rest) = name.strip_suffix(&format!("{t}{dot}")) {
+            if rest.is_empty() {
+                return None;
+            }
+            name = rest;
+            transport = Some(&t[1..]);
+            break;
+        }
+    }
+    let Some(transport) = transport else {
+        if has_local {
+            return None;
+        }
+        return Some(MdnsInstanceName { instance: name.to_string(), service: None });
+    };
+    // `<instance>.<service>`: the service is the last label and must start with `_`.
+    let (instance, service) = name.rsplit_once('.')?;
+    if instance.is_empty() || !service.starts_with('_') {
+        return None;
+    }
+    Some(MdnsInstanceName {
+        instance: instance.to_string(),
+        service: Some(format!("{service}.{transport}")),
+    })
 }
 
 /// AOSP Android 17 `KnownWifiHostsFile::IsKnownHost`: devices may register a new instance before
@@ -382,6 +457,19 @@ mod tests {
         assert_eq!(cur.v6.len(), 1);
         assert!(cur.merge(&svc(Some("10.0.0.3"), &[], 6000)));
         assert_eq!(cur.addr, "10.0.0.3:6000".parse().unwrap());
+    }
+
+    #[test]
+    fn parses_mdns_instance_names_like_aosp() {
+        let p = |n: &str| parse_instance_name(n);
+        assert_eq!(
+            p("adb-X._adb-tls-connect._tcp"),
+            Some(MdnsInstanceName { instance: "adb-X".into(), service: Some("_adb-tls-connect._tcp".into()) })
+        );
+        assert_eq!(p("adb-X._adb-tls-pairing._tcp.local."), p("adb-X._adb-tls-pairing._tcp"));
+        assert_eq!(p("adb-X").unwrap().service, None);
+        assert_eq!(p("adb-X.local"), None);
+        assert_eq!(p("._tcp"), None);
     }
 
     #[test]

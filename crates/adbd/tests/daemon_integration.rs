@@ -2966,18 +2966,16 @@ async fn test_phase2_5037_proto_features_emulator_and_lifecycle() {
         let mut payload = vec![0u8; len];
         s.read_exact(&mut payload).await.unwrap();
         let status = adb_proto::proto::AdbServerStatus::decode(payload.as_slice()).unwrap();
-        assert!(status.version.starts_with("1.0."));
-        assert_eq!(status.os, std::env::consts::OS);
+        // AOSP: `PLATFORM_TOOLS_VERSION` and `GetOSVersion()` (`<sysname> <release> (<machine>)`).
+        assert!(status.version.ends_with("-radb"), "{}", status.version);
+        assert!(status.os.contains(" ("), "{}", status.os);
     }
 
-    // 5. `host:detach` -> state becomes `detached`, then `host:attach` -> back to `device`
-    let det_msg = env.host_client.host_query("host:detach").await.unwrap();
-    assert!(det_msg.contains("detached"), "detach: {det_msg}");
-    let state_after_det = env.host_client.host_query("host:get-state").await.unwrap();
-    assert_eq!(state_after_det, "detached");
-
-    let att_msg = env.host_client.host_query("host:attach").await.unwrap();
-    assert!(att_msg.contains("attached"), "attach: {att_msg}");
+    // 5. AOSP: only (libusb) USB transports support detach/attach.
+    let det = env.host_client.host_query("host:detach").await.unwrap_err();
+    assert!(det.to_string().contains("attach/detach not supported!"), "detach: {det}");
+    let att = env.host_client.host_query("host:attach").await.unwrap_err();
+    assert!(att.to_string().contains("attach/detach not supported"), "attach: {att}");
     let state_after_att = env.host_client.host_query("host:get-state").await.unwrap();
     assert_eq!(state_after_att, "device");
 
@@ -2994,7 +2992,8 @@ async fn test_phase2_5037_proto_features_emulator_and_lifecycle() {
     adb_proto::write_protocol_string(&mut s, &format!("host:emulator:{emu_port}"))
         .await
         .unwrap();
-    adb_proto::read_status(&mut s).await.unwrap();
+    // AOSP sends no reply at all to `host:emulator:<port>`.
+    assert!(adb_proto::read_status(&mut s).await.is_err());
 
     let expected_serial = format!("emulator-{}", emu_port.saturating_sub(1));
     let mut found_emu = false;

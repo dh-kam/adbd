@@ -13,12 +13,17 @@ use crate::error::{HostError, Result};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
+/// The device endpoint a forward listener currently connects to (AOSP `alistener::connect_to`
+/// and `transport`, retargeted in place when an existing listener is re-forwarded).
+type ForwardTarget = Arc<std::sync::Mutex<(DeviceSession, String)>>;
+
 struct ActiveForward {
     transport_id: u64,
     serial: String,
     local_wire: String,
     remote_wire: String,
     unix_socket_path: Option<String>,
+    target: ForwardTarget,
     task: JoinHandle<()>,
 }
 
@@ -31,11 +36,47 @@ impl Drop for ActiveForward {
     }
 }
 
+trait ForwardIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> ForwardIo for T {}
+
+/// A bound host-side forward listener (AOSP `socket_spec_listen`).
+enum Listener {
+    Tcp(TcpListener, Option<TcpListener>),
+    #[cfg(unix)]
+    Unix(UnixListener),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Vsock(adb_transport::vsock::VsockListener),
+}
+
+impl Listener {
+    async fn accept(&self) -> std::io::Result<Box<dyn ForwardIo>> {
+        match self {
+            Self::Tcp(v4, v6) => {
+                let (s, _) = match v6 {
+                    Some(v6) => tokio::select! {
+                        r = v4.accept() => r?,
+                        r = v6.accept() => r?,
+                    },
+                    None => v4.accept().await?,
+                };
+                let _ = s.set_nodelay(true);
+                Ok(Box::new(s))
+            }
+            #[cfg(unix)]
+            Self::Unix(l) => Ok(Box::new(l.accept().await?.0)),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(l) => Ok(Box::new(l.accept().await?.0)),
+        }
+    }
+}
+
 /// Manages host-side `adb forward` listeners (`host -> device`).
 #[derive(Default)]
 pub struct ForwardManager {
-    /// Keyed by canonical local spec (e.g. `tcp:8080`, `localfilesystem:/tmp/a.sock`).
+    /// Keyed by the listener's local name (AOSP `alistener::local_name`, e.g. `tcp:8080`).
     forwards: Mutex<HashMap<String, ActiveForward>>,
+    /// AOSP `gListenAll` (`adb -a`): `tcp:<port>` listeners bind every interface.
+    listen_all: std::sync::atomic::AtomicBool,
 }
 
 impl ForwardManager {
@@ -43,10 +84,14 @@ impl ForwardManager {
         Self::default()
     }
 
-    /// Create (or rebind) a host-to-device forward rule.
-    ///
-    /// Returns the actual bound local spec wire string (important when `local` is `tcp:0`,
-    /// where the OS chooses an ephemeral port).
+    /// AOSP `adb -a`: make `tcp:<port>` forward listeners bind all interfaces.
+    pub fn set_listen_all(&self, all: bool) {
+        self.listen_all
+            .store(all, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Compatibility wrapper around [`Self::install_forward`]: returns the listener's local name
+    /// (`tcp:<resolved port>` for TCP).
     pub async fn add_forward(
         &self,
         session: DeviceSession,
@@ -54,144 +99,85 @@ impl ForwardManager {
         remote_spec: &ForwardSpec,
         no_rebind: bool,
     ) -> Result<String> {
-        let local_key = local_spec.to_wire_string();
-        let remote_wire = remote_spec.to_wire_string();
+        let resolved = self
+            .install_forward(session, local_spec, &remote_spec.to_wire_string(), no_rebind)
+            .await?;
+        Ok(match resolved {
+            Some(port) => format!("tcp:{port}"),
+            None => local_spec.to_wire_string(),
+        })
+    }
 
-        // Check existing binding and await aborted task completion before rebinding so the OS
-        // releases the TCP port / Unix socket cleanly (eliminating EADDRINUSE & socket-delete races).
+    /// AOSP `install_listener`: create a forward rule, or retarget the existing listener with the
+    /// same local name (no rebind, no resolved port).
+    ///
+    /// Returns the resolved TCP port when a new TCP listener was bound (AOSP sends it after the
+    /// second `OKAY`).
+    pub async fn install_forward(
+        &self,
+        session: DeviceSession,
+        local_spec: &ForwardSpec,
+        remote_wire: &str,
+        no_rebind: bool,
+    ) -> Result<Option<u16>> {
+        let local_key = local_spec.to_wire_string();
+        let transport_id = session.transport_id();
+        let serial = session.serial().to_string();
+
         let mut map = self.forwards.lock().await;
-        if !matches!(local_spec, ForwardSpec::Tcp(0))
-            && map.contains_key(&local_key)
-        {
+        if let Some(existing) = map.get_mut(&local_key) {
             if no_rebind {
                 return Err(HostError::Forward("cannot rebind existing socket".into()));
             }
-            if let Some(mut old) = map.remove(&local_key) {
-                old.task.abort();
-                let _ = (&mut old.task).await;
-                if let Some(path) = old.unix_socket_path.take() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
+            *existing.target.lock().unwrap_or_else(|e| e.into_inner()) =
+                (session, remote_wire.to_string());
+            existing.transport_id = transport_id;
+            existing.serial = serial;
+            existing.remote_wire = remote_wire.to_string();
+            return Ok(None);
         }
 
-        let transport_id = session.transport_id();
-        match local_spec {
+        let cannot_bind = |e: &std::io::Error| {
+            HostError::Forward(format!("cannot bind listener: {}", strerror(e)))
+        };
+        let listen_all = self.listen_all.load(std::sync::atomic::Ordering::Acquire);
+        let (listener, bound_wire, resolved, unix_path) = match local_spec {
             ForwardSpec::Tcp(port) => {
-                let (listener_v4, listener_v6, bound_port) = bind_loopback_dual_stack(*port)
-                    .await
-                    .map_err(|e| {
-                        HostError::Forward(format!("cannot bind listener: {}", strerror(&e)))
-                    })?;
-                let bound_wire = format!("tcp:{bound_port}");
-                let serial = session.serial().to_string();
-                let remote_for_task = remote_wire.clone();
-
-                let task = tokio::spawn(async move {
-                    loop {
-                        let accept_res = match &listener_v6 {
-                            Some(v6) => tokio::select! {
-                                r = listener_v4.accept() => r,
-                                r = v6.accept() => r,
-                            },
-                            None => listener_v4.accept().await,
-                        };
-                        match accept_res {
-                            Ok((tcp, peer)) => {
-                                trace!(%peer, remote = %remote_for_task, "accepted forward TCP connection");
-                                let sess = session.clone();
-                                let dest = remote_for_task.clone();
-                                tokio::spawn(async move {
-                                    match sess.open_stream(&dest).await {
-                                        Ok(adb_stream) => {
-                                            pump_tcp_and_adb(adb_stream, tcp).await;
-                                        }
-                                        Err(e) => {
-                                            debug!(%dest, "forward OPEN failed: {e}");
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!("forward TCP accept error: {e}");
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
-                });
-
-                map.insert(
-                    bound_wire.clone(),
-                    ActiveForward {
-                        transport_id,
-                        serial,
-                        local_wire: bound_wire.clone(),
-                        remote_wire,
-                        unix_socket_path: None,
-                        task,
-                    },
-                );
-                Ok(bound_wire)
+                let (v4, v6, bound) = if listen_all {
+                    bind_any(*port).await.map_err(|e| cannot_bind(&e))?
+                } else {
+                    bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
+                };
+                (Listener::Tcp(v4, v6), format!("tcp:{bound}"), Some(bound), None)
+            }
+            ForwardSpec::TcpHost(port, host) => {
+                let (v4, v6, bound) = if host == "localhost" {
+                    bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
+                } else if host == "::1" {
+                    let l = bind_v6_loopback_only(*port).map_err(|e| cannot_bind(&e))?;
+                    let bound = l.local_addr()?.port();
+                    (l, None, bound)
+                } else {
+                    return Err(HostError::Forward(
+                        "cannot bind listener: listening on specified hostname currently unsupported"
+                            .into(),
+                    ));
+                };
+                (Listener::Tcp(v4, v6), format!("tcp:{bound}"), Some(bound), None)
             }
             #[cfg(unix)]
-            ForwardSpec::LocalFilesystem(path) => {
+            ForwardSpec::LocalFilesystem(path) | ForwardSpec::Local(path) => {
                 use std::os::unix::fs::FileTypeExt;
                 if let Ok(meta) = std::fs::symlink_metadata(path) {
                     if !meta.file_type().is_socket() {
                         return Err(HostError::Forward(format!(
-                            "refusing to remove non-socket file '{path}'"
+                            "cannot bind listener: refusing to remove non-socket file '{path}'"
                         )));
                     }
-                    std::fs::remove_file(path).map_err(|e| {
-                        HostError::Forward(format!("cannot remove stale socket '{path}': {e}"))
-                    })?;
+                    let _ = std::fs::remove_file(path);
                 }
-                let listener = UnixListener::bind(path).map_err(|e| {
-                    HostError::Forward(format!(
-                        "cannot bind unix listener 'localfilesystem:{path}': {e}"
-                    ))
-                })?;
-                let bound_wire = local_spec.to_wire_string();
-                let serial = session.serial().to_string();
-                let remote_for_task = remote_wire.clone();
-
-                let task = tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((unix_stream, _)) => {
-                                let sess = session.clone();
-                                let dest = remote_for_task.clone();
-                                tokio::spawn(async move {
-                                    match sess.open_stream(&dest).await {
-                                        Ok(adb_stream) => {
-                                            pump_unix_and_adb(adb_stream, unix_stream).await;
-                                        }
-                                        Err(e) => {
-                                            debug!(%dest, "forward unix OPEN failed: {e}");
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!("forward unix accept error: {e}");
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
-                });
-
-                map.insert(
-                    bound_wire.clone(),
-                    ActiveForward {
-                        transport_id,
-                        serial,
-                        local_wire: bound_wire.clone(),
-                        remote_wire,
-                        unix_socket_path: Some(path.clone()),
-                        task,
-                    },
-                );
-                Ok(bound_wire)
+                let l = UnixListener::bind(path).map_err(|e| cannot_bind(&e))?;
+                (Listener::Unix(l), local_key.clone(), None, Some(path.clone()))
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             ForwardSpec::LocalAbstract(name) => {
@@ -200,124 +186,73 @@ impl ForwardManager {
                 #[cfg(target_os = "android")]
                 use std::os::android::net::SocketAddrExt;
                 use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
-
-                let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| {
-                    HostError::Forward(format!("invalid abstract socket '{name}': {e}"))
-                })?;
-                let std_listener = StdUnixListener::bind_addr(&addr).map_err(|e| {
-                    HostError::Forward(format!("cannot bind 'localabstract:{name}': {e}"))
-                })?;
+                let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| cannot_bind(&e))?;
+                let std_listener = StdUnixListener::bind_addr(&addr).map_err(|e| cannot_bind(&e))?;
                 std_listener.set_nonblocking(true)?;
-                let listener = UnixListener::from_std(std_listener)?;
-                let bound_wire = local_spec.to_wire_string();
-                let serial = session.serial().to_string();
-                let remote_for_task = remote_wire.clone();
-
-                let task = tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((unix_stream, _)) => {
-                                let sess = session.clone();
-                                let dest = remote_for_task.clone();
-                                tokio::spawn(async move {
-                                    match sess.open_stream(&dest).await {
-                                        Ok(adb_stream) => {
-                                            pump_unix_and_adb(adb_stream, unix_stream).await;
-                                        }
-                                        Err(e) => {
-                                            debug!(%dest, "forward localabstract OPEN failed: {e}");
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!("forward localabstract accept error: {e}");
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
-                });
-
-                map.insert(
-                    bound_wire.clone(),
-                    ActiveForward {
-                        transport_id,
-                        serial,
-                        local_wire: bound_wire.clone(),
-                        remote_wire,
-                        unix_socket_path: None,
-                        task,
-                    },
-                );
-                Ok(bound_wire)
+                (
+                    Listener::Unix(UnixListener::from_std(std_listener)?),
+                    local_key.clone(),
+                    None,
+                    None,
+                )
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ForwardSpec::VsockPort(port) => {
+                let l = adb_transport::vsock::VsockListener::bind(*port).map_err(|e| cannot_bind(&e))?;
+                (Listener::Vsock(l), local_key.clone(), None, None)
             }
             #[cfg(unix)]
-            ForwardSpec::LocalReserved(name) => {
-                if name.contains('/') || name.contains("..") {
-                    return Err(HostError::Forward(format!(
-                        "invalid localreserved socket name '{name}'"
-                    )));
-                }
-                let path = format!("/dev/socket/{name}");
-                use std::os::unix::fs::FileTypeExt;
-                if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                    if !meta.file_type().is_socket() {
-                        return Err(HostError::Forward(format!(
-                            "refusing to remove non-socket file '{path}'"
-                        )));
-                    }
-                    std::fs::remove_file(&path)?;
-                }
-                let listener = UnixListener::bind(&path).map_err(|e| {
-                    HostError::Forward(format!("cannot bind 'localreserved:{name}': {e}"))
-                })?;
-                let bound_wire = local_spec.to_wire_string();
-                let serial = session.serial().to_string();
-                let remote_for_task = remote_wire.clone();
-
-                let task = tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((unix_stream, _)) => {
-                                let sess = session.clone();
-                                let dest = remote_for_task.clone();
-                                tokio::spawn(async move {
-                                    match sess.open_stream(&dest).await {
-                                        Ok(adb_stream) => {
-                                            pump_unix_and_adb(adb_stream, unix_stream).await;
-                                        }
-                                        Err(e) => {
-                                            debug!(%dest, "forward localreserved OPEN failed: {e}");
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!("forward localreserved accept error: {e}");
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
-                });
-
-                map.insert(
-                    bound_wire.clone(),
-                    ActiveForward {
-                        transport_id,
-                        serial,
-                        local_wire: bound_wire.clone(),
-                        remote_wire,
-                        unix_socket_path: Some(path),
-                        task,
-                    },
-                );
-                Ok(bound_wire)
+            ForwardSpec::AcceptFd(fd) => (accept_fd_listener(*fd)?, local_key.clone(), None, None),
+            other => {
+                return Err(HostError::Forward(format!(
+                    "cannot bind listener: unknown socket specification: {}",
+                    other.to_wire_string()
+                )));
             }
-            other => Err(HostError::Forward(format!(
-                "unsupported local forward spec: {}",
-                other.to_wire_string()
-            ))),
-        }
+        };
+
+        let target: ForwardTarget =
+            Arc::new(std::sync::Mutex::new((session, remote_wire.to_string())));
+        let task_target = target.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok(io) => {
+                        let (sess, dest) = task_target
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        tokio::spawn(async move {
+                            match sess.open_stream(&dest).await {
+                                Ok(adb_stream) => {
+                                    let (r, w) = tokio::io::split(io);
+                                    pump_io_and_adb(adb_stream, r, w).await;
+                                }
+                                Err(e) => debug!(%dest, "forward OPEN failed: {e}"),
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!("forward accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        trace!(local = %bound_wire, remote = %remote_wire, "forward listener installed");
+        map.insert(
+            bound_wire.clone(),
+            ActiveForward {
+                transport_id,
+                serial,
+                local_wire: bound_wire,
+                remote_wire: remote_wire.to_string(),
+                unix_socket_path: unix_path,
+                target,
+                task,
+            },
+        );
+        Ok(resolved)
     }
 
     async fn shutdown_forwards(removed: Vec<ActiveForward>) {
@@ -615,7 +550,7 @@ async fn handle_incoming_reverse_open(
             }
         }
         #[cfg(unix)]
-        ForwardSpec::LocalFilesystem(path) => match UnixStream::connect(&path).await {
+        ForwardSpec::LocalFilesystem(path) | ForwardSpec::Local(path) => match UnixStream::connect(&path).await {
             Ok(unix_stream) => match session.accept_incoming_open(&req).await {
                 Ok(adb_stream) => {
                     pump_unix_and_adb(adb_stream, unix_stream).await;
@@ -734,6 +669,49 @@ pub(crate) fn bind_v6_loopback_only(_port: u16) -> std::io::Result<TcpListener> 
         std::io::ErrorKind::Unsupported,
         "IPv6 dual-stack loopback helper requires unix",
     ))
+}
+
+/// AOSP `network_inaddr_any_server` (`adb -a`): every interface, IPv6 dual-stack when
+/// available, else IPv4 `0.0.0.0`.
+async fn bind_any(port: u16) -> std::io::Result<(TcpListener, Option<TcpListener>, u16)> {
+    let l = match TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?,
+    };
+    let bound = l.local_addr()?.port();
+    Ok((l, None, bound))
+}
+
+/// AOSP `acceptfd:<fd>`: an inherited, already-listening socket (TCP or Unix).
+#[cfg(unix)]
+fn accept_fd_listener(fd: u32) -> Result<Listener> {
+    use std::os::fd::{FromRawFd, RawFd};
+    let raw = fd as RawFd;
+    // SAFETY: `getsockname`/`fcntl` only inspect the descriptor; ownership is taken below only
+    // once it is known to be a socket.
+    let family = unsafe {
+        let mut ss: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if libc::getsockname(raw, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) < 0 {
+            return Err(HostError::Forward(format!(
+                "cannot bind listener: {}",
+                strerror(&std::io::Error::last_os_error())
+            )));
+        }
+        ss.ss_family as libc::c_int
+    };
+    // SAFETY: `raw` is a valid socket descriptor handed to us by the parent process.
+    unsafe {
+        if family == libc::AF_UNIX {
+            let l = std::os::unix::net::UnixListener::from_raw_fd(raw);
+            l.set_nonblocking(true)?;
+            Ok(Listener::Unix(UnixListener::from_std(l)?))
+        } else {
+            let l = std::net::TcpListener::from_raw_fd(raw);
+            l.set_nonblocking(true)?;
+            Ok(Listener::Tcp(TcpListener::from_std(l)?, None))
+        }
+    }
 }
 
 /// `strerror()`-style text (AOSP messages carry no Rust "(os error N)" suffix).
