@@ -29,7 +29,7 @@ use adbd::usb_ffs::{Ep0EventReader, UsbFfsConfig, UsbFfsEventType, UsbFfsManager
 use bytes::Bytes;
 use clap::Parser;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -230,9 +230,10 @@ struct RecoveryIpc {
     lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// In-flight recovery `COMD` holding the `socket_fd` mutex until its `STAT` reply arrives.
+/// In-flight recovery `COMD`. The `socket_fd` mutex guard lives in the OS thread doing the
+/// exchange, so it is held until the `STAT` reply arrives even if the waiting session is aborted
+/// (e.g. replaced by a new USB `CNXN`) — a later command can never interleave with it.
 struct PendingRecoveryCommand {
-    _guard: OwnedMutexGuard<()>,
     rx: oneshot::Receiver<io::Result<u32>>,
 }
 
@@ -259,9 +260,11 @@ impl RecoveryIpc {
         let fd = self.fd;
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(send_command(fd, cmd));
+            let res = send_command(fd, cmd);
+            drop(guard);
+            let _ = tx.send(res);
         });
-        PendingRecoveryCommand { _guard: guard, rx }
+        PendingRecoveryCommand { rx }
     }
 
     async fn run_command(&self, cmd: MinadbdCommand) -> io::Result<u32> {
@@ -878,6 +881,26 @@ async fn serve_fuse_sideload(
     let fuse_server = FuseSideloadServer::new(provider, fuse_cache_blocks(block_size));
     let mp = mount_point.clone();
     let fuse_thread = std::thread::spawn(move || run_fuse_loop(fuse_fd, fuse_server, &mp));
+    // If this future is dropped (session aborted by a new CNXN) the FUSE filesystem must not
+    // outlive it: fail further block reads and lazily unmount so the FUSE thread exits.
+    struct FuseAbortGuard {
+        mount_point: PathBuf,
+        aborted: Arc<AtomicBool>,
+        armed: bool,
+    }
+    impl Drop for FuseAbortGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.aborted.store(true, Ordering::Release);
+                detach_unmount(&self.mount_point);
+            }
+        }
+    }
+    let mut abort_guard = FuseAbortGuard {
+        mount_point: mount_point.clone(),
+        aborted: aborted.clone(),
+        armed: true,
+    };
 
     // Ask recovery to install from the FUSE package (skipped without a recovery socket: then we
     // serve until the FUSE filesystem exits on its own, e.g. via `/sideload/exit`).
@@ -968,6 +991,7 @@ async fn serve_fuse_sideload(
     }
 
     teardown_fuse(&mount_point, fuse_thread).await;
+    abort_guard.armed = false;
 
     if let Some(e) = failure {
         error!("sideload transport failure: {e}");
