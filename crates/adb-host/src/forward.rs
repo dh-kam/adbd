@@ -232,8 +232,15 @@ impl ForwardManager {
                             }
                         });
                     }
+                    Err(e) if is_fatal_accept_error(&e) => {
+                        // A socket that can never accept again (not listening, closed): stop
+                        // instead of spinning on the same error forever.
+                        warn!("forward accept error, stopping listener: {e}");
+                        break;
+                    }
                     Err(e) => {
-                        warn!("forward accept error: {e}");
+                        // Transient (EMFILE, ECONNABORTED, ...): back off, log at debug only.
+                        debug!("forward accept error: {e}");
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
@@ -682,36 +689,84 @@ async fn bind_any(port: u16) -> std::io::Result<(TcpListener, Option<TcpListener
     Ok((l, None, bound))
 }
 
-/// AOSP `acceptfd:<fd>`: an inherited, already-listening socket (TCP or Unix).
+/// AOSP `acceptfd:<fd>` (`socket_spec_listen`): an inherited, already-listening socket (TCP
+/// or Unix). Like AOSP, the descriptor must have been *inherited* (no `FD_CLOEXEC` — every
+/// descriptor this server opens itself is close-on-exec, so a client cannot name the server's
+/// own smart-socket listener or a device connection), must be a socket, and only a
+/// `F_DUPFD_CLOEXEC` duplicate is owned: the original is never closed, on success or error.
+/// Additionally (stricter than AOSP) the socket must be a listening `SOCK_STREAM` socket so the
+/// accept loop cannot spin on `EINVAL`.
 #[cfg(unix)]
 fn accept_fd_listener(fd: u32) -> Result<Listener> {
-    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let err = |m: String| HostError::Forward(format!("cannot bind listener: {m}"));
+    if fd > i32::MAX as u32 {
+        return Err(err("invalid fd".into()));
+    }
     let raw = fd as RawFd;
-    // SAFETY: `getsockname`/`fcntl` only inspect the descriptor; ownership is taken below only
-    // once it is known to be a socket.
+    let last = || strerror(&std::io::Error::last_os_error());
+    // SAFETY: `fcntl`/`getsockopt`/`getsockname` only inspect the descriptor number; nothing
+    // here takes ownership of `raw`.
+    let dup = unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFD);
+        if flags < 0 {
+            return Err(err(format!("could not get flags of inherited fd {fd}: '{}'", last())));
+        }
+        if flags & libc::FD_CLOEXEC != 0 {
+            return Err(err(format!("fd {fd} was not inherited from parent")));
+        }
+        let getopt = |opt: libc::c_int| -> Option<libc::c_int> {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            (libc::getsockopt(raw, libc::SOL_SOCKET, opt, (&mut v as *mut libc::c_int).cast(), &mut len) == 0)
+                .then_some(v)
+        };
+        match getopt(libc::SO_TYPE) {
+            None => return Err(err(format!("fd {fd} does not refer to a socket"))),
+            Some(t) if t != libc::SOCK_STREAM => {
+                return Err(err(format!("fd {fd} is not a stream socket")))
+            }
+            Some(_) => {}
+        }
+        if getopt(libc::SO_ACCEPTCONN) != Some(1) {
+            return Err(err(format!("fd {fd} is not a listening socket")));
+        }
+        let new_fd = libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0);
+        if new_fd < 0 {
+            return Err(err(format!("could not dup inherited fd {fd}: '{}'", last())));
+        }
+        OwnedFd::from_raw_fd(new_fd)
+    };
+    use std::os::fd::AsRawFd;
+    // SAFETY: as above, `getsockname` only inspects the (owned) duplicate.
     let family = unsafe {
         let mut ss: libc::sockaddr_storage = std::mem::zeroed();
         let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        if libc::getsockname(raw, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) < 0 {
-            return Err(HostError::Forward(format!(
-                "cannot bind listener: {}",
-                strerror(&std::io::Error::last_os_error())
-            )));
+        if libc::getsockname(dup.as_raw_fd(), (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) < 0 {
+            return Err(err(last()));
         }
         ss.ss_family as libc::c_int
     };
-    // SAFETY: `raw` is a valid socket descriptor handed to us by the parent process.
-    unsafe {
-        if family == libc::AF_UNIX {
-            let l = std::os::unix::net::UnixListener::from_raw_fd(raw);
-            l.set_nonblocking(true)?;
-            Ok(Listener::Unix(UnixListener::from_std(l)?))
-        } else {
-            let l = std::net::TcpListener::from_raw_fd(raw);
-            l.set_nonblocking(true)?;
-            Ok(Listener::Tcp(TcpListener::from_std(l)?, None))
-        }
+    if family == libc::AF_UNIX {
+        let l = std::os::unix::net::UnixListener::from(dup);
+        l.set_nonblocking(true)?;
+        Ok(Listener::Unix(UnixListener::from_std(l)?))
+    } else if family == libc::AF_INET || family == libc::AF_INET6 {
+        let l = std::net::TcpListener::from(dup);
+        l.set_nonblocking(true)?;
+        Ok(Listener::Tcp(TcpListener::from_std(l)?, None))
+    } else {
+        Err(err(format!("fd {fd} has unsupported address family {family}")))
     }
+}
+
+/// Accept errors that will repeat on every call (the descriptor cannot accept at all).
+fn is_fatal_accept_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        return matches!(code, libc::EINVAL | libc::EBADF | libc::ENOTSOCK | libc::EOPNOTSUPP);
+    }
+    matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported)
 }
 
 /// `strerror()`-style text (AOSP messages carry no Rust "(os error N)" suffix).
@@ -720,5 +775,80 @@ fn strerror(e: &std::io::Error) -> String {
     match s.find(" (os error") {
         Some(i) => s[..i].to_string(),
         None => s,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn fd_open(fd: i32) -> bool {
+        // SAFETY: F_GETFD only inspects the descriptor.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    fn clear_cloexec(fd: i32) {
+        // SAFETY: plain flag manipulation on a descriptor we own.
+        unsafe { assert_eq!(libc::fcntl(fd, libc::F_SETFD, 0), 0) };
+    }
+
+    #[tokio::test]
+    async fn acceptfd_rejects_server_owned_cloexec_fd_without_closing_it() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = l.as_raw_fd();
+        let e = accept_fd_listener(fd as u32).err().expect("cloexec fd must be rejected");
+        assert!(e.to_string().contains("was not inherited"), "{e}");
+        assert!(fd_open(fd));
+        // The original listener still works.
+        let addr = l.local_addr().unwrap();
+        let _c = std::net::TcpStream::connect(addr).unwrap();
+        l.accept().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acceptfd_rejects_non_listening_and_non_socket_fds_without_closing_them() {
+        let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let conn = std::net::TcpStream::connect(s.local_addr().unwrap()).unwrap();
+        clear_cloexec(conn.as_raw_fd());
+        let e = accept_fd_listener(conn.as_raw_fd() as u32).err().unwrap();
+        assert!(e.to_string().contains("not a listening socket"), "{e}");
+        assert!(fd_open(conn.as_raw_fd()));
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        clear_cloexec(udp.as_raw_fd());
+        let e = accept_fd_listener(udp.as_raw_fd() as u32).err().unwrap();
+        assert!(e.to_string().contains("not a stream socket"), "{e}");
+        assert!(fd_open(udp.as_raw_fd()));
+
+        let f = std::fs::File::open("/dev/null").unwrap();
+        clear_cloexec(f.as_raw_fd());
+        let e = accept_fd_listener(f.as_raw_fd() as u32).err().unwrap();
+        assert!(e.to_string().contains("does not refer to a socket"), "{e}");
+        assert!(fd_open(f.as_raw_fd()));
+
+        assert!(accept_fd_listener(u32::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn acceptfd_owns_only_a_duplicate() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        clear_cloexec(l.as_raw_fd());
+        let addr = l.local_addr().unwrap();
+        let dup = accept_fd_listener(l.as_raw_fd() as u32).expect("inherited listener accepted");
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _accepted = dup.accept().await.unwrap();
+        drop(client);
+        drop(dup);
+        // Dropping the forward's listener closed only the duplicate.
+        assert!(fd_open(l.as_raw_fd()));
+        let _c = std::net::TcpStream::connect(addr).unwrap();
+        l.accept().unwrap();
+    }
+
+    #[test]
+    fn fatal_accept_errors_are_classified() {
+        assert!(is_fatal_accept_error(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!is_fatal_accept_error(&std::io::Error::from_raw_os_error(libc::EMFILE)));
     }
 }
