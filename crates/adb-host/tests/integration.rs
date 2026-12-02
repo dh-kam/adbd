@@ -1274,3 +1274,79 @@ async fn disconnect_closes_device_link_with_open_client_stream() {
     let r = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest)).await;
     assert!(r.is_ok(), "client stream still open after disconnect");
 }
+
+/// AOSP keeps an `unauthorized` transport (public key offered) until the device approves or the
+/// link closes — no approval deadline — and a fresh `AUTH(TOKEN)` while waiting just re-offers
+/// the public key instead of dropping the transport.
+#[tokio::test]
+async fn unauthorized_transport_waits_for_approval_and_reoffers_public_key() {
+    use adb_host::device::{ConnectOutcome, DeviceKind, DeviceSession};
+    use adb_proto::AUTH_RSAPUBLICKEY;
+    use adb_transport::{PacketReader, PacketWriter};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (approve_tx, approve_rx) = tokio::sync::oneshot::channel::<()>();
+    let fake = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let (mut r, mut w) = from_tcp_stream(s);
+        assert_eq!(r.read_packet().await.unwrap().header.command, Command::Cnxn);
+        let token = Packet::auth(AUTH_TOKEN, Bytes::copy_from_slice(&[0x5A; 20]), false);
+        // Reject every signature until the host offers its public key.
+        loop {
+            w.write_packet(&token).await.unwrap();
+            w.flush().await.unwrap();
+            let p = r.read_packet().await.unwrap();
+            assert_eq!(p.header.command, Command::Auth);
+            if p.header.arg0 == AUTH_RSAPUBLICKEY {
+                break;
+            }
+        }
+        // While the user dialog is up, a new token must be answered with the public key again.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        w.write_packet(&token).await.unwrap();
+        w.flush().await.unwrap();
+        let p = r.read_packet().await.unwrap();
+        assert_eq!((p.header.command, p.header.arg0), (Command::Auth, AUTH_RSAPUBLICKEY));
+        approve_rx.await.unwrap();
+        let banner = "device::ro.product.name=mock;features=shell_v2\0";
+        w.write_packet(&Packet::cnxn(A_VERSION_SKIP_CHECKSUM, MAX_PAYLOAD, banner.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        // Keep the link open until the host side is done.
+        let _ = r.read_packet().await;
+    });
+
+    let (r, w) = from_tcp_stream(TcpStream::connect(addr).await.unwrap());
+    let cfg = HandshakeConfig {
+        keypair: Some(Arc::new(AdbKeyPair::generate().unwrap())),
+        enable_tls: false,
+        handshake_timeout: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let outcome = DeviceSession::connect_or_pending(
+        addr.to_string(),
+        1,
+        DeviceKind::Local,
+        None,
+        PacketReader::Tcp(r),
+        PacketWriter::Tcp(w),
+        cfg,
+    )
+    .await
+    .unwrap();
+    let ConnectOutcome::PendingApproval(pending) = outcome else {
+        panic!("expected a pending approval");
+    };
+    // Still waiting well past the handshake timeout; approve afterwards.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    approve_tx.send(()).unwrap();
+    let (sess, _rx) = tokio::time::timeout(Duration::from_secs(5), pending.wait())
+        .await
+        .expect("approval must complete")
+        .expect("device approved");
+    assert!(sess.is_alive());
+    sess.shutdown();
+    fake.abort();
+}

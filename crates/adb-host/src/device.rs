@@ -441,8 +441,6 @@ pub enum ConnectOutcome {
 /// Grace period after sending `AUTH_RSAPUBLICKEY` before surfacing `DeviceState::Unauthorized`
 /// while keeping the transport open in the background for live user approval.
 const UNAUTHORIZED_GRACE: Duration = Duration::from_secs(2);
-/// Maximum time to keep an `Unauthorized` transport waiting for the user dialog (matches AOSP).
-const USER_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl DeviceSession {
     /// Perform ADB `CNXN`/`AUTH` handshake over `(reader, writer)` and spawn the full-duplex multiplexer.
@@ -642,28 +640,41 @@ impl DeviceSession {
 
         // `AUTH_RSAPUBLICKEY` has been sent: wait in a dedicated task (so `read_packet` is NEVER
         // cancelled mid-read) for user approval, returning `PendingApproval` after a brief grace.
+        // Like AOSP (`send_auth_response` → `kCsUnauthorized`), there is no approval deadline:
+        // the transport stays `unauthorized` until the device approves, closes the link, or the
+        // user disconnects / kills the server.
         let grace = UNAUTHORIZED_GRACE.min(config.handshake_timeout);
-        let approval_timeout = USER_APPROVAL_TIMEOUT.max(config.handshake_timeout);
+        let pubkey = match key_candidates.as_ref().and_then(|k| k.first()) {
+            Some(k) => k.encode_android_pubkey(&config.user_host)?,
+            None => return Err(HostError::Unauthorized),
+        };
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut reader = reader;
-            let res = tokio::time::timeout(approval_timeout, async {
+            let mut writer = writer;
+            let res = async {
                 loop {
                     let pkt = reader.read_packet().await?;
                     match pkt.header.command {
                         Command::Cnxn => return Ok::<Packet, HostError>(pkt),
                         Command::Auth if pkt.header.arg0 == AUTH_TOKEN => {
-                            return Err(HostError::Unauthorized);
+                            // AOSP: no more private keys to try → offer the public key again
+                            // and stay unauthorized.
+                            writer
+                                .write_packet(&Packet::auth(AUTH_RSAPUBLICKEY, pubkey.clone(), false))
+                                .await?;
+                            writer.flush().await?;
+                            debug!(%serial, "re-sent AUTH_RSAPUBLICKEY (still awaiting approval)");
                         }
                         other => {
                             debug!(%serial, ?other, "ignoring packet while awaiting approval");
                         }
                     }
                 }
-            })
+            }
             .await;
             let outcome = match res {
-                Ok(Ok(device_cnxn)) => {
+                Ok(device_cnxn) => {
                     Self::finish_handshake(
                         serial,
                         transport_id,
@@ -677,8 +688,7 @@ impl DeviceSession {
                     )
                     .await
                 }
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(HostError::Unauthorized),
+                Err(e) => Err(e),
             };
             let _ = tx.send(outcome);
         });
