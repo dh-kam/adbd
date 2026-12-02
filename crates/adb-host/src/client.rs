@@ -19,6 +19,12 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// `strerror`-like reason of an I/O error (without Rust's ` (os error N)` suffix).
+pub fn io_reason(e: &std::io::Error) -> String {
+    let t = e.to_string();
+    t.split(" (os error").next().unwrap_or(&t).to_string()
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
     h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1"
@@ -31,7 +37,16 @@ pub struct HostClient {
     port: u16,
     all_interfaces: bool,
     one_device: Option<String>,
+    /// AOSP `__adb_server_socket_spec` used in user-facing messages (`tcp:5037`).
+    socket_spec: Option<String>,
 }
+
+/// Result of the once-per-process AOSP `adb_check_server_version`.
+static SERVER_VERSION_CHECK: tokio::sync::OnceCell<std::result::Result<(), String>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Per-process cache of the AOSP `adb_get_feature_set` result (keyed by host prefix).
+static FEATURE_CACHE: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
 
 impl HostClient {
     pub fn new(host: impl Into<String>, port: u16) -> Self {
@@ -46,7 +61,21 @@ impl HostClient {
             port,
             all_interfaces: false,
             one_device: None,
+            socket_spec: None,
         }
+    }
+
+    /// Set the socket spec shown in AOSP messages (`* daemon not running; starting now at <spec>`).
+    pub fn with_socket_spec(mut self, spec: impl Into<String>) -> Self {
+        self.socket_spec = Some(spec.into());
+        self
+    }
+
+    /// The server socket spec (`tcp:5037` / `tcp:host:port`).
+    pub fn socket_spec(&self) -> String {
+        self.socket_spec
+            .clone()
+            .unwrap_or_else(|| format!("tcp:{}", format_host_port(&self.host, self.port)))
     }
 
     /// Attach server-launch flags (`-a`, `--one-device`) propagated when auto-starting `radb server`.
@@ -64,32 +93,92 @@ impl HostClient {
         format_host_port(&self.host, self.port)
     }
 
-    /// Connect to the host server, optionally auto-starting `radb server` if on loopback.
+    /// Connect to the host server. With `auto_start`, first run AOSP `adb_check_server_version`
+    /// once per process: start a server if none is running (`* daemon not running; starting now
+    /// at tcp:5037` / `* daemon started successfully`), and kill + restart a server whose
+    /// `host:version` does not match this client.
     pub async fn connect(&self, auto_start: bool) -> Result<TcpStream> {
+        if auto_start {
+            let res = SERVER_VERSION_CHECK
+                .get_or_init(|| async { self.check_server_version().await })
+                .await;
+            if let Err(e) = res {
+                return Err(HostError::Other(e.clone()));
+            }
+        }
         match TcpStream::connect(self.addr()).await {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 Ok(s)
             }
-            Err(_) if auto_start && is_loopback_host(&self.host) => {
-                self.spawn_background_server()?;
-                for _ in 0..100 {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    if let Ok(s) = TcpStream::connect(self.addr()).await {
-                        let _ = s.set_nodelay(true);
-                        return Ok(s);
-                    }
-                }
-                Err(HostError::Other(format!(
-                    "failed to connect to radb server at {} after starting it",
-                    self.addr()
-                )))
-            }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(HostError::Other(format!(
+                "cannot connect to daemon at {}: {}",
+                self.socket_spec(),
+                io_reason(&e)
+            ))),
         }
     }
 
-    fn spawn_background_server(&self) -> Result<()> {
+    async fn check_server_version(&self) -> std::result::Result<(), String> {
+        let local = is_loopback_host(&self.host);
+        let mut s = match TcpStream::connect(self.addr()).await {
+            Ok(s) => s,
+            Err(e) if !local => {
+                eprintln!("* cannot start server on remote host");
+                return Err(format!(
+                    "cannot connect to daemon at {}: {}",
+                    self.socket_spec(),
+                    io_reason(&e)
+                ));
+            }
+            Err(_) => {
+                eprintln!("* daemon not running; starting now at {}", self.socket_spec());
+                return self.start_server_reporting().await;
+            }
+        };
+        let version = async {
+            write_protocol_string(&mut s, "host:version").await?;
+            match read_status(&mut s).await {
+                Ok(()) => {
+                    let v = read_protocol_string(&mut s).await?;
+                    u32::from_str_radix(v.trim(), 16)
+                        .map_err(|_| HostError::Other(format!("cannot parse version string: {v}")))
+                }
+                Err(adb_proto::ProtoError::RemoteFail(m)) if m == "unknown host service" => Ok(0),
+                Err(e) => Err(e.into()),
+            }
+        }
+        .await
+        .map_err(|e: HostError| e.to_string())?;
+        drop(s);
+        if version != adb_proto::ADB_SERVER_VERSION {
+            eprintln!(
+                "adb server version ({version}) doesn't match this client ({}); killing...",
+                adb_proto::ADB_SERVER_VERSION
+            );
+            let _ = self.kill_server_quiet().await;
+            return self.start_server_reporting().await;
+        }
+        Ok(())
+    }
+
+    async fn start_server_reporting(&self) -> std::result::Result<(), String> {
+        match self.launch_server().await {
+            Ok(()) => {
+                eprintln!("* daemon started successfully");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::debug!("launch_server failed: {e}");
+                eprintln!("* failed to start daemon");
+                Err("cannot connect to daemon".to_string())
+            }
+        }
+    }
+
+    /// AOSP `launch_server`: run `<self> fork-server server --reply-fd <fd>` in a new session and
+    /// wait for its `OK\n` acknowledgement (sent once the smart socket is listening).
+    pub async fn launch_server(&self) -> Result<()> {
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
         if self.all_interfaces {
@@ -101,23 +190,102 @@ impl HostClient {
         if let Some(ref dev) = self.one_device {
             cmd.arg("--one-device").arg(dev);
         }
-        cmd.arg("server")
-            .arg("--nodaemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]
         {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
             use std::os::unix::process::CommandExt;
+            let mut fds = [0 as libc::c_int; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let wr_fd = wr.as_raw_fd();
+            cmd.arg("fork-server").arg("server").arg("--reply-fd").arg(wr_fd.to_string());
             unsafe {
-                cmd.pre_exec(|| {
+                cmd.pre_exec(move || {
                     let _ = libc::setsid();
+                    // Let the reply fd survive exec.
+                    let flags = libc::fcntl(wr_fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(wr_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
                     Ok(())
                 });
             }
+            let mut child = cmd.spawn()?;
+            drop(wr);
+            let reply = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut f = std::fs::File::from(rd);
+                let mut buf = Vec::new();
+                let mut b = [0u8; 16];
+                while buf.len() < 3 {
+                    match f.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&b[..n]),
+                    }
+                }
+                buf
+            });
+            let reply = tokio::time::timeout(Duration::from_secs(30), reply)
+                .await
+                .map_err(|_| HostError::Other("timed out waiting for server".into()))?
+                .map_err(|e| HostError::Other(e.to_string()))?;
+            // Reap the fork-server child if it died; a live one is reparented on our exit.
+            let _ = child.try_wait();
+            if reply.starts_with(b"OK\n") {
+                Ok(())
+            } else {
+                Err(HostError::Other(format!(
+                    "server failed to start (reply {:?})",
+                    String::from_utf8_lossy(&reply)
+                )))
+            }
         }
-        cmd.spawn()?;
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            cmd.arg("nodaemon").arg("server");
+            cmd.spawn()?;
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if TcpStream::connect(self.addr()).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(HostError::Other("server did not start".into()))
+        }
+    }
+
+    /// AOSP `adb_get_feature_set`: the device's feature list (`<prefix>features`, device order)
+    /// restricted to those this host also supports (`CanUseFeature`, via `host:host-features`).
+    /// Cached per process.
+    pub async fn device_features(&self, target: &TransportTarget) -> Result<Vec<String>> {
+        let key = host_prefix(target);
+        if let Some((k, v)) = FEATURE_CACHE.lock().unwrap().as_ref()
+            && *k == key
+        {
+            return Ok(v.clone());
+        }
+        let device = self.host_query(&format!("{key}features")).await?;
+        let host: std::collections::HashSet<String> = match self.host_query("host:host-features").await {
+            Ok(h) => h.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect(),
+            // Very old servers lack host-features: trust their (already intersected) answer.
+            Err(_) => device.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect(),
+        };
+        let feats: Vec<String> = device
+            .split(',')
+            .filter(|f| !f.is_empty() && host.contains(*f))
+            .map(str::to_string)
+            .collect();
+        *FEATURE_CACHE.lock().unwrap() = Some((key, feats.clone()));
+        Ok(feats)
+    }
+
+    /// `CanUseFeature(adb_get_feature_set(), feature)`.
+    pub async fn can_use_feature(&self, target: &TransportTarget, feature: &str) -> Result<bool> {
+        Ok(self.device_features(target).await?.iter().any(|f| f == feature))
     }
 
     /// Execute a host query that returns `OKAY<4-hex-len><payload>`.
@@ -137,15 +305,48 @@ impl HostClient {
         Ok(s)
     }
 
-    /// Execute `host:kill` without auto-starting a server.
+    /// AOSP `adb_kill_server`: without a running server print `cannot connect to daemon at
+    /// <spec>: <reason>` and succeed; a `FAIL` reply prints `error: <msg>` and fails.
     pub async fn kill_server(&self) -> Result<()> {
-        let Ok(mut s) = self.connect(false).await else {
+        let mut s = match TcpStream::connect(self.addr()).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "cannot connect to daemon at {}: {}",
+                    self.socket_spec(),
+                    io_reason(&e)
+                );
+                return Ok(());
+            }
+        };
+        if let Err(e) = write_protocol_string(&mut s, "host:kill").await {
+            return Err(HostError::Other(format!("write failure during connection: {e}")));
+        }
+        let mut status = [0u8; 4];
+        if s.read_exact(&mut status).await.is_err() {
+            return Err(HostError::Other("failed to read response from server".into()));
+        }
+        if &status == b"FAIL" {
+            let msg = read_protocol_string(&mut s).await.map_err(HostError::from)?;
+            return Err(HostError::Other(msg));
+        }
+        self.wait_server_gone(s).await;
+        Ok(())
+    }
+
+    async fn kill_server_quiet(&self) -> Result<()> {
+        let Ok(mut s) = TcpStream::connect(self.addr()).await else {
             return Ok(());
         };
         write_protocol_string(&mut s, "host:kill").await?;
         let _ = read_status(&mut s).await;
-        // Wait for the server to actually close its socket so `kill-server && start-server`
-        // never races a dying server still bound to the port.
+        self.wait_server_gone(s).await;
+        Ok(())
+    }
+
+    /// Wait for the server to actually close its socket (AOSP `ReadOrderlyShutdown`) so
+    /// `kill-server && start-server` never races a dying server still bound to the port.
+    async fn wait_server_gone(&self, mut s: TcpStream) {
         let mut drain = [0u8; 64];
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(n) = s.read(&mut drain).await {
@@ -161,7 +362,6 @@ impl HostClient {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(())
     }
 
     /// Execute a forward/killforward command (expects double `OKAY` + optional ephemeral port).
@@ -193,6 +393,30 @@ impl HostClient {
         } else {
             Ok(None)
         }
+    }
+
+    /// AOSP `adb forward --remove-all`: switch to the selected transport first (`host:tport:*`,
+    /// so several devices without `-s/-d/-e/-t` fail with "more than one device/emulator"), then
+    /// send `host:killforward-all` on that connection.
+    pub async fn forward_remove_all(&self, target: &TransportTarget) -> Result<()> {
+        let mut s = self.connect(true).await?;
+        let (sel, read_id) = match target {
+            TransportTarget::Any => ("host:tport:any".to_string(), true),
+            TransportTarget::Usb => ("host:tport:usb".to_string(), true),
+            TransportTarget::Local => ("host:tport:local".to_string(), true),
+            TransportTarget::Serial(ser) => (format!("host:tport:serial:{ser}"), true),
+            TransportTarget::TransportId(id) => (format!("host:transport-id:{id}"), false),
+        };
+        write_protocol_string(&mut s, &sel).await?;
+        read_status(&mut s).await?;
+        if read_id {
+            let mut id = [0u8; 8];
+            s.read_exact(&mut id).await?;
+        }
+        write_protocol_string(&mut s, "host:killforward-all").await?;
+        read_status(&mut s).await?;
+        read_status(&mut s).await?;
+        Ok(())
     }
 
     /// Select a transport on a 5037 socket and send a device service command.
@@ -351,6 +575,59 @@ impl HostClient {
         write_protocol_string(&mut s, service).await?;
         read_status(&mut s).await?;
         Ok((s, u64::from_le_bytes(id)))
+    }
+
+    /// AOSP `adb transport-id`: the transport id the server picks for `target`
+    /// (`host:tport:*` switch; `-t ID` is validated with `host:transport-id:ID`).
+    pub async fn transport_id(&self, target: &TransportTarget) -> Result<u64> {
+        let mut s = self.connect(true).await?;
+        if let TransportTarget::TransportId(id) = target {
+            write_protocol_string(&mut s, &format!("host:transport-id:{id}")).await?;
+            read_status(&mut s).await?;
+            return Ok(*id);
+        }
+        let sel = match target {
+            TransportTarget::Usb => "host:tport:usb".to_string(),
+            TransportTarget::Local => "host:tport:local".to_string(),
+            TransportTarget::Serial(ser) => format!("host:tport:serial:{ser}"),
+            _ => "host:tport:any".to_string(),
+        };
+        write_protocol_string(&mut s, &sel).await?;
+        read_status(&mut s).await?;
+        let mut id = [0u8; 8];
+        s.read_exact(&mut id).await?;
+        Ok(u64::from_le_bytes(id))
+    }
+
+    /// AOSP `adb bugreport --stream`: `bugreportz -s` to stdout (needs bugreportz >= 1.2);
+    /// returns the exit status.
+    pub async fn bugreport_stream(&self, target: &TransportTarget) -> Result<i32> {
+        let v2 = self.can_use_feature(target, adb_proto::FEATURE_SHELL_V2).await?;
+        let mut out = Vec::new();
+        let (status, version) = if v2 {
+            let (st, err) = self.shell_v2_run(target, "bugreportz -v", |b| out.extend_from_slice(b)).await?;
+            (st, String::from_utf8_lossy(&err).trim().to_string())
+        } else {
+            (1, String::new())
+        };
+        if status != 0 || version.is_empty() {
+            eprintln!(
+                "Failed to get bugreportz version: 'bugreportz -v' returned '{}' (code {status}).\n\
+                 If the device does not run Android 7.0 or above, try this instead:\n\
+                 \tadb bugreport > bugreport.txt",
+                String::from_utf8_lossy(&out).trim()
+            );
+            return Ok(if status != 0 { status } else { 255 });
+        }
+        let mut it = version.split('.').map(|p| p.trim().parse::<i32>().unwrap_or(0));
+        let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        if major == 1 && minor < 2 {
+            eprintln!("Failed to stream bugreport: bugreportz does not support stream.");
+            let msg = self.bugreport(target, None).await?;
+            println!("{msg}");
+            return Ok(0);
+        }
+        crate::shell::send_shell_command(self, target, "bugreportz -s", false).await
     }
 
     /// AOSP `adb_root`: run `root:`/`unroot:`, print nothing here, and when adbd answers
@@ -601,6 +878,150 @@ impl HostClient {
         Ok(())
     }
 
+    /// AOSP `adb_sideload_install` (CLI): serve `sideload-host` / `rescue-install` blocks while
+    /// printing `serving: '<file>'  (~N%)` to stdout and the final `Total xfer: X.XXx`; falls back
+    /// to the pre-KitKat `sideload:<size>` method when `sideload-host` cannot be opened. Returns
+    /// the process exit status (`FAILFAIL` = 1). Diagnostics go to stderr like upstream.
+    pub async fn sideload_install(
+        &self,
+        target: &TransportTarget,
+        path: &std::path::Path,
+        rescue: bool,
+    ) -> Result<i32> {
+        use std::io::Write;
+        use tokio::io::AsyncSeekExt;
+        const BLOCK: u64 = 64 * 1024;
+        let filename = path.display().to_string();
+        let size = match tokio::fs::metadata(path).await {
+            Ok(m) => m.len(),
+            Err(e) => {
+                eprintln!("adb: failed to stat file {filename}: {}", io_reason(&e));
+                return Ok(255);
+            }
+        };
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("adb: failed to open file {filename}: {}", io_reason(&e));
+                return Ok(255);
+            }
+        };
+        let service = format!(
+            "{}:{size}:{BLOCK}",
+            if rescue { "rescue-install" } else { "sideload-host" }
+        );
+        let mut s = match self.open_device_service(target, &service).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("adb: sideload connection failed: {}", error_text(&e));
+                if rescue || size > i32::MAX as u64 {
+                    return Ok(255);
+                }
+                eprintln!("adb: trying pre-KitKat sideload method...");
+                return self.sideload_legacy(target, &filename, file, size).await;
+            }
+        };
+        let mut buf = vec![0u8; BLOCK as usize];
+        let mut xfer: u64 = 0;
+        let mut last_percent: i64 = -1;
+        let mut out = std::io::stdout();
+        loop {
+            let mut cmd = [0u8; 8];
+            if let Err(e) = s.read_exact(&mut cmd).await {
+                eprintln!("adb: failed to read command: {}", io_reason(&e));
+                return Ok(255);
+            }
+            if &cmd == b"DONEDONE" || &cmd == b"FAILFAIL" {
+                let _ = write!(
+                    out,
+                    "\rTotal xfer: {:.2}x{}\n",
+                    xfer as f64 / size.max(1) as f64,
+                    " ".repeat(filename.len() + 10)
+                );
+                let _ = out.flush();
+                return Ok(if &cmd == b"FAILFAIL" { 1 } else { 0 });
+            }
+            let block: i64 = String::from_utf8_lossy(&cmd).trim_end_matches('\0').parse().unwrap_or(0);
+            let offset = (block.max(0) as u64).saturating_mul(BLOCK);
+            if offset >= size {
+                eprintln!(
+                    "adb: failed to read block {block} at offset {offset}, past end {size}"
+                );
+                return Ok(255);
+            }
+            let to_write = (size - offset).min(BLOCK) as usize;
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                eprintln!("adb: failed to seek to package block: {}", io_reason(&e));
+                return Ok(255);
+            }
+            if let Err(e) = file.read_exact(&mut buf[..to_write]).await {
+                eprintln!("adb: failed to read package block: {}", io_reason(&e));
+                return Ok(255);
+            }
+            if s.write_all(&buf[..to_write]).await.is_err() {
+                eprintln!("adb: failed to write data '' *");
+                return Ok(255);
+            }
+            xfer += to_write as u64;
+            // ~2.13x the package size is transferred for a normal OTA (100/47).
+            let percent = (xfer as i64 * 47) / size.max(1) as i64;
+            if percent != last_percent {
+                let _ = write!(out, "\rserving: '{filename}'  (~{percent}%)    ");
+                let _ = out.flush();
+                last_percent = percent;
+            }
+        }
+    }
+
+    /// AOSP `adb_sideload_legacy` (`sideload:<size>`, Android <= 4.3).
+    async fn sideload_legacy(
+        &self,
+        target: &TransportTarget,
+        filename: &str,
+        mut file: tokio::fs::File,
+        size: u64,
+    ) -> Result<i32> {
+        use std::io::Write;
+        let mut s = match self
+            .open_device_service(target, &format!("sideload:{size}"))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("adb: pre-KitKat sideload connection failed: {}", error_text(&e));
+                return Ok(255);
+            }
+        };
+        const CHUNK: u64 = 64 * 1024;
+        let mut buf = vec![0u8; CHUNK as usize];
+        let mut left = size;
+        let mut out = std::io::stdout();
+        while left > 0 {
+            let xfer = left.min(CHUNK) as usize;
+            if let Err(e) = file.read_exact(&mut buf[..xfer]).await {
+                eprintln!("adb: failed to read data from {filename}: {}", io_reason(&e));
+                return Ok(255);
+            }
+            if s.write_all(&buf[..xfer]).await.is_err() {
+                eprintln!("adb: failed to write data: ");
+                return Ok(255);
+            }
+            left -= xfer as u64;
+            let _ = write!(
+                out,
+                "sending: '{filename}' {:4}%    \r",
+                100 - (100 * left / size.max(1))
+            );
+            let _ = out.flush();
+        }
+        let _ = writeln!(out);
+        if let Err(e) = read_status(&mut s).await {
+            eprintln!("adb: error response: {}", error_text(&e.into()));
+            return Ok(255);
+        }
+        Ok(0)
+    }
+
     /// Query a property (or all allow-listed properties if `None`) in Rescue Mode (`rescue-getprop:`).
     pub async fn rescue_getprop(
         &self,
@@ -722,9 +1143,14 @@ impl HostClient {
         transport: &str,
         state: &str,
     ) -> Result<()> {
+        self.wait_for_service(&format!("{}wait-for-{transport}-{state}", host_prefix(target)))
+            .await
+    }
+
+    /// Send a complete `host…:wait-for-…` request and wait for the second `OKAY`.
+    pub async fn wait_for_service(&self, request: &str) -> Result<()> {
         let mut s = self.connect(true).await?;
-        let req = format!("{}wait-for-{transport}-{state}", host_prefix(target));
-        write_protocol_string(&mut s, &req).await?;
+        write_protocol_string(&mut s, request).await?;
         read_status(&mut s).await?;
         read_status(&mut s).await?;
         Ok(())
@@ -934,6 +1360,16 @@ pub fn escape_shell_arg(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// The bare message of an error (a server `FAIL` reason verbatim).
+pub fn error_text(e: &HostError) -> String {
+    match e {
+        HostError::Proto(adb_proto::ProtoError::RemoteFail(m)) => m.clone(),
+        HostError::Io(io) => io_reason(io),
+        HostError::Other(m) => m.clone(),
+        other => other.to_string(),
+    }
 }
 
 pub fn host_prefix(target: &TransportTarget) -> String {

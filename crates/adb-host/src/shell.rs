@@ -11,7 +11,7 @@ use adb_proto::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::client::{HostClient, host_prefix};
+use crate::client::HostClient;
 use crate::error::{HostError, Result};
 
 /// Options matching upstream `adb shell [-t] [-T] [-n] [-e <char>] [-x] [command...]`.
@@ -256,6 +256,17 @@ impl Drop for StdinReaderGuard {
     }
 }
 
+static EXIT_ON_WRITE_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// AOSP `--exit-on-write-error` (`DEFAULT_STANDARD_STREAMS_CALLBACK.ReturnErrors(true)`).
+pub fn set_exit_on_write_error(on: bool) {
+    EXIT_ON_WRITE_ERROR.store(on, Ordering::Relaxed);
+}
+
+pub fn exit_on_write_error() -> bool {
+    EXIT_ON_WRITE_ERROR.load(Ordering::Relaxed)
+}
+
 fn is_transport_selection_error(msg: &str) -> bool {
     msg.contains("not found")
         || msg.contains("no devices")
@@ -292,12 +303,9 @@ pub async fn run_shell_session(
     let term = std::env::var("TERM").ok().filter(|s| !s.is_empty());
 
     let (stream, is_v2) = if want_v2 {
-        match client
-            .host_query(&format!("{}features", host_prefix(target)))
-            .await
-        {
+        match client.device_features(target).await {
             Ok(feats) => {
-                if feats.split(',').any(|f| f == FEATURE_SHELL_V2) {
+                if feats.iter().any(|f| f == FEATURE_SHELL_V2) {
                     let spec = ShellServiceSpec {
                         is_v2: true,
                         use_pty,
@@ -657,19 +665,24 @@ pub async fn run_shell_session(
                 break;
             }
             match packet_id {
+                // AOSP `DefaultStandardStreamsCallback`: local write errors are ignored (the
+                // remote command runs to completion) unless `--exit-on-write-error`, which ends
+                // the session with 128 + SIGPIPE.
                 ShellPacketId::Stdout => {
-                    if let Err(e) = stdout.write_all(&payload).await {
-                        io_err = Some(e.into());
+                    let ok = stdout.write_all(&payload).await.is_ok() && stdout.flush().await.is_ok();
+                    if !ok && exit_on_write_error() {
+                        exit_code = 128 + 13;
+                        got_exit = true;
                         break;
                     }
-                    let _ = stdout.flush().await;
                 }
                 ShellPacketId::Stderr => {
-                    if let Err(e) = stderr.write_all(&payload).await {
-                        io_err = Some(e.into());
+                    let ok = stderr.write_all(&payload).await.is_ok() && stderr.flush().await.is_ok();
+                    if !ok && exit_on_write_error() {
+                        exit_code = 128 + 13;
+                        got_exit = true;
                         break;
                     }
-                    let _ = stderr.flush().await;
                 }
                 ShellPacketId::Exit if !payload.is_empty() => {
                     exit_code = payload[0] as i32;
@@ -739,11 +752,10 @@ pub async fn run_shell_session(
             match read_res {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Err(e) = stdout.write_all(&buf[..n]).await {
-                        io_err = Some(e.into());
+                    let ok = stdout.write_all(&buf[..n]).await.is_ok() && stdout.flush().await.is_ok();
+                    if !ok && exit_on_write_error() {
                         break;
                     }
-                    let _ = stdout.flush().await;
                 }
                 Err(e) => {
                     io_err = Some(e.into());
@@ -777,6 +789,110 @@ pub async fn run_shell_session(
         return Ok(255);
     }
     Ok(exit_code)
+}
+
+/// AOSP `send_shell_command`: run a non-interactive `cmd` with the shell protocol when the
+/// device supports it (stdout/stderr forwarded, remote exit status returned; `0` over shell v1).
+/// While the device is unreachable print `- waiting for device -` and wait for it.
+pub async fn send_shell_command(
+    client: &HostClient,
+    target: &TransportTarget,
+    cmd: &str,
+    disable_shell_protocol: bool,
+) -> Result<i32> {
+    let term = std::env::var("TERM").ok();
+    let (stream, use_v2) = loop {
+        let mut attempt = true;
+        let mut use_v2 = false;
+        if !disable_shell_protocol {
+            match client.device_features(target).await {
+                Ok(f) => use_v2 = f.iter().any(|x| x == FEATURE_SHELL_V2),
+                Err(_) => attempt = false,
+            }
+        }
+        if attempt {
+            let mut args: Vec<String> = Vec::new();
+            if use_v2 {
+                args.push("v2".into());
+                if let Some(t) = &term {
+                    args.push(format!("TERM={t}"));
+                }
+            }
+            let service = if args.is_empty() {
+                format!("shell:{cmd}")
+            } else {
+                format!("shell,{}:{cmd}", args.join(","))
+            };
+            if let Ok(s) = client.open_device_service(target, &service).await {
+                break (s, use_v2);
+            }
+        }
+        eprintln!("- waiting for device -");
+        client.wait_for(target, transport_token(target), "device").await?;
+    };
+    read_and_dump(stream, use_v2).await
+}
+
+/// `any` / `usb` / `local` for a `wait-for-<transport>-<state>` request.
+fn transport_token(target: &TransportTarget) -> &'static str {
+    match target {
+        TransportTarget::Usb => "usb",
+        TransportTarget::Local => "local",
+        _ => "any",
+    }
+}
+
+/// AOSP `read_and_dump` with the default streams callback.
+pub async fn read_and_dump(mut s: tokio::net::TcpStream, use_shell_protocol: bool) -> Result<i32> {
+    let mut stdout = tokio::io::stdout();
+    let mut stderr = tokio::io::stderr();
+    if !use_shell_protocol {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let ok = stdout.write_all(&buf[..n]).await.is_ok() && stdout.flush().await.is_ok();
+            if !ok && exit_on_write_error() {
+                break;
+            }
+        }
+        return Ok(0);
+    }
+    // OpenSSH returns 255 on unexpected disconnection.
+    let mut code = 255;
+    let mut hdr = [0u8; SHELL_HEADER_SIZE];
+    loop {
+        if s.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let Ok((id, len)) = decode_shell_header(&hdr) else { break };
+        if len as usize > MAX_PAYLOAD_LIMIT {
+            break;
+        }
+        let mut payload = vec![0u8; len as usize];
+        if s.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        let ok = match id {
+            ShellPacketId::Stdout => {
+                stdout.write_all(&payload).await.is_ok() && stdout.flush().await.is_ok()
+            }
+            ShellPacketId::Stderr => {
+                stderr.write_all(&payload).await.is_ok() && stderr.flush().await.is_ok()
+            }
+            ShellPacketId::Exit if !payload.is_empty() => {
+                code = payload[0] as i32;
+                true
+            }
+            _ => true,
+        };
+        if !ok && exit_on_write_error() {
+            return Ok(128 + 13);
+        }
+    }
+    Ok(code)
 }
 
 /// Run `adb exec-in <cmd>` (pipes local stdin raw into `exec:<cmd>` and relays stdout).

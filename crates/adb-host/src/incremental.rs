@@ -488,6 +488,25 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    serve_incremental_blocks_with_text_sink(reader, writer, initial_rx, files, enable_lz4, None)
+        .await
+}
+
+/// Like [`serve_incremental_blocks_split_with_prefix`], additionally forwarding every chunk of
+/// non-request device text (the Package Manager's `Success` / `Failure [...]` output) to
+/// `text_sink` as soon as it arrives (AOSP `inc-server` writes it to its output fd).
+pub async fn serve_incremental_blocks_with_text_sink<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    initial_rx: Vec<u8>,
+    files: &[IncrementalFile],
+    enable_lz4: bool,
+    mut text_sink: Option<Box<dyn FnMut(&[u8]) + Send>>,
+) -> Result<IncrementalServeStats>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<ReaderMsg>();
     let (abort_write_tx, mut abort_write_rx) = tokio::sync::watch::channel(false);
 
@@ -506,6 +525,9 @@ where
                 if let Some(pos) = rx.windows(4).position(|w| w == magic_bytes) {
                     if pos > 0 {
                         device_text.push_str(&String::from_utf8_lossy(&rx[..pos]));
+                        if let Some(sink) = text_sink.as_mut() {
+                            sink(&rx[..pos]);
+                        }
                         rx.drain(..pos);
                     }
                     if rx.len() < 12 {
@@ -568,9 +590,17 @@ where
                         }
                     }
                 } else {
-                    if rx.len() > 3 {
-                        let keep_from = rx.len() - 3;
+                    // Only hold back a suffix that could start a split `INCR` magic.
+                    let hold = (1..=3usize.min(rx.len()))
+                        .rev()
+                        .find(|&k| rx[rx.len() - k..] == magic_bytes[..k])
+                        .unwrap_or(0);
+                    if rx.len() > hold {
+                        let keep_from = rx.len() - hold;
                         device_text.push_str(&String::from_utf8_lossy(&rx[..keep_from]));
+                        if let Some(sink) = text_sink.as_mut() {
+                            sink(&rx[..keep_from]);
+                        }
                         rx.drain(..keep_from);
                     }
                     break;
@@ -595,6 +625,9 @@ where
 
         if !rx.is_empty() {
             device_text.push_str(&String::from_utf8_lossy(&rx));
+            if let Some(sink) = text_sink.as_mut() {
+                sink(&rx);
+            }
         }
 
         (device_text, completed, destroyed, proto_err, read_io_err)
