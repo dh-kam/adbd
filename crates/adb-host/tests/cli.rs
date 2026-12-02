@@ -21,20 +21,27 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn run(port: u16, args: &[&str]) -> Output {
-    Command::new(radb())
-        .arg("-P")
-        .arg(port.to_string())
-        .args(args)
-        .env_remove("ANDROID_SERIAL")
+/// A `radb` command isolated from the machine: no inherited server/serial selection, and no
+/// emulator-port scan or mDNS discovery in any server it starts (a local container listening
+/// on 127.0.0.1:5555 must not show up as an extra device).
+fn radb_cmd() -> Command {
+    let mut c = Command::new(radb());
+    c.env_remove("ANDROID_SERIAL")
         .env_remove("ADB_SERVER_SOCKET")
         .env_remove("ANDROID_ADB_SERVER_PORT")
         .env_remove("ANDROID_ADB_SERVER_ADDRESS")
         .env_remove("ADB_COMPRESSION")
         .env_remove("ANDROID_PRODUCT_OUT")
-        .env("ADB_MDNS", "0")
-        // Don't pick up local emulator-port listeners (e.g. a container on 127.0.0.1:5555).
         .env("ADB_EMU", "0")
+        .env("ADB_MDNS", "0");
+    c
+}
+
+fn run(port: u16, args: &[&str]) -> Output {
+    radb_cmd()
+        .arg("-P")
+        .arg(port.to_string())
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -78,18 +85,18 @@ fn start_adbd(bin: &Path) -> (Daemon, u16) {
 
 #[test]
 fn no_arguments_prints_help_and_fails() {
-    let o = Command::new(radb()).output().unwrap();
+    let o = radb_cmd().output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stdout).contains("Usage"), "{}", text(&o.stdout));
 }
 
 #[test]
 fn server_address_errors_match_aosp() {
-    let o = Command::new(radb()).args(["-L", "tcp:1", "-P", "2", "devices"]).output().unwrap();
+    let o = radb_cmd().args(["-L", "tcp:1", "-P", "2", "devices"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(text(&o.stderr), "adb: -L is incompatible with -H or -P\n");
 
-    let o = Command::new(radb())
+    let o = radb_cmd()
         .args(["devices"])
         .env("ANDROID_ADB_SERVER_PORT", "x")
         .output()
@@ -100,10 +107,10 @@ fn server_address_errors_match_aosp() {
         "adb: $ANDROID_ADB_SERVER_PORT must be a positive number less than 65535: got \"x\"\n"
     );
 
-    let o = Command::new(radb()).args(["--one-device", "x", "devices"]).output().unwrap();
+    let o = radb_cmd().args(["--one-device", "x", "devices"]).output().unwrap();
     assert_eq!(text(&o.stderr), "adb: --one-device is only allowed when starting a server.\n");
 
-    let o = Command::new(radb()).args(["fork-server", "server"]).output().unwrap();
+    let o = radb_cmd().args(["fork-server", "server"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         text(&o.stderr),
@@ -171,7 +178,7 @@ fn device_commands_match_aosp() {
         format!("* daemon not running; starting now at tcp:{port}\n* daemon started successfully\n")
     );
     // No device yet: logcat waits for one.
-    let mut logcat = Command::new(radb())
+    let mut logcat = radb_cmd()
         .args(["-P", &port.to_string(), "lolcat"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -279,7 +286,7 @@ fn device_commands_match_aosp() {
     let po = dir.join("po");
     std::fs::create_dir_all(po.join("system/bin")).unwrap();
     std::fs::write(po.join("system/bin/x"), b"x").unwrap();
-    let o = Command::new(radb())
+    let o = radb_cmd()
         .args(["-P", &port.to_string(), "-s", &s1, "sync", "-n", "system"])
         .env("ANDROID_PRODUCT_OUT", &po)
         .output()
