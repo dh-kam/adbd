@@ -1240,3 +1240,37 @@ async fn test_track_devices_long_polling_event_stream() {
     );
 }
 
+
+/// AOSP `kick_transport` closes every socket of the transport: a `disconnect` must tear down the
+/// device link even while a client stream on it (e.g. Android Studio's `track-jdwp`) is open.
+#[tokio::test]
+async fn disconnect_closes_device_link_with_open_client_stream() {
+    let _bench_lock = BENCHMARK_MUTEX.lock().await;
+    let adbd = MockAdbd::start(MockAdbdConfig::default()).await;
+    let (echo_port, _echo) = spawn_echo_server().await;
+    let (server_port, _mgr, _srv) = start_test_host_server(HandshakeConfig::default()).await;
+    let client = HostClient::new("127.0.0.1", server_port);
+    client
+        .host_query(&format!("host:connect:{}", adbd.addr))
+        .await
+        .unwrap();
+    let target = TransportTarget::Serial(adbd.addr.to_string());
+    let mut s = client
+        .open_device_service(&target, &format!("tcp:{echo_port}"))
+        .await
+        .unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    let resp = client
+        .host_query(&format!("host:disconnect:{}", adbd.addr))
+        .await
+        .unwrap();
+    assert!(resp.contains("disconnected"), "{resp}");
+
+    let mut rest = Vec::new();
+    let r = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest)).await;
+    assert!(r.is_ok(), "client stream still open after disconnect");
+}

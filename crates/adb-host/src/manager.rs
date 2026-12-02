@@ -98,17 +98,57 @@ impl std::fmt::Debug for ManagedDevice {
     }
 }
 
-impl Drop for ManagedDevice {
-    fn drop(&mut self) {
-        if let Some(h) = self._reverse_task.take() {
+impl ManagedDevice {
+    /// AOSP `atransport::Kick`: close the device link (session, reverse dispatcher, pending
+    /// approval) now, regardless of how many `Arc`s to this entry are still held elsewhere.
+    pub(crate) fn kick(&self) {
+        if let Some(h) = &self._reverse_task {
             h.abort();
         }
-        if let Some(cancel) = self.pending_auth_cancel.take() {
+        if let Some(cancel) = &self.pending_auth_cancel {
             let _ = cancel.send(true);
         }
-        if let Some(ref s) = self.session {
+        if let Some(s) = &self.session {
             s.shutdown();
         }
+    }
+}
+
+impl Drop for ManagedDevice {
+    fn drop(&mut self) {
+        self.kick();
+    }
+}
+
+/// The transport list. Every removal or replacement of an entry kicks the displaced entry, so a
+/// `disconnect` / `reconnect` / `detach` / prune closes the device link even while a client
+/// stream or another task still holds an `Arc<ManagedDevice>`. Mutation is only possible through
+/// these methods (`Deref` is read-only).
+#[derive(Default)]
+struct DeviceMap(HashMap<u64, Arc<ManagedDevice>>);
+
+impl std::ops::Deref for DeviceMap {
+    type Target = HashMap<u64, Arc<ManagedDevice>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DeviceMap {
+    fn insert(&mut self, tid: u64, dev: Arc<ManagedDevice>) {
+        if let Some(old) = self.0.insert(tid, dev.clone()) {
+            if !Arc::ptr_eq(&old, &dev) {
+                old.kick();
+            }
+        }
+    }
+
+    fn remove(&mut self, tid: &u64) -> Option<Arc<ManagedDevice>> {
+        let old = self.0.remove(tid);
+        if let Some(d) = &old {
+            d.kick();
+        }
+        old
     }
 }
 
@@ -136,7 +176,7 @@ pub struct DeviceSummary {
 /// `-e`, or `-s usb:<devpath>`.
 pub struct DeviceManager {
     next_transport_id: AtomicU64,
-    devices: Arc<Mutex<HashMap<u64, Arc<ManagedDevice>>>>,
+    devices: Arc<Mutex<DeviceMap>>,
     forwards: Arc<ForwardManager>,
     handshake_config: HandshakeConfig,
     device_change_tx: tokio::sync::broadcast::Sender<()>,
@@ -170,7 +210,7 @@ impl DeviceManager {
         let usb_enabled = std::env::var("ADB_USB").as_deref() != Ok("0");
         Self {
             next_transport_id: AtomicU64::new(1),
-            devices: Arc::new(Mutex::new(HashMap::new())),
+            devices: Arc::new(Mutex::new(DeviceMap::default())),
             forwards: Arc::new(ForwardManager::new()),
             handshake_config,
             device_change_tx,
@@ -444,7 +484,7 @@ impl DeviceManager {
     /// `serial` for Local TCP/emulator) without clobbering distinct physical devices that happen
     /// to share an OEM serial. Returns the displaced `transport_id`s for forward cleanup.
     fn remove_same_endpoint(
-        map: &mut HashMap<u64, Arc<ManagedDevice>>,
+        map: &mut DeviceMap,
         kind: DeviceKind,
         serial: &str,
         usb_path: Option<&str>,
@@ -542,7 +582,7 @@ impl DeviceManager {
 
         // Replace our placeholder only if nobody (disconnect / detach / a newer attach of the same
         // endpoint) took it over meanwhile.
-        let still_ours = |map: &HashMap<u64, Arc<ManagedDevice>>| {
+        let still_ours = |map: &DeviceMap| {
             map.get(&transport_id)
                 .is_some_and(|d| Arc::ptr_eq(d, &placeholder))
         };

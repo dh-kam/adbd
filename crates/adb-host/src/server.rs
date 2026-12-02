@@ -241,6 +241,10 @@ async fn handle_client(
             return Ok(());
         }
 
+        // Don't keep the transport entry alive for the lifetime of the stream: a kicked /
+        // disconnected / detached transport must be released even while e.g. `track-jdwp` pumps.
+        drop(dev);
+
         // Generic device service (e.g. `shell:...`, `tcp:...`, `localabstract:...`)
         match session.open_stream_bytes(&request_raw).await {
             Ok(adb_stream) => {
