@@ -103,6 +103,8 @@ pub fn get_bool_property_sync(name: &str, default: bool) -> bool {
 /// `/system/bin/run-as` (file capabilities CAP_SETUID/CAP_SETGID) keeps working.
 const CAP_SETGID: i32 = 6;
 const CAP_SETUID: i32 = 7;
+/// AOSP keeps CAP_SYS_NICE in the bounding set so `adb shell` can launch VMs (`vm run-microdroid`).
+const CAP_SYS_NICE: i32 = 23;
 
 #[cfg(target_os = "android")]
 #[repr(C)]
@@ -326,7 +328,8 @@ fn probe_cap_last_cap() -> i32 {
 /// Drop to `AID_SHELL` exactly like AOSP adbd. MUST be called while single-threaded.
 ///
 /// - Non-debuggable builds: drop every capability from the bounding set EXCEPT
-///   CAP_SETUID/CAP_SETGID (needed by `run-as` file capabilities).
+///   CAP_SETUID/CAP_SETGID (needed by `run-as` file capabilities) and CAP_SYS_NICE
+///   (inherited into the bounding set of `adb shell` so VMs can be launched).
 /// - `setgroups(ADBD_SHELL_GROUPS)`, `setgid(AID_SHELL)`, `setuid(AID_SHELL)` (with
 ///   `PR_SET_KEEPCAPS=0`, permitted/effective caps are cleared by the kernel).
 /// - Does NOT set `PR_SET_NO_NEW_PRIVS` (it would break `run-as` and SELinux
@@ -344,7 +347,7 @@ pub fn drop_privileges_to_shell(debuggable: bool) -> io::Result<()> {
         if !debuggable {
             let last = cap_last_cap();
             for cap in 0..=last {
-                if cap == CAP_SETUID || cap == CAP_SETGID {
+                if cap == CAP_SETUID || cap == CAP_SETGID || cap == CAP_SYS_NICE {
                     continue;
                 }
                 if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {

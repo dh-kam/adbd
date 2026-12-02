@@ -11,7 +11,7 @@ use adbd::{AdbDaemon, DaemonConfig};
 #[derive(Parser, Debug)]
 #[command(
     name = "adbd",
-    version,
+    disable_version_flag = true,
     about = "High-performance Rust ADB device daemon (delayed_ack + priority scheduler + shell/forward/reverse)"
 )]
 struct Cli {
@@ -117,7 +117,26 @@ struct Cli {
     /// AOSP `--device_banner` (e.g. `recovery`): connection state reported in the CNXN banner
     #[arg(long = "device_banner", alias = "banner", value_name = "STATE")]
     device_banner: Option<String>,
+
+    /// AOSP `adbd.rc` flag (Android 15+): SELinux context used in trade-in mode
+    #[arg(long = "tim_seclabel", value_name = "LABEL")]
+    tim_seclabel: Option<String>,
+
+    /// AOSP: log "post-fs-data triggered" and exit
+    #[arg(long = "logpostfsdata")]
+    logpostfsdata: bool,
+
+    /// Print the AOSP daemon version line and exit
+    #[arg(long = "version")]
+    version: bool,
+
+    /// Non-option arguments are ignored (AOSP `getopt_long` permutes and ignores them)
+    #[arg(hide = true, trailing_var_arg = false)]
+    _operands: Vec<std::ffi::OsString>,
 }
+
+/// AOSP `adbd --version` output (`ADB_VERSION_MAJOR.ADB_VERSION_MINOR.ADB_SERVER_VERSION`).
+pub const AOSP_DAEMON_VERSION_LINE: &str = "Android Debug Bridge Daemon version 1.0.41";
 
 /// Returns `true` only for literal loopback IP addresses (`127.0.0.0/8`, `::1`).
 /// Hostnames such as `"localhost"` are NOT trusted pre-bind because `/etc/hosts` or DNS
@@ -152,6 +171,8 @@ fn fatal(msg: impl std::fmt::Display) -> ! {
 
 /// Everything that must happen while the process is still single-threaded.
 struct PreparedRuntime {
+    /// AOSP listener socket specs (Android init without `--port`).
+    aosp_listen_addrs: Option<Vec<String>>,
     android_init: bool,
     vsock_port: Option<u32>,
     config: DaemonConfig,
@@ -188,18 +209,35 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
         unsafe { libc::umask(0) };
     }
 
+    // AOSP: "Our external storage path may be different than apps, since we aren't able to bind
+    // mount after dropping root."
+    if let Some(v) = std::env::var_os("ADB_EXTERNAL_STORAGE") {
+        // SAFETY: single-threaded (no runtime / worker threads exist yet).
+        unsafe { std::env::set_var("EXTERNAL_STORAGE", v) };
+    }
+
     // --- privileges (Bionic setuid/setgid/setcon are per-thread: do it BEFORE any thread exists)
     let ro_debuggable = bool_prop("ro.debuggable", false);
     // On a device the build decides (also for a manually started daemon); off-device: allowed.
     let debuggable =
         cli.debuggable.unwrap_or(if android_init || on_android { ro_debuggable } else { true });
     let mut is_root = unsafe { libc::geteuid() == 0 };
+    let mut tim_auth_bypass = false;
     if android_init {
         if adbd::android_os::should_drop_privileges_sync() {
             if let Err(e) = adbd::android_os::drop_privileges_to_shell(ro_debuggable) {
                 fatal(format!("failed to drop privileges to AID_SHELL: {e}"));
             }
             is_root = false;
+            // AOSP trade-in mode (Android 15+), entered after the privilege drop.
+            let in_recovery = cli.device_banner.as_deref() == Some("recovery");
+            let tim_flag = cli.tim_seclabel.is_some() && !in_recovery;
+            if adbd::tradeinmode::should_enter_tradeinmode(tim_flag) {
+                adbd::tradeinmode::enter_tradeinmode(cli.tim_seclabel.as_deref().unwrap_or(""));
+                tim_auth_bypass = true;
+            } else if adbd::tradeinmode::is_in_tradein_evaluation_mode() {
+                tim_auth_bypass = true;
+            }
         } else if let Some(ref label) = cli.root_seclabel
             && let Err(e) = adbd::android_os::apply_root_seclabel_or_reset(
                 label,
@@ -241,37 +279,31 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
     }
 
     // --- authentication policy (fail closed)
-    let auth_required = cli.require_auth
+    let auth_required = !tim_auth_bypass
+        && (cli.require_auth
         || cli.auth_keys.is_some()
         || cli.tls
         || cli.pair_port.is_some()
         || (android_init && adbd::android_os::android_auth_required_sync())
         // A manually started daemon on a device is reachable by every local app: never run it
         // unauthenticated unless explicitly asked to.
-        || (on_android && !android_init && !cli.insecure_no_auth);
+        || (on_android && !android_init && !cli.insecure_no_auth));
 
     // --- TCP listener (AOSP `adbd_main`): `service.adb.listen_addrs`, else
     // `service.adb.tcp.port` / `persist.adb.tcp.port`, else 5555 when USB FunctionFS is absent.
     let ffs_present = std::path::Path::new("/dev/usb-ffs/adb/ep0").exists();
-    let prop_port = |name: &str| -> Option<u16> {
-        prop(name)
-            .and_then(|p| p.trim().parse::<i32>().ok())
-            .filter(|&p| p > 0 && p <= u16::MAX as i32)
-            .map(|p| p as u16)
-    };
+    // Under Android init (no explicit `--port`) the listeners are exactly AOSP's socket specs.
+    let aosp_listen_addrs: Option<Vec<String>> = (android_init && cli.port.is_none()).then(|| {
+        adbd::server::aosp_listen_addrs(
+            prop("service.adb.listen_addrs").as_deref(),
+            prop("service.adb.tcp.port").as_deref(),
+            prop("persist.adb.tcp.port").as_deref(),
+            ffs_present,
+        )
+    });
     let port = match cli.port {
         Some(p) => Some(p),
-        None if android_init => {
-            let listen = prop("service.adb.listen_addrs").and_then(|v| {
-                v.split(',')
-                    .filter_map(|a| a.trim().strip_prefix("tcp:"))
-                    .find_map(|p| p.parse::<u16>().ok().filter(|&p| p > 0))
-            });
-            listen
-                .or_else(|| prop_port("service.adb.tcp.port"))
-                .or_else(|| prop_port("persist.adb.tcp.port"))
-                .or_else(|| (!ffs_present).then_some(5555))
-        }
+        None if android_init => None,
         None => Some(5555),
     };
     let bind_addr = if android_init && cli.addr == "127.0.0.1" {
@@ -370,6 +402,7 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
     // AOSP: every `tcp:<port>` listener has a `vsock:<port>` sibling.
     let vsock_port = port.filter(|_| android_init || cli.vsock).map(u32::from);
     PreparedRuntime {
+        aosp_listen_addrs,
         android_init,
         vsock_port,
         config,
@@ -407,7 +440,23 @@ fn main() {
             .init(),
     }
 
-    let cli = Cli::parse();
+    // AOSP `getopt_long`: an unknown option prints a diagnostic and exits with status 1.
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 1 } else { 0 };
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
+    if cli.version {
+        println!("{AOSP_DAEMON_VERSION_LINE}");
+        return;
+    }
+    if cli.logpostfsdata {
+        tracing::error!("post-fs-data triggered");
+        return;
+    }
     adbd::android_os::set_mock_services(cli.mock_android_services);
     if let Some(ref names) = cli.getprop {
         println!("is_android={}", adbd::android_os::is_android());
@@ -433,6 +482,7 @@ async fn async_main(
     prepared: PreparedRuntime,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let PreparedRuntime {
+        aosp_listen_addrs,
         android_init,
         vsock_port,
         config,
@@ -447,6 +497,25 @@ async fn async_main(
     let cli_allow_local_vsock = cli.allow_local_vsock;
 
     let (daemon, listener) = AdbDaemon::bind_optional(bind_target.as_deref(), config).await?;
+    if android_init {
+        // AOSP `watchdog::Initialize()` (after the privilege drop).
+        adbd::watchdog::initialize();
+    }
+    if let Some(ref addrs) = aosp_listen_addrs
+        && !addrs.is_empty()
+    {
+        // AOSP `setup_adb`: advertise `_adb._tcp` on the first spec with a port (else 5555),
+        // then start one listener per spec (bind retried every second).
+        let mdns_port = addrs
+            .iter()
+            .find_map(|a| adbd::server::listen_spec_port(a))
+            .unwrap_or(5555);
+        daemon.spawn_adb_tcp_mdns(mdns_port as u16);
+        for addr in addrs {
+            tracing::info!("adbd listening on {addr}");
+            daemon.spawn_listen_spec(addr.clone(), cli.allow_local_vsock);
+        }
+    }
     let loopback_only = listener.is_some() && daemon.local_addr().ip().is_loopback();
     if !android_init
         && listener.is_some()

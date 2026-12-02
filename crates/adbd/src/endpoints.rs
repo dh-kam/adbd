@@ -72,6 +72,15 @@ fn parse_tcp_dest(rest: &str) -> io::Result<(String, u16)> {
 
 /// Open an outbound connection to any AOSP forward/OPEN socket endpoint.
 pub async fn connect_endpoint(dest: &str) -> io::Result<Box<dyn AsyncEndpoint>> {
+    // AOSP `socket_spec.cpp` (device): `local:` is the reserved namespace (`/dev/socket/<name>`).
+    let aliased;
+    let dest = match dest.strip_prefix("local:") {
+        Some(name) => {
+            aliased = format!("localreserved:{name}");
+            aliased.as_str()
+        }
+        None => dest,
+    };
     if let Some(rest) = dest.strip_prefix("tcp:") {
         let (host, port) = parse_tcp_dest(rest)?;
         let connect = async {
@@ -184,6 +193,7 @@ fn check_adb_vsock_cid_port(cid: u32, port: u32) -> io::Result<()> {
 /// Returns true if `dest` is a socket/device endpoint handled by `connect_endpoint`.
 pub fn is_socket_endpoint(dest: &str) -> bool {
     dest.starts_with("tcp:")
+        || dest.starts_with("local:")
         || dest.starts_with("localabstract:")
         || dest.starts_with("localreserved:")
         || dest.starts_with("localfilesystem:")
@@ -241,6 +251,11 @@ fn remove_socket_file_if_same(id: &SocketFileId) {
 impl ReverseListener {
     /// Bind a device-side reverse listener, returning `(listener, bound_spec, ephemeral_port_opt)`.
     pub async fn bind(spec: &str) -> io::Result<(Self, String, Option<u16>)> {
+        // Device-side `local:` == `localreserved:` (AOSP `kLocalSocketTypes`).
+        if let Some(name) = spec.strip_prefix("local:") {
+            let (l, _, p) = Box::pin(Self::bind(&format!("localreserved:{name}"))).await?;
+            return Ok((l, format!("local:{name}"), p));
+        }
         if let Some(port_str) = spec.strip_prefix("tcp:") {
             let port: u16 = port_str
                 .parse()

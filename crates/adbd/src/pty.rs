@@ -258,12 +258,38 @@ pub fn apply_default_shell_env(command: &mut tokio::process::Command) {
 ///
 /// The child runs in its own session (`setsid`) with the PTY slave as controlling terminal
 /// (`TIOCSCTTY`), so Ctrl-C, job control, `vi`, `top`, and `TIOCSWINSZ` work identically to AOSP `adbd`.
+///
+/// `raw` switches the PTY to raw mode (`cfmakeraw`) like AOSP does for raw no-protocol
+/// subprocesses (`exec:`, v1 `shell:<cmd>`, `remount:`, `backup:` …) so binary data passes
+/// unmodified while the child still gets `SIGHUP` when the master closes.
 pub fn spawn_pty_shell(
     cmd: &std::ffi::OsStr,
     term: Option<&str>,
+    raw: bool,
 ) -> io::Result<(PtyMaster, tokio::process::Child)> {
     let (pty, slave_fd) = PtyMaster::open()?;
     let slave_raw = slave_fd.as_raw_fd();
+    if raw {
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: valid fd, tcgetattr initialises `tio` on success.
+        unsafe {
+            if libc::tcgetattr(slave_raw, tio.as_mut_ptr()) != 0 {
+                return Err(io::Error::other(format!(
+                    "tcgetattr failed: {}",
+                    strerror(&io::Error::last_os_error())
+                )));
+            }
+            let mut tio = tio.assume_init();
+            libc::cfmakeraw(&mut tio);
+            if libc::tcsetattr(slave_raw, libc::TCSADRAIN, &tio) != 0 {
+                return Err(io::Error::other(format!(
+                    "tcsetattr failed: {}",
+                    strerror(&io::Error::last_os_error())
+                )));
+            }
+        }
+    }
+    crate::seclog::log_shell_command(cmd.as_encoded_bytes());
 
     let shell_bin = if std::path::Path::new("/system/bin/sh").exists() {
         "/system/bin/sh"
@@ -293,6 +319,7 @@ pub fn spawn_pty_shell(
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            child_raise_oom_score_adj();
             if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -318,6 +345,35 @@ pub fn spawn_pty_shell(
     drop(slave_fd);
 
     Ok((pty, child))
+}
+
+/// AOSP child setup: "Increase oom_score_adj from -1000, so that the child is visible to the
+/// OOM-killer" (failure ignored). Async-signal-safe: only for `pre_exec`.
+pub fn child_raise_oom_score_adj() {
+    // SAFETY: open/write/close are async-signal-safe.
+    unsafe {
+        let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let v = b"-950";
+            loop {
+                let n = libc::write(fd, v.as_ptr().cast(), v.len());
+                if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            libc::close(fd);
+        }
+    }
+}
+
+/// `strerror(errno)` text of an I/O error (without Rust's " (os error N)" suffix).
+pub fn strerror(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error ") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
 }
 
 /// Terminate an entire process group immediately (`SIGHUP` then `SIGKILL`).

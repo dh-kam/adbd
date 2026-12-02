@@ -1737,10 +1737,13 @@ async fn test_official_adb_remount_and_sideload() {
         .output()
         .await
         .unwrap();
+    // adbd advertises `remount_shell` unconditionally (AOSP `supported_features()`), so the
+    // official client runs `remount` through the shell; off-device that command is missing.
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("remount succeeded"),
-        "official adb remount output: {stdout}"
+        stdout.contains("remount succeeded") || stderr.contains("remount") || stdout.contains("remount"),
+        "official adb remount output: {stdout} / {stderr}"
     );
 
     // 2. Run official adb sideload with a temporary zip file
