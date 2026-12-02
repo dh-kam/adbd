@@ -274,6 +274,37 @@ fn device_commands_match_aosp() {
     let o = run(port, &["-s", &s1, "pull", &format!("{remote}/d"), out.to_str().unwrap()]);
     assert!(text(&o.stderr).starts_with(&format!("{remote}/d/: 2 files pulled, 0 skipped. ")));
     assert_eq!(std::fs::read(out.join("sub/b")).unwrap(), b"bb\n");
+
+    // AOSP do_sync_push / do_sync_pull destination checks and per-source failures.
+    let fs = f.to_str().unwrap();
+    let missing_remote = format!("{remote}/missing_dir");
+    let o = run(port, &["-s", &s1, "push", fs, fs, &missing_remote]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr), format!("adb: error: target '{missing_remote}' is not a directory\n"));
+    let nope = dir.join("nope");
+    let o = run(port, &["-s", &s1, "push", nope.to_str().unwrap(), fs, &format!("{remote}/")]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(
+        err.starts_with(&format!("adb: error: cannot stat '{}': No such file or directory\n", nope.display())),
+        "{err}"
+    );
+    assert!(err.contains(&format!("{fs}: 1 file pushed")), "{err}");
+    let o = run(port, &["-s", &s1, "pull", &format!("{remote}/f.txt"), dir.join("no/such").to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr),
+        format!("adb: error: cannot create file/directory '{}': No such file or directory\n", dir.join("no/such").display())
+    );
+    assert!(!dir.join("no").exists());
+    let o = run(port, &["-s", &s1, "pull", &format!("{remote}/nope"), &format!("{remote}/f.txt"), out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(
+        err.starts_with(&format!("adb: error: failed to stat remote object '{remote}/nope': No such file or directory\n")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(out.join("f.txt")).unwrap(), b"hello\n");
     let o = run(port, &["-s", &s1, "ls", &remote]);
     let ls = text(&o.stdout);
     let f_line = ls.lines().find(|l| l.ends_with(" f.txt")).unwrap();
@@ -452,4 +483,163 @@ fn mismatched_server_version_is_reported() {
         "{err}"
     );
     assert_eq!(o.status.code(), Some(1));
+}
+
+/// Fake adb server whose device `sync:` service is scripted by `sync` (request id, path) ->
+/// reply bytes. Every received sync path is recorded in the returned log.
+fn fake_sync_server(
+    sync: fn(&[u8; 4], &[u8]) -> Vec<u8>,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    use std::io::{Read, Write};
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let log = log2.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).is_err() {
+                        return;
+                    }
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut req = vec![0u8; n];
+                    let _ = s.read_exact(&mut req);
+                    let feats = b"shell_v2,cmd,stat_v2,ls_v2,sendrecv_v2";
+                    if req == b"host:version" {
+                        let _ = s.write_all(b"OKAY00040029");
+                        return;
+                    } else if req.ends_with(b"features") {
+                        let _ = s.write_all(format!("OKAY{:04x}", feats.len()).as_bytes());
+                        let _ = s.write_all(feats);
+                        return;
+                    } else if req.starts_with(b"host:transport") {
+                        let _ = s.write_all(b"OKAY");
+                    } else if req == b"sync:" {
+                        let _ = s.write_all(b"OKAY");
+                        break;
+                    } else {
+                        let _ = s.write_all(b"FAIL0003bad");
+                        return;
+                    }
+                }
+                loop {
+                    let mut hdr = [0u8; 8];
+                    if s.read_exact(&mut hdr).is_err() {
+                        return;
+                    }
+                    let id: [u8; 4] = hdr[..4].try_into().unwrap();
+                    if &id == b"QUIT" {
+                        return;
+                    }
+                    let n = u32::from_le_bytes(hdr[4..].try_into().unwrap()) as usize;
+                    let mut path = vec![0u8; n];
+                    let _ = s.read_exact(&mut path);
+                    if &id == b"RCV2" || &id == b"SND2" {
+                        let mut setup = [0u8; 8];
+                        let _ = s.read_exact(&mut setup);
+                    }
+                    log.lock().unwrap().push(path.clone());
+                    let _ = s.write_all(&sync(&id, &path));
+                }
+            });
+        }
+    });
+    (port, log)
+}
+
+fn sta2(mode: u32, size: u64) -> Vec<u8> {
+    let mut v = b"STA2".to_vec();
+    v.extend_from_slice(&0u32.to_le_bytes()); // error
+    v.extend_from_slice(&[0u8; 16]); // dev, ino
+    v.extend_from_slice(&mode.to_le_bytes());
+    v.extend_from_slice(&[0u8; 12]); // nlink, uid, gid
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&[0u8; 24]); // atime, mtime, ctime
+    v
+}
+
+fn dnt2(name: &[u8], mode: u32, size: u64) -> Vec<u8> {
+    let mut v = sta2(mode, size);
+    v[..4].copy_from_slice(b"DNT2");
+    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    v.extend_from_slice(name);
+    v
+}
+
+fn sync_msg(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut v = id.to_vec();
+    v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v.extend_from_slice(body);
+    v
+}
+
+fn list_done() -> Vec<u8> {
+    let mut v = b"DONE".to_vec();
+    v.extend_from_slice(&[0u8; 72]);
+    v
+}
+
+fn scratch_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("radb_cli_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn pull_failure_unlinks_the_local_file() {
+    let (port, _) = fake_sync_server(|id, _| match id {
+        b"STA2" | b"LST2" => sta2(0o100644, 100),
+        _ => [sync_msg(b"DATA", b"PARTI"), sync_msg(b"FAIL", b"device exploded")].concat(),
+    });
+    let dir = scratch_dir("unlink");
+    let out = dir.join("out");
+    std::fs::write(&out, b"old").unwrap();
+    let o = run(port, &["pull", "/x", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr),
+        format!("adb: error: failed to copy '/x' to '{}': remote device exploded\n", out.display())
+    );
+    assert!(!out.exists(), "partial file must be unlinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pull_keeps_non_utf8_remote_names() {
+    let (port, log) = fake_sync_server(|id, path| match (id, path) {
+        (b"STA2" | b"LST2", b"/d") => sta2(0o040755, 0),
+        (b"LIS2", b"/d") => [dnt2(b"f\xff", 0o100644, 3), list_done()].concat(),
+        (b"RECV" | b"RCV2", b"/d/f\xff") => [sync_msg(b"DATA", b"abc"), sync_msg(b"DONE", b"")].concat(),
+        _ => sync_msg(b"FAIL", b"unexpected"),
+    });
+    let dir = scratch_dir("nonutf8");
+    let o = run(port, &["pull", "/d", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    use std::os::unix::ffi::OsStrExt;
+    let pulled = dir.join("d").join(std::ffi::OsStr::from_bytes(b"f\xff"));
+    assert_eq!(std::fs::read(&pulled).unwrap(), b"abc");
+    assert!(log.lock().unwrap().iter().any(|p| p == b"/d/f\xff"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pull_with_huge_device_sizes_does_not_overflow() {
+    let (port, _) = fake_sync_server(|id, path| match (id, path) {
+        (b"STA2" | b"LST2", b"/d") => sta2(0o040755, 0),
+        (b"LIS2", _) => {
+            [dnt2(b"f1", 0o100644, 1 << 63), dnt2(b"f2", 0o100644, 1 << 63), list_done()].concat()
+        }
+        (b"RECV" | b"RCV2", _) => [sync_msg(b"DATA", b"ab"), sync_msg(b"DONE", b"")].concat(),
+        _ => sync_msg(b"FAIL", b"unexpected"),
+    });
+    let dir = scratch_dir("sumover");
+    let o = run(port, &["pull", "/d", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(dir.join("d/f2")).unwrap(), b"ab");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1156,7 +1156,7 @@ async fn install_app_legacy(
     sync.enable_reporting(false);
     let opts = crate::sync::SyncTransferOptions::default();
     let pushed = match sync.push_paths(&[PathBuf::from(&apk)], &dest, &opts).await {
-        Ok(_) => sync.finish().await.is_ok(),
+        Ok(st) => sync.finish().await.is_ok() && !st.failed,
         Err(e) => {
             eprintln!("adb: error: {}", crate::client::error_text(&e));
             false

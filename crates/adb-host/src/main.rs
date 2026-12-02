@@ -2021,9 +2021,9 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             sync.enable_reporting(a.quiet);
-            sync.push_paths(&sources, &dst, &opts).await?;
+            let st = sync.push_paths(&sources, &dst, &opts).await?;
             sync.finish().await?;
-            Ok(0)
+            Ok(if st.failed { 1 } else { 0 })
         }
         Commands::Pull { args } => {
             let a = parse_push_pull_args(&args, Some(SyncCompression::None), false, false)
@@ -2042,9 +2042,9 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             sync.enable_reporting(a.quiet);
-            sync.pull_paths(&a.srcs, &local_dst, &opts).await?;
+            let st = sync.pull_paths(&a.srcs, &local_dst, &opts).await?;
             sync.finish().await?;
-            Ok(0)
+            Ok(if st.failed { 1 } else { 0 })
         }
         Commands::Sync { args } => {
             let usage = "usage: adb sync [-l] [-n] [-z ALGORITHM] [-Z] [-q] [PARTITION]";
@@ -2096,8 +2096,12 @@ async fn run(
                     // AOSP `do_sync_sync`: one sync connection (and summary) per partition.
                     let mut sync = SyncClient::connect(&client, &target).await?;
                     sync.enable_reporting(quiet);
-                    sync.push_dir_contents(&src_dir, &format!("/{partition}"), &opts).await?;
+                    let st =
+                        sync.push_dir_contents(&src_dir, &format!("/{partition}"), &opts).await?;
                     sync.finish().await?;
+                    if st.failed {
+                        return Ok(1);
+                    }
                 }
             }
             if !found {

@@ -180,14 +180,22 @@ pub struct SyncDentV1 {
     pub mode: u32,
     pub size: u32,
     pub mtime: u32,
+    /// Display form of the entry name (lossy UTF-8).
     pub name: String,
+    /// Exact name bytes as sent by the device (file names need not be UTF-8). When empty,
+    /// `name` is used for encoding.
+    pub raw_name: Vec<u8>,
 }
 
 impl SyncDentV1 {
     pub const HEADER_SIZE: usize = 20;
 
     pub fn encode(&self) -> Bytes {
-        let name_bytes = self.name.as_bytes();
+        let name_bytes = if self.raw_name.is_empty() {
+            self.name.as_bytes()
+        } else {
+            &self.raw_name[..]
+        };
         let mut buf = BytesMut::with_capacity(Self::HEADER_SIZE + name_bytes.len());
         buf.put_slice(&ID_DENT_V1);
         buf.put_u32_le(self.mode);
@@ -216,6 +224,7 @@ impl SyncDentV1 {
             size,
             mtime,
             name,
+            raw_name: name_bytes.to_vec(),
         })
     }
 
@@ -229,6 +238,7 @@ impl SyncDentV1 {
             size,
             mtime,
             name,
+            raw_name: name_bytes.to_vec(),
         }
     }
 }
@@ -247,14 +257,22 @@ pub struct SyncDentV2 {
     pub atime: i64,
     pub mtime: i64,
     pub ctime: i64,
+    /// Display form of the entry name (lossy UTF-8).
     pub name: String,
+    /// Exact name bytes as sent by the device (file names need not be UTF-8). When empty,
+    /// `name` is used for encoding.
+    pub raw_name: Vec<u8>,
 }
 
 impl SyncDentV2 {
     pub const HEADER_SIZE: usize = 76;
 
     pub fn encode(&self) -> Bytes {
-        let name_bytes = self.name.as_bytes();
+        let name_bytes = if self.raw_name.is_empty() {
+            self.name.as_bytes()
+        } else {
+            &self.raw_name[..]
+        };
         let mut buf = BytesMut::with_capacity(Self::HEADER_SIZE + name_bytes.len());
         buf.put_slice(&ID_DENT_V2);
         buf.put_u32_le(self.error);
@@ -312,6 +330,7 @@ impl SyncDentV2 {
             mtime,
             ctime,
             name,
+            raw_name: name_bytes.to_vec(),
         }
     }
 }
@@ -427,12 +446,28 @@ mod tests {
             mtime: 1699999500,
             ctime: 1699999999,
             name: "test_dir_entry".into(),
+            raw_name: b"test_dir_entry".to_vec(),
         };
         let encoded = dent.encode();
         assert_eq!(encoded.len(), 76 + 14);
         let header: &[u8; 76] = encoded[..76].try_into().unwrap();
         let decoded = SyncDentV2::decode(header, &encoded[76..]);
         assert_eq!(dent, decoded);
+    }
+
+    #[test]
+    fn dent_names_keep_non_utf8_bytes() {
+        let raw = b"bad\xff\xfename".to_vec();
+        let dent = SyncDentV1 { mode: 0o100644, size: 1, mtime: 2, name: String::new(), raw_name: raw.clone() };
+        let enc = dent.encode();
+        let header: &[u8; 20] = enc[..20].try_into().unwrap();
+        let d1 = SyncDentV1::try_decode(header, &enc[20..]).unwrap();
+        assert_eq!(d1.raw_name, raw);
+        assert_eq!(d1.name, String::from_utf8_lossy(&raw));
+        let dent = SyncDentV2 { raw_name: raw.clone(), ..Default::default() };
+        let enc = dent.encode();
+        let header: &[u8; 76] = enc[..76].try_into().unwrap();
+        assert_eq!(SyncDentV2::try_decode(header, &enc[76..]).unwrap().raw_name, raw);
     }
 
     #[test]

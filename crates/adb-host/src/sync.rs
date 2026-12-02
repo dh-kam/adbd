@@ -2,7 +2,10 @@
 //! O(1)-RAM streaming compression (`zstd`, `lz4`, `brotli`), recursive directory `push`/`pull`,
 //! incremental `--sync`, archive `-a` metadata preservation, symlinks, and `radb sync`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use adb_proto::compress::{SyncCompression, SyncStreamDecoder, SyncStreamEncoder};
@@ -55,11 +58,16 @@ pub struct TransferStats {
     pub total_bytes: u64,
     /// True if any top-level pulled source resolved to a directory (following symlinks).
     pub source_is_dir: bool,
+    /// AOSP `success == false`: at least one source (or file) failed; the error was already
+    /// reported (`adb: error: ...`) and the remaining sources were still transferred.
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct RemoteStat {
     exists: bool,
+    /// Device errno (`STA2`/`LST2`), or 0 (`STAT` v1 cannot report one).
+    error: u32,
     mode: u32,
     size: u64,
     mtime: i64,
@@ -277,7 +285,7 @@ impl TransferLedger {
     pub fn progress_line(&self, file: &str, copied: u64, total: u64) -> String {
         let mut pct = "?".to_string();
         if self.bytes_expected != 0 && self.bytes_transferred <= self.bytes_expected {
-            let p = self.bytes_transferred * 100 / self.bytes_expected;
+            let p = (self.bytes_transferred as u128 * 100 / self.bytes_expected as u128) as u64;
             if p <= 100 {
                 pct = format!("{p}%");
             }
@@ -285,7 +293,7 @@ impl TransferLedger {
         if copied > total || total == 0 {
             format!("[{pct:>4}] {file}: {copied}/?")
         } else if self.expect_multiple_files {
-            format!("[{pct:>4}] {file}: {}%", copied * 100 / total)
+            format!("[{pct:>4}] {file}: {}%", copied as u128 * 100 / total as u128)
         } else {
             format!("[{pct:>4}] {file}")
         }
@@ -321,8 +329,8 @@ impl SyncReporter {
     }
 
     fn bytes(&mut self, n: u64) {
-        self.current.bytes_transferred += n;
-        self.global.bytes_transferred += n;
+        self.current.bytes_transferred = self.current.bytes_transferred.saturating_add(n);
+        self.global.bytes_transferred = self.global.bytes_transferred.saturating_add(n);
     }
 
     fn files(&mut self, n: u64) {
@@ -381,6 +389,10 @@ pub struct SyncClient {
     pending_acks: std::collections::VecDeque<(String, String)>,
     /// CLI progress/summary output (`None` = library mode: silent).
     report: Option<SyncReporter>,
+    /// While set, a remote `FAIL` acknowledgement is reported (AOSP `ReportDeferredCopyFailure`)
+    /// and recorded in `ack_failed` instead of aborting the whole transfer.
+    report_ack_failures: bool,
+    ack_failed: bool,
     pub supports_stat_v2: bool,
     pub supports_ls_v2: bool,
     pub supports_v2: bool,
@@ -424,6 +436,8 @@ impl SyncClient {
             stream,
             pending_acks: std::collections::VecDeque::new(),
             report: None,
+            report_ack_failures: false,
+            ack_failed: false,
             supports_stat_v2,
             supports_ls_v2,
             supports_v2,
@@ -490,9 +504,9 @@ impl SyncClient {
     }
 
     /// Query file metadata using Protocol v1 (`STAT`).
-    pub async fn stat_v1(&mut self, path: &str) -> Result<SyncStatV1> {
+    pub async fn stat_v1(&mut self, path: impl AsRef<[u8]>) -> Result<SyncStatV1> {
         self.flush_acks().await?;
-        let path_bytes = path.as_bytes();
+        let path_bytes = path.as_ref();
         let mut req = Vec::with_capacity(8 + path_bytes.len());
         req.extend_from_slice(&ID_STAT_V1);
         req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -505,14 +519,18 @@ impl SyncClient {
     }
 
     /// Query 64-bit extended file metadata using Protocol v2 (`STA2` / `LST2`).
-    pub async fn stat_v2(&mut self, path: &str, follow_symlinks: bool) -> Result<SyncStatV2> {
+    pub async fn stat_v2(
+        &mut self,
+        path: impl AsRef<[u8]>,
+        follow_symlinks: bool,
+    ) -> Result<SyncStatV2> {
         self.flush_acks().await?;
         let cmd = if follow_symlinks {
             ID_STAT_V2
         } else {
             ID_LSTAT_V2
         };
-        let path_bytes = path.as_bytes();
+        let path_bytes = path.as_ref();
         let mut req = Vec::with_capacity(8 + path_bytes.len());
         req.extend_from_slice(&cmd);
         req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -524,11 +542,12 @@ impl SyncClient {
         SyncStatV2::decode(&resp).ok_or_else(|| HostError::Other("invalid stat_v2 response".into()))
     }
 
-    async fn stat_auto(&mut self, path: &str, follow_symlinks: bool) -> Result<RemoteStat> {
+    async fn stat_auto(&mut self, path: &[u8], follow_symlinks: bool) -> Result<RemoteStat> {
         if self.supports_stat_v2 {
             let st = self.stat_v2(path, follow_symlinks).await?;
             Ok(RemoteStat {
-                exists: st.error == 0 && st.mode != 0,
+                exists: st.error == 0,
+                error: st.error,
                 mode: st.mode,
                 size: st.size,
                 mtime: st.mtime,
@@ -537,14 +556,17 @@ impl SyncClient {
             let mut st = self.stat_v1(path).await?;
             // v1 `STAT` is `lstat()`: when following symlinks (e.g. `/sdcard` -> `/storage/self/primary`),
             // probe `<path>/` so directory symlinks are treated as directories (matching AOSP).
-            if follow_symlinks && (st.mode & S_IFMT) == S_IFLNK && !path.ends_with('/') {
-                let probe = self.stat_v1(&format!("{path}/")).await?;
+            if follow_symlinks && (st.mode & S_IFMT) == S_IFLNK && !path.ends_with(b"/") {
+                let mut dir_path = path.to_vec();
+                dir_path.push(b'/');
+                let probe = self.stat_v1(&dir_path).await?;
                 if probe.mode != 0 {
                     st = probe;
                 }
             }
             Ok(RemoteStat {
-                exists: st.mode != 0,
+                exists: st.mode != 0 || st.size != 0 || st.mtime != 0,
+                error: 0,
                 mode: st.mode,
                 size: st.size as u64,
                 mtime: st.mtime as i64,
@@ -553,9 +575,9 @@ impl SyncClient {
     }
 
     /// List directory contents using Protocol v1 (`LIST` -> `DENT`).
-    pub async fn list_v1(&mut self, path: &str) -> Result<Vec<SyncDentV1>> {
+    pub async fn list_v1(&mut self, path: impl AsRef<[u8]>) -> Result<Vec<SyncDentV1>> {
         self.flush_acks().await?;
-        let path_bytes = path.as_bytes();
+        let path_bytes = path.as_ref();
         let mut req = Vec::with_capacity(8 + path_bytes.len());
         req.extend_from_slice(&ID_LIST_V1);
         req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -592,9 +614,9 @@ impl SyncClient {
     }
 
     /// List directory contents using Protocol v2 (`LIS2` -> `DNT2`).
-    pub async fn list_v2(&mut self, path: &str) -> Result<Vec<SyncDentV2>> {
+    pub async fn list_v2(&mut self, path: impl AsRef<[u8]>) -> Result<Vec<SyncDentV2>> {
         self.flush_acks().await?;
-        let path_bytes = path.as_bytes();
+        let path_bytes = path.as_ref();
         let mut req = Vec::with_capacity(8 + path_bytes.len());
         req.extend_from_slice(&ID_LIST_V2);
         req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -631,19 +653,19 @@ impl SyncClient {
     }
 
     /// `(name, mode, mtime, size)` of every entry of `path` (LIS2 when available, else LIST).
-    async fn list_entries_auto(&mut self, path: &str) -> Result<Vec<(String, u32, i64, u64)>> {
+    async fn list_entries_auto(&mut self, path: &[u8]) -> Result<Vec<(Vec<u8>, u32, i64, u64)>> {
         if self.supports_ls_v2 {
             let entries = self.list_v2(path).await?;
             Ok(entries
                 .into_iter()
                 .filter(|e| e.error == 0)
-                .map(|e| (e.name, e.mode, e.mtime, e.size))
+                .map(|e| (e.raw_name, e.mode, e.mtime, e.size))
                 .collect())
         } else {
             let entries = self.list_v1(path).await?;
             Ok(entries
                 .into_iter()
-                .map(|e| (e.name, e.mode, e.mtime as i64, e.size as u64))
+                .map(|e| (e.raw_name, e.mode, e.mtime as i64, e.size as u64))
                 .collect())
         }
     }
@@ -652,6 +674,15 @@ impl SyncClient {
     /// and overall summary lines on stderr). `quiet` (`-q`) suppresses everything but errors.
     pub fn enable_reporting(&mut self, quiet: bool) {
         self.report = Some(SyncReporter::new(quiet));
+    }
+
+    /// AOSP `SyncConnection::Error`.
+    fn error(&mut self, msg: &str) {
+        let line = format!("adb: error: {msg}");
+        match self.report.as_mut() {
+            Some(r) => r.lp.print_line(&line),
+            None => eprintln!("{line}"),
+        }
     }
 
     /// AOSP `SyncConnection::Warning`.
@@ -704,28 +735,41 @@ impl SyncClient {
         remote_path: &str,
         compression: SyncCompression,
     ) -> Result<()> {
-        self.push_single_with_flags(local_path, remote_path, compression, false, false)
-            .await?;
+        self.push_single_with_flags(local_path, remote_path.as_bytes(), compression, false, false)
+            .await?
+            .map_err(HostError::Other)?;
         self.flush_acks().await
     }
 
+    /// Send one file. The outer error is fatal (the connection is unusable); the inner one is a
+    /// local failure detected before anything was written (AOSP reports it and goes on).
     async fn push_single_with_flags(
         &mut self,
         local_path: &Path,
-        remote_path: &str,
+        remote_path: &[u8],
         compression: SyncCompression,
         dry_run: bool,
         follow_symlinks: bool,
-    ) -> Result<u64> {
+    ) -> Result<std::result::Result<u64, String>> {
         // AOSP `do_sync_push`: top-level sources are stat()ed (symlinks followed, their target's
         // content is sent); entries found while walking a directory are lstat()ed.
-        let meta = if follow_symlinks {
-            tokio::fs::metadata(local_path).await?
+        let meta = match if follow_symlinks {
+            tokio::fs::metadata(local_path).await
         } else {
-            tokio::fs::symlink_metadata(local_path).await?
+            tokio::fs::symlink_metadata(local_path).await
+        } {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(Err(format!(
+                    "failed to stat local file '{}': {}",
+                    local_path.display(),
+                    io_msg(&e)
+                )));
+            }
         };
         let is_symlink = meta.file_type().is_symlink();
-        let ack = (local_path.display().to_string(), remote_path.to_string());
+        let remote_display = lossy(remote_path).into_owned();
+        let ack = (local_path.display().to_string(), remote_display.clone());
 
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -755,7 +799,7 @@ impl SyncClient {
         // Request header (+ SND2 setup) is coalesced with the data of small files into ONE write.
         let mut req = Vec::with_capacity(8 + remote_path.len() + 16);
         if use_v2 {
-            let path_bytes = remote_path.as_bytes();
+            let path_bytes = remote_path;
             req.extend_from_slice(&ID_SEND_V2);
             req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
             req.extend_from_slice(path_bytes);
@@ -769,8 +813,9 @@ impl SyncClient {
             };
             req.extend_from_slice(&setup.encode());
         } else {
-            let spec = format!("{remote_path},{mode}");
-            let spec_bytes = spec.as_bytes();
+            let mut spec = remote_path.to_vec();
+            spec.extend_from_slice(format!(",{mode}").as_bytes());
+            let spec_bytes = &spec[..];
             req.extend_from_slice(&ID_SEND_V1);
             req.extend_from_slice(&(spec_bytes.len() as u32).to_le_bytes());
             req.extend_from_slice(spec_bytes);
@@ -789,13 +834,27 @@ impl SyncClient {
             && meta.len() <= SYNC_DATA_MAX as u64;
         let bytes_sent: u64 = if is_symlink || small_plain {
             let data = if is_symlink {
-                tokio::fs::read_link(local_path)
-                    .await?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes()
+                match tokio::fs::read_link(local_path).await {
+                    Ok(t) => t.into_os_string().into_vec(),
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "readlink '{}' failed: {}",
+                            local_path.display(),
+                            io_msg(&e)
+                        )));
+                    }
+                }
             } else {
-                tokio::fs::read(local_path).await?
+                match tokio::fs::read(local_path).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "failed to read all of '{}': {}",
+                            local_path.display(),
+                            io_msg(&e)
+                        )));
+                    }
+                }
             };
             if data.len() > SYNC_DATA_MAX {
                 // Grew since stat(): fall back to chunked writes.
@@ -812,12 +871,22 @@ impl SyncClient {
             let n = data.len() as u64;
             if let Some(r) = self.report.as_mut() {
                 r.bytes(n);
-                r.progress(remote_path, n, n);
+                r.progress(&remote_display, n, n);
             }
             n
         } else {
+            // Open before sending the request so a local failure leaves the stream in sync.
+            let mut file = match File::open(local_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "opening '{}' locally failed: {}",
+                        local_path.display(),
+                        io_msg(&e)
+                    )));
+                }
+            };
             self.write_push_bytes(&req, &ack).await?;
-            let mut file = File::open(local_path).await?;
             let total_size = meta.len();
             let mut encoder = SyncStreamEncoder::new(effective_comp)
                 .map_err(|e| HostError::Other(format!("encoder init failed: {e}")))?;
@@ -840,7 +909,7 @@ impl SyncClient {
                 }
                 if let Some(r) = self.report.as_mut() {
                     r.bytes(n as u64);
-                    r.progress(remote_path, total_raw, total_size);
+                    r.progress(&remote_display, total_raw, total_size);
                 }
             }
             enc_buf.clear();
@@ -861,7 +930,7 @@ impl SyncClient {
         if self.pending_acks.len() >= MAX_DEFERRED_ACKS {
             self.read_one_ack().await?;
         }
-        Ok(bytes_sent)
+        Ok(Ok(bytes_sent))
     }
 
     /// Read every outstanding push acknowledgement (call before any other request).
@@ -890,10 +959,16 @@ impl SyncClient {
             }
             let mut msg = vec![0u8; len];
             self.stream.read_exact(&mut msg).await?;
-            Err(HostError::Other(format!(
+            let text = format!(
                 "failed to copy '{from}' to '{to}': remote {}",
                 String::from_utf8_lossy(&msg)
-            )))
+            );
+            if self.report_ack_failures {
+                self.error(&text);
+                self.ack_failed = true;
+                return Ok(());
+            }
+            Err(HostError::Other(text))
         } else {
             Err(HostError::Other(format!(
                 "unexpected response from daemon: id = {:#x}",
@@ -905,6 +980,10 @@ impl SyncClient {
     /// Push one or more local files/directories recursively to `remote_dst` (AOSP
     /// `do_sync_push`: basename joining into existing remote dirs, `--sync`, `-n` dry-run,
     /// symlinks; one summary line per source plus an overall line when reporting is enabled).
+    ///
+    /// Like AOSP, a failing source (missing local file, remote `FAIL`, ...) is reported as
+    /// `adb: error: ...` and the remaining sources are still pushed; [`TransferStats::failed`]
+    /// is then set. Destination problems return an error before anything is sent.
     pub async fn push_paths(
         &mut self,
         sources: &[PathBuf],
@@ -915,81 +994,143 @@ impl SyncClient {
             return Err(HostError::Other("push requires at least one source path".into()));
         }
         let compression = self.negotiate_compression(opts);
-        let remote_stat = self.stat_auto(remote_dst, true).await?;
-        let dst_is_dir =
-            remote_stat.is_dir() || sources.len() > 1 || remote_dst.ends_with('/');
+        let dst = remote_dst.as_bytes();
+        let rstat = self.stat_auto(dst, true).await?;
+        let dst_exists = rstat.exists;
+        if !dst_exists && rstat.error != 0 && rstat.error != libc::ENOENT as u32 {
+            return Err(HostError::Other(format!(
+                "stat failed when trying to push to {remote_dst}: {}",
+                strerror(rstat.error)
+            )));
+        }
+        let dst_isdir = dst_exists && rstat.is_dir();
+        if !dst_isdir {
+            if sources.len() > 1 {
+                return Err(HostError::Other(format!("target '{remote_dst}' is not a directory")));
+            }
+            if remote_dst.ends_with('/') && dst_exists {
+                return Err(HostError::Other(format!(
+                    "failed to access '{remote_dst}': Not a directory"
+                )));
+            }
+        }
 
+        let prev_mode = std::mem::replace(&mut self.report_ack_failures, true);
+        self.ack_failed = false;
+        let res = self
+            .push_sources(sources, dst, dst_exists, dst_isdir, compression, opts)
+            .await;
+        self.report_ack_failures = prev_mode;
+        let mut stats = res?;
+        stats.failed |= std::mem::take(&mut self.ack_failed);
+        Ok(stats)
+    }
+
+    async fn push_sources(
+        &mut self,
+        sources: &[PathBuf],
+        dst: &[u8],
+        dst_exists: bool,
+        dst_isdir: bool,
+        compression: SyncCompression,
+        opts: &SyncTransferOptions,
+    ) -> Result<TransferStats> {
         let mut stats = TransferStats::default();
+        let with_base = |src: &Path| {
+            let mut d = dst.to_vec();
+            if !d.ends_with(b"/") {
+                d.push(b'/');
+            }
+            d.extend_from_slice(posix_basename(src.as_os_str().as_bytes()));
+            d
+        };
         for src in sources {
-            let meta = tokio::fs::metadata(src).await.map_err(|e| {
-                HostError::Other(format!("cannot stat '{}': {}", src.display(), io_msg(&e)))
-            })?;
-            let remote_target = if dst_is_dir {
-                let canon = if src.file_name().is_none() {
-                    tokio::fs::canonicalize(src).await.unwrap_or_else(|_| src.clone())
-                } else {
-                    src.clone()
-                };
-                let name = canon
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| HostError::Other(format!("invalid source path: {}", src.display())))?
-                    .to_string();
-                join_remote_path(remote_dst, &name)
-            } else {
-                remote_dst.to_string()
+            let meta = match tokio::fs::metadata(src).await {
+                Ok(m) => m,
+                Err(e) => {
+                    self.error(&format!("cannot stat '{}': {}", src.display(), io_msg(&e)));
+                    stats.failed = true;
+                    continue;
+                }
             };
 
             if meta.is_dir() {
+                // An existing destination receives the directory as a child.
+                let dst_dir = if dst_exists {
+                    if !dst_isdir {
+                        return Err(HostError::Other(format!(
+                            "target '{}' is not a directory",
+                            lossy(dst)
+                        )));
+                    }
+                    with_base(src)
+                } else {
+                    dst.to_vec()
+                };
                 let mut label = src.display().to_string();
                 if !label.ends_with('/') {
                     label.push('/');
                 }
-                self.copy_local_dir_remote(
-                    src,
-                    &remote_target,
-                    &label,
-                    opts.only_if_newer,
-                    compression,
-                    opts,
-                    &mut stats,
-                )
-                .await?;
+                if !self
+                    .copy_local_dir_remote(
+                        src,
+                        &dst_dir,
+                        &label,
+                        opts.only_if_newer,
+                        compression,
+                        opts,
+                        &mut stats,
+                    )
+                    .await?
+                {
+                    stats.failed = true;
+                }
+                continue;
             } else if !meta.is_file() {
                 self.warning(&format!(
                     "skipping special file '{}' (mode = 0o{:o})",
                     src.display(),
                     mode_of(&meta)
                 ));
+                continue;
+            }
+
+            let remote_target = if dst_isdir { with_base(src) } else { dst.to_vec() };
+            if let Some(r) = self.report.as_mut() {
+                r.new_transfer();
+                r.set_expected_total(meta.len());
+            }
+            let mut skip = false;
+            if opts.only_if_newer {
+                // AOSP `sync_send(sync=true)`: skip when the remote mtime matches.
+                let rstat = self.stat_auto(&remote_target, false).await?;
+                if rstat.exists && rstat.mtime == mtime_of(&meta) {
+                    skip = true;
+                }
+            }
+            if skip {
+                stats.files_skipped += 1;
+                if let Some(r) = self.report.as_mut() {
+                    r.skipped(1);
+                }
             } else {
-                if let Some(r) = self.report.as_mut() {
-                    r.new_transfer();
-                    r.set_expected_total(meta.len());
-                }
-                let mut skip = false;
-                if opts.only_if_newer {
-                    // AOSP `sync_send(sync=true)`: skip when the remote mtime matches.
-                    let rstat = self.stat_auto(&remote_target, false).await?;
-                    if rstat.exists && rstat.mtime == mtime_of(&meta) {
-                        skip = true;
+                match self
+                    .push_single_with_flags(src, &remote_target, compression, opts.dry_run, true)
+                    .await?
+                {
+                    Ok(n) => {
+                        stats.files_transferred += 1;
+                        stats.total_bytes = stats.total_bytes.saturating_add(n);
+                    }
+                    Err(msg) => {
+                        self.error(&msg);
+                        stats.failed = true;
                     }
                 }
-                if skip {
-                    stats.files_skipped += 1;
-                    if let Some(r) = self.report.as_mut() {
-                        r.skipped(1);
-                    }
-                } else {
-                    let n = self
-                        .push_single_with_flags(src, &remote_target, compression, opts.dry_run, true)
-                        .await?;
-                    stats.files_transferred += 1;
-                    stats.total_bytes += n;
-                }
-                let label = src.display().to_string();
-                if let Some(r) = self.report.as_mut() {
-                    r.transfer_rate(&label, TransferDirection::Push);
-                }
+            }
+            let label = src.display().to_string();
+            if let Some(r) = self.report.as_mut() {
+                r.transfer_rate(&label, TransferDirection::Push);
             }
         }
         // Surface any deferred per-file failure before reporting success.
@@ -1015,16 +1156,20 @@ impl SyncClient {
         if !label.ends_with('/') {
             label.push('/');
         }
-        self.copy_local_dir_remote(
-            local_dir,
-            remote_dir,
-            &label,
-            opts.only_if_newer,
-            compression,
-            opts,
-            &mut stats,
-        )
-        .await?;
+        if !self
+            .copy_local_dir_remote(
+                local_dir,
+                remote_dir.as_bytes(),
+                &label,
+                opts.only_if_newer,
+                compression,
+                opts,
+                &mut stats,
+            )
+            .await?
+        {
+            stats.failed = true;
+        }
         self.flush_acks().await?;
         if !opts.list_only
             && let Some(r) = self.report.as_mut()
@@ -1034,7 +1179,7 @@ impl SyncClient {
         Ok(stats)
     }
 
-    async fn create_remote_dirs(&self, dirs: &[String]) -> Result<()> {
+    async fn create_remote_dirs(&self, dirs: &[Vec<u8>]) -> Result<()> {
         if dirs.is_empty() {
             return Ok(());
         }
@@ -1043,7 +1188,7 @@ impl SyncClient {
         let mut batch = String::from("mkdir -p");
         let mut count = 0usize;
         for dir in dirs {
-            let escaped = crate::client::escape_shell_arg(dir);
+            let escaped = crate::client::escape_shell_arg(&lossy(dir));
             if count > 0 && batch.len() + 1 + escaped.len() > MAX_CMD_BYTES {
                 self.run_mkdir_batch(&batch).await?;
                 batch.clear();
@@ -1085,22 +1230,28 @@ impl SyncClient {
     async fn copy_local_dir_remote(
         &mut self,
         local_dir: &Path,
-        remote_dir: &str,
+        remote_dir: &[u8],
         label: &str,
         check_timestamps: bool,
         compression: SyncCompression,
         opts: &SyncTransferOptions,
         stats: &mut TransferStats,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(r) = self.report.as_mut() {
             r.new_transfer();
         }
         // 1. Build the list (lstat semantics: symlinks are sent as links).
-        let mut files: Vec<(PathBuf, String, std::fs::Metadata)> = Vec::new();
-        let mut stack = vec![(local_dir.to_path_buf(), remote_dir.to_string())];
+        let mut files: Vec<(PathBuf, Vec<u8>, std::fs::Metadata)> = Vec::new();
+        let mut stack = vec![(local_dir.to_path_buf(), remote_dir.to_vec())];
         let mut empty_dirs = Vec::new();
         while let Some((cur_local, cur_remote)) = stack.pop() {
-            let mut rd = tokio::fs::read_dir(&cur_local).await?;
+            let mut rd = match tokio::fs::read_dir(&cur_local).await {
+                Ok(rd) => rd,
+                Err(e) => {
+                    self.error(&format!("cannot open '{}': {}", cur_local.display(), io_msg(&e)));
+                    return Ok(false);
+                }
+            };
             let mut children = Vec::new();
             while let Some(entry) = rd.next_entry().await? {
                 children.push(entry.path());
@@ -1111,9 +1262,15 @@ impl SyncClient {
             }
             children.sort();
             for child in children {
-                let meta = tokio::fs::symlink_metadata(&child).await?;
-                let name = child.file_name().unwrap().to_string_lossy().into_owned();
-                let child_remote = join_remote_path(&cur_remote, &name);
+                let meta = match tokio::fs::symlink_metadata(&child).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.error(&format!("cannot lstat '{}': {}", child.display(), io_msg(&e)));
+                        continue;
+                    }
+                };
+                let name = child.file_name().unwrap_or_default().as_bytes();
+                let child_remote = join_remote_path(&cur_remote, name);
                 if meta.is_dir() {
                     stack.push((child, child_remote));
                 } else if !meta.is_file() && !meta.file_type().is_symlink() {
@@ -1147,8 +1304,7 @@ impl SyncClient {
             .iter()
             .zip(&skip)
             .filter(|(_, s)| !**s)
-            .map(|((_, _, m), _)| m.len())
-            .sum();
+            .fold(0u64, |acc, ((_, _, m), _)| acc.saturating_add(m.len()));
         if let Some(r) = self.report.as_mut() {
             r.set_expected_multiple(expected);
         }
@@ -1163,18 +1319,27 @@ impl SyncClient {
                 continue;
             }
             if opts.list_only {
-                let line = format!("would push: {} -> {rpath}", lpath.display());
+                let line = format!("would push: {} -> {}", lpath.display(), lossy(rpath));
                 match self.report.as_mut() {
                     Some(r) => r.println(&line),
                     None => println!("{line}"),
                 }
                 continue;
             }
-            let n = self
+            match self
                 .push_single_with_flags(lpath, rpath, compression, opts.dry_run, false)
-                .await?;
-            stats.files_transferred += 1;
-            stats.total_bytes += n;
+                .await?
+            {
+                Ok(n) => {
+                    stats.files_transferred += 1;
+                    stats.total_bytes = stats.total_bytes.saturating_add(n);
+                }
+                Err(msg) => {
+                    // AOSP `copy_local_dir_remote`: a failed send ends this directory.
+                    self.error(&msg);
+                    return Ok(false);
+                }
+            }
         }
         stats.files_skipped += skipped;
         if let Some(r) = self.report.as_mut() {
@@ -1184,7 +1349,7 @@ impl SyncClient {
         if let Some(r) = self.report.as_mut() {
             r.transfer_rate(label, TransferDirection::Push);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Pull a single remote file to `local_path` using O(1)-RAM streaming decompression.
@@ -1194,29 +1359,18 @@ impl SyncClient {
         local_path: &Path,
         compression: SyncCompression,
     ) -> Result<()> {
-        self.pull_single_with_meta(remote_path, local_path, compression, None, 0)
-            .await
-            .map(|_| ())
-    }
-
-    async fn pull_single_with_meta(
-        &mut self,
-        remote_path: &str,
-        local_path: &Path,
-        compression: SyncCompression,
-        preserve_stat: Option<RemoteStat>,
-        expected_size: u64,
-    ) -> Result<u64> {
         self.flush_acks().await?;
-        let comp = self.send_recv_request(remote_path, compression).await?;
-        self.receive_file(remote_path, local_path, comp, preserve_stat, expected_size)
-            .await
+        let comp = self.send_recv_request(remote_path.as_bytes(), compression).await?;
+        self.receive_file(remote_path.as_bytes(), local_path, comp, None, 0)
+            .await?
+            .map(|_| ())
+            .map_err(HostError::Other)
     }
 
     /// Write a RECV/RCV2 request; returns the compression actually requested.
     async fn send_recv_request(
         &mut self,
-        remote_path: &str,
+        remote_path: &[u8],
         compression: SyncCompression,
     ) -> Result<SyncCompression> {
         let effective_comp = if self.supports_v2 {
@@ -1226,161 +1380,220 @@ impl SyncClient {
         };
         let is_compressed = effective_comp != SyncCompression::None;
 
+        let mut req = Vec::with_capacity(8 + remote_path.len() + 4);
+        req.extend_from_slice(if is_compressed { &ID_RECV_V2 } else { &ID_RECV_V1 });
+        req.extend_from_slice(&(remote_path.len() as u32).to_le_bytes());
+        req.extend_from_slice(remote_path);
         if is_compressed {
-            let path_bytes = remote_path.as_bytes();
-            let mut req = Vec::with_capacity(8 + path_bytes.len());
-            req.extend_from_slice(&ID_RECV_V2);
-            req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
-            req.extend_from_slice(path_bytes);
             let setup = SyncRecvV2 {
                 flags: SyncFlags(effective_comp.to_flag()),
             };
             req.extend_from_slice(&setup.encode());
-            self.stream.write_all(&req).await?;
-        } else {
-            let path_bytes = remote_path.as_bytes();
-            let mut req = Vec::with_capacity(8 + path_bytes.len());
-            req.extend_from_slice(&ID_RECV_V1);
-            req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
-            req.extend_from_slice(path_bytes);
-            self.stream.write_all(&req).await?;
         }
-
+        self.stream.write_all(&req).await?;
         Ok(effective_comp)
     }
 
-    /// Read one RECV reply (DATA... DONE | FAIL) into `local_path`.
+    /// Read (and drop) one RECV reply, keeping the stream in sync after a local failure.
+    async fn discard_reply(&mut self) -> Result<()> {
+        let mut hdr = [0u8; 8];
+        loop {
+            self.stream.read_exact(&mut hdr).await?;
+            let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            match hdr[0..4].try_into().unwrap() {
+                ID_DONE => return Ok(()),
+                ID_DATA if len <= SYNC_DATA_MAX => {}
+                ID_FAIL if len <= MAX_SYNC_FAIL_MSG_LEN => {}
+                id => {
+                    return Err(HostError::Other(format!(
+                        "unexpected pull packet: {id:?} (size {len})"
+                    )));
+                }
+            }
+            let mut skip = vec![0u8; len];
+            self.stream.read_exact(&mut skip).await?;
+            if hdr[0..4] == ID_FAIL {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read one RECV reply (DATA... DONE | FAIL) into `local_path` (AOSP `sync_recv`).
+    ///
+    /// Like AOSP the local file is (re)created before the reply is read and unlinked again on
+    /// every failure. The outer error is fatal (connection unusable); the inner one is a
+    /// reported failure after which the stream is still in sync.
     async fn receive_file(
         &mut self,
-        remote_path: &str,
+        remote_path: &[u8],
         local_path: &Path,
         effective_comp: SyncCompression,
         preserve_stat: Option<RemoteStat>,
         expected_size: u64,
-    ) -> Result<u64> {
-        if let Some(parent) = local_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let mut local_file: Option<std::fs::File> = None;
-        let mut decoder = SyncStreamDecoder::new(effective_comp, None)
-            .map_err(|e| HostError::Other(format!("decoder init failed: {e}")))?;
+    ) -> Result<std::result::Result<u64, String>> {
+        let remote_display = lossy(remote_path).into_owned();
+        let mut local_file = match open_pull_output_file(local_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("cannot create '{}': {}", local_path.display(), io_msg(&e));
+                self.discard_reply().await?;
+                return Ok(Err(msg));
+            }
+        };
+        let unlink = || {
+            let _ = std::fs::remove_file(local_path);
+        };
+        let mut decoder = match SyncStreamDecoder::new(effective_comp, None) {
+            Ok(d) => d,
+            Err(e) => {
+                unlink();
+                self.discard_reply().await?;
+                return Ok(Err(format!("decoder init failed: {e}")));
+            }
+        };
         let mut total_written = 0u64;
         let mut hdr = [0u8; 8];
-        let open_local = |p: &Path| {
-            open_pull_output_file(p).map_err(|e| {
-                HostError::Other(format!("cannot create '{}': {}", p.display(), io_msg(&e)))
-            })
-        };
+        let mut failure: Option<String> = None;
 
         loop {
-            self.stream.read_exact(&mut hdr).await?;
+            if let Err(e) = self.stream.read_exact(&mut hdr).await {
+                unlink();
+                return Err(e.into());
+            }
             let id: [u8; 4] = hdr[0..4].try_into().unwrap();
             let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
 
             if id == ID_DATA {
                 if len > SYNC_DATA_MAX {
+                    unlink();
                     return Err(HostError::Other(format!(
                         "msg.data.size too large: {len} (max {SYNC_DATA_MAX})"
                     )));
                 }
                 let mut chunk = vec![0u8; len];
-                self.stream.read_exact(&mut chunk).await?;
-
-                if local_file.is_none() {
-                    local_file = Some(open_local(local_path)?);
+                if let Err(e) = self.stream.read_exact(&mut chunk).await {
+                    unlink();
+                    return Err(e.into());
+                }
+                if failure.is_some() {
+                    continue;
                 }
                 // Stream decoded slices (each <= 64 KiB) straight to disk: O(1) RAM even for
                 // highly-compressible / sparse files.
-                let f = local_file.as_mut().unwrap();
                 let mut written_now = 0u64;
-                decoder
-                    .push_chunk(&chunk, &mut |slice| {
-                        use std::io::Write;
-                        f.write_all(slice)?;
-                        written_now += slice.len() as u64;
-                        Ok(())
-                    })
-                    .map_err(|e| HostError::Other(format!("decompress failed: {e}")))?;
-                total_written += written_now;
+                let mut write_err: Option<std::io::Error> = None;
+                let res = decoder.push_chunk(&chunk, &mut |slice| {
+                    use std::io::Write;
+                    if let Err(e) = local_file.write_all(slice) {
+                        let kind = e.kind();
+                        write_err = Some(e);
+                        return Err(std::io::Error::from(kind));
+                    }
+                    written_now += slice.len() as u64;
+                    Ok(())
+                });
+                total_written = total_written.saturating_add(written_now);
                 if let Some(r) = self.report.as_mut() {
                     r.bytes(written_now);
-                    r.progress(remote_path, total_written, expected_size);
+                    r.progress(&remote_display, total_written, expected_size);
+                }
+                if let Some(e) = write_err {
+                    failure = Some(format!("cannot write '{}': {}", local_path.display(), io_msg(&e)));
+                } else if res.is_err() {
+                    failure = Some("decompress failed".to_string());
                 }
             } else if id == ID_DONE {
-                if local_file.is_none() {
-                    local_file = Some(open_local(local_path)?);
-                }
-                let f = local_file.as_mut().unwrap();
-                let mut written_now = 0u64;
-                decoder
-                    .finish(&mut |slice| {
+                if failure.is_none() {
+                    let mut written_now = 0u64;
+                    let mut write_err: Option<std::io::Error> = None;
+                    let res = decoder.finish(&mut |slice| {
                         use std::io::Write;
-                        f.write_all(slice)?;
+                        if let Err(e) = local_file.write_all(slice) {
+                            let kind = e.kind();
+                            write_err = Some(e);
+                            return Err(std::io::Error::from(kind));
+                        }
                         written_now += slice.len() as u64;
                         Ok(())
-                    })
-                    .map_err(|e| HostError::Other(format!("decompress failed: {e}")))?;
-                total_written += written_now;
-                if let Some(r) = self.report.as_mut() {
-                    r.bytes(written_now);
+                    });
+                    total_written = total_written.saturating_add(written_now);
+                    if let Some(r) = self.report.as_mut() {
+                        r.bytes(written_now);
+                    }
+                    if let Some(e) = write_err {
+                        failure =
+                            Some(format!("cannot write '{}': {}", local_path.display(), io_msg(&e)));
+                    } else if res.is_err() {
+                        failure = Some("unexpected ID_DONE".to_string());
+                    }
                 }
                 break;
             } else if id == ID_FAIL {
                 if len > MAX_SYNC_FAIL_MSG_LEN {
+                    unlink();
                     return Err(HostError::Other(format!(
                         "remote pull FAIL message length {len} exceeds limit {MAX_SYNC_FAIL_MSG_LEN}"
                     )));
                 }
                 let mut msg = vec![0u8; len];
-                self.stream.read_exact(&mut msg).await?;
-                return Err(HostError::Other(format!(
-                    "failed to copy '{remote_path}' to '{}': remote {}",
-                    local_path.display(),
-                    String::from_utf8_lossy(&msg)
-                )));
+                if let Err(e) = self.stream.read_exact(&mut msg).await {
+                    unlink();
+                    return Err(e.into());
+                }
+                if failure.is_none() {
+                    failure = Some(format!(
+                        "failed to copy '{remote_display}' to '{}': remote {}",
+                        local_path.display(),
+                        String::from_utf8_lossy(&msg)
+                    ));
+                }
+                break;
             } else {
-                return Err(HostError::Other(format!(
-                    "unexpected pull packet: {:?}",
-                    id
-                )));
+                unlink();
+                return Err(HostError::Other(format!("unexpected pull packet: {:?}", id)));
             }
         }
 
-        if let Some(f) = local_file {
+        if failure.is_none() {
             use std::io::Write;
-            let mut f = f;
-            f.flush()?;
-            if let Some(st) = preserve_stat {
-                // Set mtime on the already-open handle BEFORE tightening permissions
-                // (re-opening a 0444 file for write would fail with EACCES).
-                if st.mtime > 0 {
-                    let mtime_sys =
-                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.mtime as u64);
-                    let _ = f.set_modified(mtime_sys);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perm = st.mode & 0o0777;
-                    if perm != 0 {
-                        let _ = f.set_permissions(std::fs::Permissions::from_mode(perm));
-                    }
-                }
+            if let Err(e) = local_file.flush() {
+                failure = Some(format!("cannot write '{}': {}", local_path.display(), io_msg(&e)));
+            }
+        }
+        if let Some(msg) = failure {
+            drop(local_file);
+            unlink();
+            return Ok(Err(msg));
+        }
+        if let Some(st) = preserve_stat {
+            // Set mtime on the already-open handle BEFORE tightening permissions
+            // (re-opening a 0444 file for write would fail with EACCES).
+            if st.mtime > 0 {
+                let mtime_sys =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.mtime as u64);
+                let _ = local_file.set_modified(mtime_sys);
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let perm = st.mode & 0o0777;
+            if perm != 0 {
+                let _ = local_file.set_permissions(std::fs::Permissions::from_mode(perm));
             }
         }
         if let Some(r) = self.report.as_mut() {
             r.files(1);
         }
 
-        Ok(total_written)
+        Ok(Ok(total_written))
     }
 
     /// Pull one or more remote files/directories recursively into `local_dst` (AOSP
-    /// `do_sync_pull`: basename joining into existing local dirs, `-a` archive mode, one summary
-    /// line per source plus an overall line when reporting is enabled).
+    /// `do_sync_pull`: the destination (or, for a single source, its parent) must exist;
+    /// basename joining into existing local dirs, `-a` archive mode, one summary line per
+    /// source plus an overall line when reporting is enabled).
+    ///
+    /// Like AOSP, a failing source is reported as `adb: error: ...` and the remaining sources
+    /// are still pulled; [`TransferStats::failed`] is then set. Destination problems return an
+    /// error before anything is transferred.
     pub async fn pull_paths(
         &mut self,
         remote_sources: &[String],
@@ -1391,65 +1604,127 @@ impl SyncClient {
             return Err(HostError::Other("pull requires at least one remote source".into()));
         }
         let compression = self.negotiate_compression(opts);
-        let dst_str = local_dst.to_string_lossy();
-        let dst_is_dir = tokio::fs::metadata(local_dst)
-            .await
-            .map(|m| m.is_dir())
-            .unwrap_or(false)
-            || remote_sources.len() > 1
-            || dst_str.ends_with('/')
-            || dst_str.ends_with(std::path::MAIN_SEPARATOR);
+        let dst = local_dst.as_os_str().as_bytes();
+        let dst_display = local_dst.display().to_string();
+
+        let (dst_exists, dst_isdir) = match std::fs::metadata(local_dst) {
+            Ok(m) => (true, m.is_dir()),
+            Err(e) => {
+                // A single source may name a path that doesn't exist yet, but its parent must.
+                if remote_sources.len() == 1 && e.kind() == std::io::ErrorKind::NotFound {
+                    let parent = posix_dirname(dst);
+                    if let Err(pe) = std::fs::metadata(OsStr::from_bytes(&parent)) {
+                        return Err(HostError::Other(format!(
+                            "cannot create file/directory '{dst_display}': {}",
+                            io_msg(&pe)
+                        )));
+                    }
+                } else {
+                    return Err(HostError::Other(format!(
+                        "failed to access '{dst_display}': {}",
+                        io_msg(&e)
+                    )));
+                }
+                (false, false)
+            }
+        };
+        if !dst_isdir {
+            if remote_sources.len() > 1 {
+                return Err(HostError::Other(format!("target '{dst_display}' is not a directory")));
+            }
+            if dst.ends_with(b"/") && dst_exists {
+                return Err(HostError::Other(format!(
+                    "failed to access '{dst_display}': Not a directory"
+                )));
+            }
+        }
 
         let mut stats = TransferStats::default();
         for remote_src in remote_sources {
-            let rstat = self.stat_auto(remote_src, true).await?;
+            let src = remote_src.as_bytes();
+            let rstat = self.stat_auto(src, true).await?;
             if !rstat.exists {
-                return Err(HostError::Other(format!(
-                    "remote object '{remote_src}' does not exist"
-                )));
-            }
-            let local_target = if dst_is_dir {
-                let base = remote_basename(remote_src);
-                if !is_safe_entry_name(base) {
-                    return Err(HostError::Other(format!(
-                        "refusing unsafe remote path basename {base:?} from '{remote_src}' (path traversal)"
-                    )));
+                if rstat.error == 0 {
+                    self.error(&format!("remote object '{remote_src}' does not exist"));
+                } else {
+                    self.error(&format!(
+                        "failed to stat remote object '{remote_src}': {}",
+                        strerror(rstat.error)
+                    ));
                 }
-                local_dst.join(base)
-            } else {
-                local_dst.to_path_buf()
-            };
+                stats.failed = true;
+                continue;
+            }
+            let base = posix_basename(src);
+            if !is_safe_entry_name(base) && (dst_isdir || (rstat.is_dir() && dst_exists)) {
+                self.error(&format!(
+                    "refusing unsafe remote path basename {:?} from '{remote_src}' (path traversal)",
+                    lossy(base)
+                ));
+                stats.failed = true;
+                continue;
+            }
+            let mut with_base = dst.to_vec();
 
             if rstat.is_dir() {
                 stats.source_is_dir = true;
+                // An existing destination receives the directory as a child.
+                if dst_exists {
+                    if !dst_isdir {
+                        return Err(HostError::Other(format!(
+                            "target '{dst_display}' is not a directory"
+                        )));
+                    }
+                    if !with_base.ends_with(b"/") {
+                        with_base.push(b'/');
+                    }
+                    with_base.extend_from_slice(base);
+                }
                 let mut label = remote_src.clone();
                 if !label.ends_with('/') {
                     label.push('/');
                 }
-                self.pull_dir_recursive(remote_src, &local_target, &label, compression, opts, &mut stats)
-                    .await?;
+                let local_dir = PathBuf::from(OsString::from_vec(with_base));
+                if !self
+                    .pull_dir_recursive(src, &local_dir, &label, compression, opts, &mut stats)
+                    .await?
+                {
+                    stats.failed = true;
+                }
+                continue;
             } else if !is_pullable_mode(rstat.mode) {
                 self.warning(&format!(
                     "skipping special file '{remote_src}' (mode = 0o{:o})",
                     rstat.mode
                 ));
-            } else {
-                if let Some(r) = self.report.as_mut() {
-                    r.new_transfer();
-                    r.set_expected_total(rstat.size);
+                continue;
+            }
+
+            if dst_isdir {
+                with_base.push(b'/');
+                with_base.extend_from_slice(base);
+            }
+            let local_target = PathBuf::from(OsString::from_vec(with_base));
+            if let Some(r) = self.report.as_mut() {
+                r.new_transfer();
+                r.set_expected_total(rstat.size);
+            }
+            let meta_opt = opts.preserve_meta.then_some(rstat);
+            let comp = self.send_recv_request(src, compression).await?;
+            match self
+                .receive_file(src, &local_target, comp, meta_opt, rstat.size)
+                .await?
+            {
+                Ok(n) => {
+                    stats.files_transferred += 1;
+                    stats.total_bytes = stats.total_bytes.saturating_add(n);
+                    if let Some(r) = self.report.as_mut() {
+                        r.transfer_rate(remote_src, TransferDirection::Pull);
+                    }
                 }
-                let meta_opt = if opts.preserve_meta {
-                    Some(rstat)
-                } else {
-                    None
-                };
-                let n = self
-                    .pull_single_with_meta(remote_src, &local_target, compression, meta_opt, rstat.size)
-                    .await?;
-                stats.files_transferred += 1;
-                stats.total_bytes += n;
-                if let Some(r) = self.report.as_mut() {
-                    r.transfer_rate(remote_src, TransferDirection::Pull);
+                Err(msg) => {
+                    self.error(&msg);
+                    stats.failed = true;
                 }
             }
         }
@@ -1460,76 +1735,102 @@ impl SyncClient {
     }
 
     /// AOSP `copy_remote_dir_local`: build the complete remote file list first (so the overall
-    /// percentage is known), then pipeline the RECVs.
+    /// percentage is known), then pipeline the RECVs. Returns `false` after reporting a failure
+    /// (AOSP stops copying this directory at the first failed file).
+    ///
+    /// The walk is bounded to [`MAX_PULL_DEPTH`] directory levels (and [`MAX_SYMLINK_DIR_DEPTH`]
+    /// followed directory symlinks) so a looping or hostile device cannot make it run forever.
     async fn pull_dir_recursive(
         &mut self,
-        remote_dir: &str,
+        remote_dir: &[u8],
         local_dir: &Path,
         label: &str,
         compression: SyncCompression,
         opts: &SyncTransferOptions,
         stats: &mut TransferStats,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(r) = self.report.as_mut() {
             r.new_transfer();
             r.lp.print_info("pull: building file list...");
         }
-        // Depth bound guards against symlink loops (directory symlinks are followed like AOSP).
-        const MAX_SYMLINK_DIR_DEPTH: usize = 32;
-        let mut stack = vec![(remote_dir.to_string(), local_dir.to_path_buf(), 0usize)];
+        // (remote, local, followed symlink depth, directory depth)
+        let mut stack = vec![(remote_dir.to_vec(), local_dir.to_path_buf(), 0usize, 0usize)];
         // (remote, local, preserved stat, expected size)
-        let mut files: Vec<(String, PathBuf, Option<RemoteStat>, u64)> = Vec::new();
+        let mut files: Vec<(Vec<u8>, PathBuf, Option<RemoteStat>, u64)> = Vec::new();
         let mut skipped = 0u64;
-        while let Some((cur_remote, cur_local, link_depth)) = stack.pop() {
-            tokio::fs::create_dir_all(&cur_local).await.map_err(|e| {
-                HostError::Other(format!(
+        while let Some((cur_remote, cur_local, link_depth, depth)) = stack.pop() {
+            if let Err(e) = std::fs::create_dir_all(&cur_local) {
+                self.error(&format!(
                     "failed to create directory '{}': {}",
                     cur_local.display(),
                     io_msg(&e)
-                ))
-            })?;
+                ));
+                return Ok(false);
+            }
             let entries = self.list_entries_auto(&cur_remote).await?;
             for (name, mode, mtime, size) in entries {
-                if name == "." || name == ".." {
+                if name == b"." || name == b".." {
                     continue;
                 }
                 if !is_safe_entry_name(&name) {
                     return Err(HostError::Other(format!(
-                        "refusing unsafe remote directory entry name {name:?} (path traversal)"
+                        "refusing unsafe remote directory entry name {:?} (path traversal)",
+                        lossy(&name)
                     )));
                 }
                 let child_remote = join_remote_path(&cur_remote, &name);
-                let child_local = cur_local.join(&name);
-                if (mode & S_IFMT) == S_IFDIR {
-                    stack.push((child_remote, child_local, link_depth));
-                } else if (mode & S_IFMT) == S_IFLNK {
-                    // AOSP `remote_build_list`: symlinks are followed — into directories too.
-                    let st = self.stat_auto(&child_remote, true).await?;
-                    if st.exists && st.is_dir() {
-                        if link_depth < MAX_SYMLINK_DIR_DEPTH {
-                            stack.push((child_remote, child_local, link_depth + 1));
-                        } else {
-                            self.warning(&format!("skipping deep symlink loop '{child_remote}'"));
-                            skipped += 1;
+                let child_local = cur_local.join(OsStr::from_bytes(&name));
+                let is_dir = (mode & S_IFMT) == S_IFDIR;
+                if is_dir || (mode & S_IFMT) == S_IFLNK {
+                    let (dir, next_link_depth) = if is_dir {
+                        (true, link_depth)
+                    } else {
+                        // AOSP `remote_build_list`: symlinks are followed — into directories too.
+                        let st = self.stat_auto(&child_remote, true).await?;
+                        if !st.exists {
+                            self.warning(&format!(
+                                "stat failed for path {}: {}",
+                                lossy(&child_remote),
+                                strerror(if st.error != 0 { st.error } else { libc::ENOENT as u32 })
+                            ));
+                            continue;
                         }
-                    } else if st.exists && !is_pullable_mode(st.mode) {
+                        if !st.is_dir() {
+                            if !is_pullable_mode(st.mode) {
+                                self.warning(&format!(
+                                    "skipping special file '{}' (mode = 0o{:o})",
+                                    lossy(&child_remote),
+                                    st.mode
+                                ));
+                                skipped += 1;
+                            } else {
+                                let meta_opt = opts.preserve_meta.then_some(st);
+                                files.push((child_remote, child_local, meta_opt, st.size));
+                            }
+                            continue;
+                        }
+                        (true, link_depth + 1)
+                    };
+                    debug_assert!(dir);
+                    if next_link_depth > MAX_SYMLINK_DIR_DEPTH || depth + 1 > MAX_PULL_DEPTH {
                         self.warning(&format!(
-                            "skipping special file '{child_remote}' (mode = 0o{:o})",
-                            st.mode
+                            "skipping '{}': directory tree too deep",
+                            lossy(&child_remote)
                         ));
                         skipped += 1;
-                    } else if st.exists {
-                        let meta_opt = if opts.preserve_meta { Some(st) } else { None };
-                        files.push((child_remote, child_local, meta_opt, st.size));
+                        continue;
                     }
+                    stack.push((child_remote, child_local, next_link_depth, depth + 1));
                 } else if !is_pullable_mode(mode) {
                     self.warning(&format!(
-                        "skipping special file '{child_remote}' (mode = 0o{mode:o})"
+                        "skipping special file '{}' (mode = 0o{mode:o})",
+                        lossy(&child_remote)
                     ));
                     skipped += 1;
                 } else {
                     let meta_opt = opts.preserve_meta.then_some(RemoteStat {
                         exists: true,
+                        error: 0,
                         mode,
                         size,
                         mtime,
@@ -1539,7 +1840,7 @@ impl SyncClient {
             }
         }
         if let Some(r) = self.report.as_mut() {
-            r.set_expected_multiple(files.iter().map(|f| f.3).sum());
+            r.set_expected_multiple(files.iter().fold(0u64, |acc, f| acc.saturating_add(f.3)));
         }
         // The device answers sync requests in order, so up to PULL_PIPELINE requests are kept
         // in flight instead of one round trip per file.
@@ -1553,16 +1854,27 @@ impl SyncClient {
             }
             let comp = comps.pop_front().expect("request sent");
             let (remote, local, meta, size) = &files[idx];
-            let n = self.receive_file(remote, local, comp, *meta, *size).await?;
-            stats.files_transferred += 1;
-            stats.total_bytes += n;
+            match self.receive_file(remote, local, comp, *meta, *size).await? {
+                Ok(n) => {
+                    stats.files_transferred += 1;
+                    stats.total_bytes = stats.total_bytes.saturating_add(n);
+                }
+                Err(msg) => {
+                    self.error(&msg);
+                    // Drain the replies of the requests already in flight.
+                    for _ in 0..comps.len() {
+                        self.discard_reply().await?;
+                    }
+                    return Ok(false);
+                }
+            }
         }
         stats.files_skipped += skipped;
         if let Some(r) = self.report.as_mut() {
             r.skipped(skipped);
             r.transfer_rate(label, TransferDirection::Pull);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Gracefully terminate sync session.
@@ -1576,53 +1888,92 @@ impl SyncClient {
     }
 }
 
-/// Unlink any pre-existing symlink or read-only file before opening `local_path` for writing
-/// (with `O_NOFOLLOW` on Unix), so pulling over a `0444` file succeeds and pre-existing local
-/// symlinks are never followed into unintended locations.
+/// AOSP `sync_recv`: `adb_unlink(lpath)` then `adb_creat(lpath, 0644)`. Unlinking first means
+/// a read-only file can be replaced and a pre-existing symlink is never followed (`O_NOFOLLOW`
+/// additionally guards against one appearing in between).
 pub(crate) fn open_pull_output_file(local_path: &Path) -> std::io::Result<std::fs::File> {
-    if let Ok(meta) = std::fs::symlink_metadata(local_path) {
-        let is_symlink = meta.file_type().is_symlink();
-        let is_readonly = meta.permissions().readonly();
-        if is_symlink || is_readonly {
-            std::fs::remove_file(local_path)?;
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(local_path)
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(local_path);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(local_path)
 }
+
+/// Directory levels a recursive pull descends at most (deeper trees are skipped with a
+/// warning): far beyond any real device tree (`PATH_MAX` is 4096), but it stops a device that
+/// reports an endless directory nesting.
+const MAX_PULL_DEPTH: usize = 1024;
+/// Directory symlinks followed along one path at most (guards against symlink loops).
+const MAX_SYMLINK_DIR_DEPTH: usize = 32;
 
 /// Reject remote dentry names that could escape the local destination directory.
-pub(crate) fn is_safe_entry_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
-        return false;
-    }
-    let mut comps = Path::new(name).components();
-    matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    )
+pub(crate) fn is_safe_entry_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"."
+        && name != b".."
+        && !name.iter().any(|&c| c == b'/' || c == b'\\' || c == 0)
 }
 
-fn join_remote_path(dir: &str, child: &str) -> String {
-    if dir.ends_with('/') {
-        format!("{dir}{child}")
-    } else {
-        format!("{dir}/{child}")
+fn join_remote_path(dir: &[u8], child: &[u8]) -> Vec<u8> {
+    let mut out = dir.to_vec();
+    if !out.ends_with(b"/") {
+        out.push(b'/');
+    }
+    out.extend_from_slice(child);
+    out
+}
+
+/// `android::base::Basename` (POSIX `basename`): trailing slashes are ignored, `/` stays `/`.
+fn posix_basename(path: &[u8]) -> &[u8] {
+    if path.is_empty() {
+        return b".";
+    }
+    let trimmed = {
+        let mut end = path.len();
+        while end > 1 && path[end - 1] == b'/' {
+            end -= 1;
+        }
+        &path[..end]
+    };
+    if trimmed == b"/" {
+        return b"/";
+    }
+    match trimmed.iter().rposition(|&c| c == b'/') {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
     }
 }
 
-fn remote_basename(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file")
+/// `android::base::Dirname` (POSIX `dirname`).
+fn posix_dirname(path: &[u8]) -> Vec<u8> {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let p = &path[..end];
+    match p.iter().rposition(|&c| c == b'/') {
+        None => b".".to_vec(),
+        Some(i) => {
+            let mut j = i;
+            while j > 0 && p[j - 1] == b'/' {
+                j -= 1;
+            }
+            if j == 0 { b"/".to_vec() } else { p[..j].to_vec() }
+        }
+    }
+}
+
+fn lossy(b: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(b)
+}
+
+/// `strerror` text of a (Linux) errno reported by the device.
+fn strerror(errno: u32) -> String {
+    io_msg(&std::io::Error::from_raw_os_error(errno as i32))
 }
 
 /// AOSP `should_pull_file`: regular files and block/char devices (never FIFOs or sockets).
