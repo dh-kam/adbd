@@ -90,6 +90,7 @@ fn stem_len_of_file(key: &[u8]) -> usize {
 }
 
 /// `string_to_mode`.
+#[allow(clippy::unnecessary_cast)] // mode_t is u16 on some targets
 fn string_to_mode(t: &str) -> Option<u32> {
     Some(match t {
         "-b" => libc::S_IFBLK,
@@ -176,7 +177,7 @@ impl FileContexts {
         let file_stem = (file_stem_len > 0)
             .then(|| self.stems.iter().position(|s| s[..] == key[..file_stem_len]))
             .flatten();
-        let mode = mode & libc::S_IFMT as u32;
+        let mode = mode & s_ifmt();
         for spec in self.specs.iter().rev() {
             let stem_ok = spec.stem_id.is_none() || spec.stem_id == file_stem;
             if !stem_ok || (mode != 0 && spec.mode != 0 && mode != spec.mode) {
@@ -217,6 +218,17 @@ impl FileContexts {
         }
         Some(Self::parse(texts.iter().map(String::as_str)))
     }
+}
+
+#[allow(clippy::unnecessary_cast)] // mode_t is u16 on some targets
+fn s_ifmt() -> u32 {
+    libc::S_IFMT as u32
+}
+
+/// `S_IFREG` as `u32`.
+#[allow(clippy::unnecessary_cast)]
+pub fn s_ifreg() -> u32 {
+    libc::S_IFREG as u32
 }
 
 static HANDLE: OnceLock<Option<FileContexts>> = OnceLock::new();
@@ -394,8 +406,8 @@ mod tests {
     #[test]
     fn lookup_follows_libselinux_ordering() {
         let fc = FileContexts::parse([PLAT, VENDOR]);
-        let reg = libc::S_IFREG as u32;
-        let dir = libc::S_IFDIR as u32;
+        let reg = s_ifreg();
+        let dir = 0o040000u32;
         assert_eq!(fc.lookup(b"/data/local/tmp/x", reg), Some("u:object_r:shell_data_file:s0"));
         // Exact specs sort last and win; the later exact spec (vendor) beats the earlier one.
         assert_eq!(fc.lookup(b"/system/bin/sh", reg), Some("u:object_r:vendor_override_exec:s0"));

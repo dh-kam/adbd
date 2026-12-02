@@ -671,7 +671,7 @@ pub async fn run_sync_service(stream: UnixStream) {
                                         crate::restorecon::restorecon_fd_as(
                                             fd,
                                             p,
-                                            libc::S_IFREG as u32,
+                                            crate::restorecon::s_ifreg(),
                                         )
                                     });
                                 }
