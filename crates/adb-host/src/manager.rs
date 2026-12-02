@@ -136,10 +136,10 @@ impl std::ops::Deref for DeviceMap {
 
 impl DeviceMap {
     fn insert(&mut self, tid: u64, dev: Arc<ManagedDevice>) {
-        if let Some(old) = self.0.insert(tid, dev.clone()) {
-            if !Arc::ptr_eq(&old, &dev) {
-                old.kick();
-            }
+        if let Some(old) = self.0.insert(tid, dev.clone())
+            && !Arc::ptr_eq(&old, &dev)
+        {
+            old.kick();
         }
     }
 
