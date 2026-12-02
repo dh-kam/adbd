@@ -908,9 +908,11 @@ async fn handle_host_forward(
             write_fail(stream, &format!("bad killforward: {local}")).await?;
             return Ok(());
         }
+        // AOSP `remove_listener(local, transport)` matches on the local name only: the selected
+        // transport merely has to exist, it need not own the listener.
         match manager
             .forwards()
-            .remove_forward_for_transport(Some(dev.transport_id), local)
+            .remove_forward_for_transport(None, local)
             .await
         {
             Ok(()) => {

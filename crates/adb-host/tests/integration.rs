@@ -1350,3 +1350,31 @@ async fn unauthorized_transport_waits_for_approval_and_reoffers_public_key() {
     sess.shutdown();
     fake.abort();
 }
+
+/// AOSP `remove_listener` ignores the transport: `adb -s B forward --remove` removes a listener
+/// created for device A.
+#[tokio::test]
+async fn killforward_ignores_selected_transport_like_aosp() {
+    let _bench_lock = BENCHMARK_MUTEX.lock().await;
+    let a = MockAdbd::start(MockAdbdConfig::default()).await;
+    let b = MockAdbd::start(MockAdbdConfig::default()).await;
+    let (server_port, _mgr, _srv) = start_test_host_server(HandshakeConfig::default()).await;
+    let client = HostClient::new("127.0.0.1", server_port);
+    for d in [&a, &b] {
+        let r = client.host_query(&format!("host:connect:{}", d.addr)).await.unwrap();
+        assert!(r.contains("connected to"), "{r}");
+    }
+    let port: u16 = client
+        .forward_command(&format!("host-serial:{}:forward:tcp:0;tcp:1234", a.addr), true)
+        .await
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    client
+        .forward_command(&format!("host-serial:{}:killforward:tcp:{port}", b.addr), false)
+        .await
+        .unwrap();
+    let list = client.host_query("host:list-forward").await.unwrap();
+    assert!(list.is_empty(), "{list}");
+}
