@@ -331,11 +331,11 @@ fn fake_server(reply: &'static [u8]) -> u16 {
 
 #[test]
 fn pair_failure_after_okay_exits_nonzero() {
-    let port = fake_server(b"OKAYFAIL0010pairing failed");
+    let port = fake_server(b"OKAYFAIL000epairing failed");
     let o = run(port, &["pair", "127.0.0.1:1", "123456"]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(text(&o.stderr), "error: pairing failed\n");
-    let port = fake_server(b"OKAY001cSuccessfully paired to x [guid=g]");
+    let port = fake_server(b"OKAY0021Successfully paired to x [guid=g]");
     let o = run(port, &["pair", "127.0.0.1:1", "123456"]);
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(text(&o.stdout), "Successfully paired to x [guid=g]\n");
