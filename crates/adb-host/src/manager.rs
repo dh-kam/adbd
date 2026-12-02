@@ -521,10 +521,18 @@ impl DeviceManager {
 
     /// Insert `entry` (keyed by its transport id), displacing any other entry for the same
     /// physical endpoint and dropping the displaced transports' forwards.
-    async fn install_entry(&self, entry: Arc<ManagedDevice>) {
+    ///
+    /// With `reuse_existing`, the entry replaces the transport that is still listed under the
+    /// same id (a redial or USB re-attach) and is *not* installed if that transport was removed
+    /// meanwhile (e.g. `adb disconnect` while the redial's TCP connect was in flight): returns
+    /// false then, so a disconnected transport is never resurrected.
+    async fn install_entry(&self, entry: Arc<ManagedDevice>, reuse_existing: bool) -> bool {
         let tid = entry.transport_id;
         let displaced = {
             let mut map = self.devices.lock().await;
+            if reuse_existing && !map.contains_key(&tid) {
+                return false;
+            }
             let mut displaced = Self::remove_same_endpoint(
                 &mut map,
                 entry.kind,
@@ -539,6 +547,7 @@ impl DeviceManager {
             self.forwards.remove_all_for_transport(old_tid).await;
         }
         self.notify_device_change();
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -566,7 +575,9 @@ impl DeviceManager {
         );
         placeholder.progress = Some(progress.clone());
         let placeholder = Arc::new(placeholder);
-        self.install_entry(placeholder.clone()).await;
+        if !self.install_entry(placeholder.clone(), reuse_tid.is_some()).await {
+            return Err(HostError::Offline);
+        }
 
         let res = DeviceSession::connect_or_pending_with_progress(
             serial.clone(),
@@ -1836,6 +1847,52 @@ fn not_found_error(target: &TransportTarget) -> HostError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `disconnect` that lands while a redial's TCP connect is in flight must win: the redial
+    /// may not re-insert the transport afterwards.
+    #[tokio::test]
+    async fn redial_after_disconnect_does_not_resurrect_transport() {
+        let mgr = DeviceManager::new(HandshakeConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serial = listener.local_addr().unwrap().to_string();
+        mgr.reconnect_targets.lock().unwrap().insert(serial.clone());
+        mgr.devices.lock().await.insert(
+            7,
+            dev(&serial, 7, DeviceKind::Local, DeviceState::Offline, None),
+        );
+        // The redial connected; meanwhile the user disconnects.
+        let (r, w) = connect_tcp(&serial).await.unwrap();
+        assert!(mgr.disconnect(Some(&serial)).await);
+        let res = mgr
+            .attach_transport_inner(
+                serial.clone(),
+                DeviceKind::Local,
+                None,
+                PacketReader::Tcp(r),
+                PacketWriter::Tcp(w),
+                true,
+                Some(7),
+            )
+            .await;
+        assert!(res.is_err());
+        assert!(mgr.devices.lock().await.is_empty(), "disconnected transport resurrected");
+        assert!(!mgr.reconnect_targets.lock().unwrap().contains(&serial));
+    }
+
+    /// Removing or replacing an entry kicks it even while other `Arc`s to it are alive.
+    #[test]
+    fn device_map_kicks_displaced_entries() {
+        let mut map = DeviceMap::default();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut d = ManagedDevice::bare("x".into(), 1, DeviceKind::Local, DeviceState::Unauthorized, None);
+        d.pending_auth_cancel = Some(tx);
+        let d = Arc::new(d);
+        map.insert(1, d.clone());
+        map.insert(1, d.clone());
+        assert!(!*rx.borrow(), "re-inserting the same entry must not kick it");
+        let _held = map.remove(&1).unwrap();
+        assert!(*rx.borrow(), "removed entry was not kicked");
+    }
 
     fn dev(serial: &str, tid: u64, kind: DeviceKind, state: DeviceState, usb: Option<&str>) -> Arc<ManagedDevice> {
         Arc::new(ManagedDevice::bare(serial.into(), tid, kind, state, usb.map(String::from)))
