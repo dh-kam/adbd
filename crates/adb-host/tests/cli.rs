@@ -33,6 +33,8 @@ fn run(port: u16, args: &[&str]) -> Output {
         .env_remove("ADB_COMPRESSION")
         .env_remove("ANDROID_PRODUCT_OUT")
         .env("ADB_MDNS", "0")
+        // Don't pick up local emulator-port listeners (e.g. a container on 127.0.0.1:5555).
+        .env("ADB_EMU", "0")
         .stdin(Stdio::null())
         .output()
         .unwrap()

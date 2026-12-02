@@ -721,13 +721,8 @@ pub async fn install_incremental(
     let stats =
         serve_incremental_blocks_split_with_prefix(&mut rd, &mut wr, pre_rx, &signed, true).await?;
 
-    // Read trailing status text (e.g. "Success\n") after SERVING_COMPLETE & SendDone.
-    let mut status = stats.device_text.clone();
-    if stats.completed {
-        let mut tail = String::new();
-        let _ = rd.read_to_string(&mut tail).await;
-        status.push_str(&tail);
-    }
+    // The server ran until DESTROY/EOF, so all device text (e.g. "Success\n") is collected.
+    let status = stats.device_text.clone();
     drop(wr);
     if !stats.completed && !is_success(&status) {
         let text = status.trim().to_string();
@@ -1480,21 +1475,7 @@ pub async fn inc_server_main(argv: &[String]) -> std::result::Result<i32, CliExi
     let res =
         crate::incremental::serve_incremental_blocks_with_text_sink(&mut rd, &mut wr, Vec::new(), &files, true, Some(sink))
             .await;
-    // Like AOSP, keep copying device output (e.g. a `Success` that follows SERVING_COMPLETE)
-    // to the output fd until the connection closes.
-    if res.is_ok() {
-        let mut buf = [0u8; 4096];
-        loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if let Ok(mut f) = out.lock() {
-                        let _ = f.write_all(&buf[..n]);
-                    }
-                }
-            }
-        }
-    }
+    // The server itself copies all device text to the output fd until DESTROY/EOF.
     drop(wr);
     drop(out);
     match res {
