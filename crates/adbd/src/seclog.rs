@@ -12,7 +12,8 @@
 //! `LOGGER_ENTRY_MAX_PAYLOAD` (4068).
 
 use std::os::unix::net::UnixDatagram;
-use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
 pub const SEC_TAG_ADB_SHELL_INTERACTIVE: i32 = 210001;
 pub const SEC_TAG_ADB_SHELL_CMD: i32 = 210002;
@@ -29,7 +30,50 @@ const AID_SYSTEM: u32 = 1000;
 const AID_LOG: u32 = 1007;
 const AID_SECURITY_LOG_WRITER: u32 = 1091;
 
-static SOCK: Mutex<Option<UnixDatagram>> = Mutex::new(None);
+/// Events queued for the dedicated writer thread (bounded: never grows without limit).
+const SECLOG_QUEUE: usize = 256;
+
+/// The blocking `logdw` socket is owned by one dedicated OS thread, so `bswrite` (called from
+/// async sync/shell code) never blocks a Tokio worker on a slow or wedged logd.
+static WRITER: OnceLock<Option<SyncSender<Vec<u8>>>> = OnceLock::new();
+
+fn writer() -> Option<&'static SyncSender<Vec<u8>>> {
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = sync_channel::<Vec<u8>>(SECLOG_QUEUE);
+            std::thread::Builder::new()
+                .name("adbd-seclog".into())
+                .spawn(move || {
+                    let mut sock: Option<UnixDatagram> = None;
+                    while let Ok(pkt) = rx.recv() {
+                        send_packet(&mut sock, &pkt);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn send_packet(sock: &mut Option<UnixDatagram>, pkt: &[u8]) {
+    for _attempt in 0..2 {
+        if sock.is_none() {
+            *sock = UnixDatagram::unbound()
+                .and_then(|s| {
+                    s.connect(LOGDW_PATH)?;
+                    s.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
+                    Ok(s)
+                })
+                .ok();
+        }
+        let Some(s) = sock.as_ref() else { return };
+        match s.send(pkt) {
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(_) => *sock = None, // reconnect once (liblog `Reconnect()`)
+        }
+    }
+}
 
 /// liblog `refresh_cache` boolean: only a case-insensitive `true` enables security logging.
 pub fn security_prop_enabled(v: Option<&str>) -> bool {
@@ -95,23 +139,11 @@ pub fn bswrite(tag: i32, s: &[u8]) {
         libc::syscall(libc::SYS_gettid) as u16
     };
     let pkt = encode_security_event(tag, s, tid, ts.tv_sec as u32, ts.tv_nsec as u32);
-    let mut guard = SOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for _attempt in 0..2 {
-        if guard.is_none() {
-            *guard = UnixDatagram::unbound()
-                .and_then(|s| {
-                    s.connect(LOGDW_PATH)?;
-                    s.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
-                    Ok(s)
-                })
-                .ok();
-        }
-        let Some(sock) = guard.as_ref() else { return };
-        match sock.send(&pkt) {
-            Ok(_) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-            Err(_) => *guard = None, // reconnect once (liblog `Reconnect()`)
-        }
+    // Non-blocking hand-off; like liblog, failures are not reported to the caller.
+    if let Some(tx) = writer()
+        && let Err(TrySendError::Full(_)) = tx.try_send(pkt)
+    {
+        tracing::warn!("security log queue full; dropping event");
     }
 }
 

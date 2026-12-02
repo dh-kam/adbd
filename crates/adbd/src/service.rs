@@ -229,21 +229,21 @@ impl ServiceHandler {
         }
     }
 
-    /// Handle `tcpip:<port>` and `usb:` transport switching via `service.adb.tcp.port`.
-    pub async fn handle_tcpip_switch(port_str: Option<&str>) -> String {
-        match port_str {
-            Some(p_str) => match p_str.trim().parse::<u16>() {
-                Ok(port) if port > 0 => {
-                    match crate::property::set_property("service.adb.tcp.port", &port.to_string())
-                        .await
-                    {
-                        Ok(()) => format!("restarting in TCP mode port: {port}\n"),
-                        Err(e) => format!("adbd: failed to switch to TCP mode: {e}\n"),
-                    }
+    /// Handle `tcpip:<port>` and `usb:` transport switching via `service.adb.tcp.port`
+    /// (AOSP `restart_tcp_service` / `restart_usb_service`). `port` is the `sscanf("%d")` value;
+    /// the caller refuses the service when it does not parse.
+    pub async fn handle_tcpip_switch(port: Option<i64>) -> String {
+        match port {
+            Some(port) if port <= 0 => format!("invalid port {port}\n"),
+            Some(port) => {
+                match crate::property::set_property("service.adb.tcp.port", &port.to_string())
+                    .await
+                {
+                    Ok(()) => format!("restarting in TCP mode port: {port}\n"),
+                    Err(e) => format!("adbd: failed to switch to TCP mode: {e}\n"),
                 }
-                _ => format!("invalid port '{p_str}'\n"),
-            },
-            None => match crate::property::set_property("service.adb.tcp.port", "-1").await {
+            }
+            None => match crate::property::set_property("service.adb.tcp.port", "0").await {
                 Ok(()) => "restarting in USB mode\n".to_string(),
                 Err(e) => format!("adbd: failed to switch to USB mode: {e}\n"),
             },

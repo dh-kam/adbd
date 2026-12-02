@@ -2249,6 +2249,47 @@ async fn test_adbd_auth_challenge_handshake() {
     daemon_task.abort();
 }
 
+/// AOSP has no limit on failed AUTH_SIGNATURE attempts (it only sleeps 1 s per attempt after
+/// 256 failures): a host cycling through many vendor keys must still get in.
+#[tokio::test]
+async fn test_auth_unlimited_signature_attempts() {
+    let _lock = TEST_MUTEX.lock().await;
+    let key = adb_proto::AdbKeyPair::generate().unwrap();
+    let cfg = DaemonConfig {
+        auth_required: true,
+        authorized_keys: vec![key.to_public_key("good@host")],
+        ..Default::default()
+    };
+    let (daemon, listener) = AdbDaemon::bind("127.0.0.1:0", cfg).await.unwrap();
+    let addr = daemon.local_addr().to_string();
+    let task = tokio::spawn(async move {
+        let _ = daemon.serve(listener).await;
+    });
+    let (mut reader, mut writer) = adb_transport::connect_tcp(&addr).await.unwrap();
+    let cnxn = adb_proto::Packet::cnxn(adb_proto::A_VERSION, adb_proto::MAX_PAYLOAD, b"host::".to_vec());
+    writer.write_packet(&cnxn).await.unwrap();
+    writer.flush().await.unwrap();
+    let mut tok = reader.read_packet().await.unwrap();
+    for _ in 0..100 {
+        assert_eq!(tok.header.arg0, adb_proto::AUTH_TOKEN);
+        writer
+            .write_packet(&adb_proto::Packet::auth(adb_proto::AUTH_SIGNATURE, vec![0x5a; 256], false))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        tok = reader.read_packet().await.unwrap();
+    }
+    let sig = key.sign_token(&tok.payload).unwrap();
+    writer
+        .write_packet(&adb_proto::Packet::auth(adb_proto::AUTH_SIGNATURE, sig, false))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let reply = reader.read_packet().await.unwrap();
+    assert_eq!(reply.header.command, adb_proto::Command::Cnxn);
+    task.abort();
+}
+
 /// Attempt a signature-only AUTH with `key`; returns true when the daemon answers CNXN.
 async fn try_signature_auth(addr: &str, key: &adb_proto::AdbKeyPair) -> bool {
     let (mut reader, mut writer) = adb_transport::connect_tcp(addr).await.unwrap();
@@ -3461,8 +3502,37 @@ async fn test_phase4_backup_restore_verity_tcpip_framebuffer_sink_source() {
     assert!(usb_out.contains("USB"), "usb: {usb_out}");
     assert_eq!(
         adbd::get_simulated_property("service.adb.tcp.port").await.as_deref(),
-        Some("-1")
+        Some("0")
     );
+    // AOSP `sscanf("%d")`: trailing garbage accepted, non-numeric port refuses the service,
+    // non-positive port reports "invalid port".
+    let mut t = env
+        .host_client
+        .open_device_service(&TransportTarget::Any, "tcpip:5556x")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    t.read_to_string(&mut out).await.unwrap();
+    assert_eq!(out, "restarting in TCP mode port: 5556\n");
+    assert_eq!(
+        adbd::get_simulated_property("service.adb.tcp.port").await.as_deref(),
+        Some("5556")
+    );
+    assert!(
+        env.host_client
+            .open_device_service(&TransportTarget::Any, "tcpip:abc")
+            .await
+            .is_err(),
+        "non-numeric tcpip port must refuse the service"
+    );
+    let mut t = env
+        .host_client
+        .open_device_service(&TransportTarget::Any, "tcpip:-3")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    t.read_to_string(&mut out).await.unwrap();
+    assert_eq!(out, "invalid port -3\n");
 
     // 4. framebuffer: (56-byte v2 header + RGBA8888 pixel data)
     let mut fb = env
