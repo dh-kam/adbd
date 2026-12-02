@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use adb_proto::{
-    Packet, ShellPacketId, ShellServiceSpec, decode_shell_header, encode_shell_header,
+    Packet, ShellPacketId, ShellServiceSpec, encode_shell_header,
     parse_window_size,
 };
 use bytes::Bytes;
@@ -229,21 +229,21 @@ impl ServiceHandler {
         }
     }
 
-    /// Handle `tcpip:<port>` and `usb:` transport switching via `service.adb.tcp.port`.
-    pub async fn handle_tcpip_switch(port_str: Option<&str>) -> String {
-        match port_str {
-            Some(p_str) => match p_str.trim().parse::<u16>() {
-                Ok(port) if port > 0 => {
-                    match crate::property::set_property("service.adb.tcp.port", &port.to_string())
-                        .await
-                    {
-                        Ok(()) => format!("restarting in TCP mode port: {port}\n"),
-                        Err(e) => format!("adbd: failed to switch to TCP mode: {e}\n"),
-                    }
+    /// Handle `tcpip:<port>` and `usb:` transport switching via `service.adb.tcp.port`
+    /// (AOSP `restart_tcp_service` / `restart_usb_service`). `port` is the `sscanf("%d")` value;
+    /// the caller refuses the service when it does not parse.
+    pub async fn handle_tcpip_switch(port: Option<i64>) -> String {
+        match port {
+            Some(port) if port <= 0 => format!("invalid port {port}\n"),
+            Some(port) => {
+                match crate::property::set_property("service.adb.tcp.port", &port.to_string())
+                    .await
+                {
+                    Ok(()) => format!("restarting in TCP mode port: {port}\n"),
+                    Err(e) => format!("adbd: failed to switch to TCP mode: {e}\n"),
                 }
-                _ => format!("invalid port '{p_str}'\n"),
-            },
-            None => match crate::property::set_property("service.adb.tcp.port", "-1").await {
+            }
+            None => match crate::property::set_property("service.adb.tcp.port", "0").await {
                 Ok(()) => "restarting in USB mode\n".to_string(),
                 Err(e) => format!("adbd: failed to switch to USB mode: {e}\n"),
             },
@@ -523,57 +523,30 @@ impl ServiceHandler {
 
         let pty_in = pty.clone();
         let in_task = tokio::spawn(async move {
-            let mut inbound_buf = Vec::new();
+            let mut decoder = ShellV2Input::default();
             // Only a real host CLSE (recv() == None) aborts the child; a failed PTY write
             // (child already gone: EIO) just stops input so the exit code is still reported.
             let mut peer_closed = true;
             'input: while let Some(chunk) = stream_r.recv().await {
                 if is_v2 {
-                    inbound_buf.extend_from_slice(&chunk);
-                    while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
-                        let hdr_slice: &[u8; adb_proto::SHELL_HEADER_SIZE] =
-                            inbound_buf[..adb_proto::SHELL_HEADER_SIZE]
-                                .try_into()
-                                .unwrap();
-                        if let Ok((id, len)) = decode_shell_header(hdr_slice) {
-                            let Some(data_end) =
-                                adb_proto::SHELL_HEADER_SIZE.checked_add(len as usize)
-                            else {
-                                peer_closed = false;
-                                break 'input;
-                            };
-                            if inbound_buf.len() >= data_end {
-                                let sub_data =
-                                    &inbound_buf[adb_proto::SHELL_HEADER_SIZE..data_end];
-                                match id {
-                                    ShellPacketId::Stdin => {
-                                        if pty_in.write_all(sub_data).await.is_err() {
-                                            peer_closed = false;
-                                            break 'input;
-                                        }
-                                    }
-                                    ShellPacketId::WindowSizeChange => {
-                                        if let Some((rows, cols, xp, yp)) =
-                                            parse_window_size(sub_data)
-                                        {
-                                            let _ = pty_in.set_winsize(rows, cols, xp, yp);
-                                        }
-                                    }
-                                    ShellPacketId::CloseStdin => {
-                                        // AOSP: "PTYs can't close just input, so rather than
-                                        // close the FD and risk losing subprocess output, leave
-                                        // it open."
-                                    }
-                                    _ => {}
+                    let mut input: &[u8] = &chunk;
+                    while let Some(ev) = decoder.next(&mut input) {
+                        match ev {
+                            ShellV2In::Stdin(data) => {
+                                if pty_in.write_all(data).await.is_err() {
+                                    peer_closed = false;
+                                    break 'input;
                                 }
-                                inbound_buf.drain(..data_end);
-                            } else {
-                                break;
                             }
-                        } else {
-                            // Reject corrupt shell_v2 framing immediately (avoid O(N^2) drain(..1)).
-                            peer_closed = false;
-                            break 'input;
+                            ShellV2In::WindowSize(payload) => {
+                                if let Some((rows, cols, xp, yp)) = parse_window_size(&payload) {
+                                    let _ = pty_in.set_winsize(rows, cols, xp, yp);
+                                }
+                            }
+                            ShellV2In::CloseStdin => {
+                                // AOSP: "PTYs can't close just input, so rather than close the
+                                // FD and risk losing subprocess output, leave it open."
+                            }
                         }
                     }
                 } else if pty_in.write_all(&chunk).await.is_err() {
@@ -735,53 +708,30 @@ impl ServiceHandler {
             let mut peer_clse = true;
             let mut w = stdin.take();
             if w.is_some() {
-                let mut inbound_buf = Vec::new();
+                let mut decoder = ShellV2Input::default();
                 'recv_loop: while let Some(chunk) = stream_r.recv().await {
                     if is_v2 {
-                        inbound_buf.extend_from_slice(&chunk);
-                        while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
-                            let hdr_slice: &[u8; adb_proto::SHELL_HEADER_SIZE] =
-                                inbound_buf[..adb_proto::SHELL_HEADER_SIZE]
-                                    .try_into()
-                                    .unwrap();
-                            if let Ok((id, len)) = decode_shell_header(hdr_slice) {
-                                let Some(data_end) =
-                                    adb_proto::SHELL_HEADER_SIZE.checked_add(len as usize)
-                                else {
+                        let mut input: &[u8] = &chunk;
+                        while let Some(ev) = decoder.next(&mut input) {
+                            match ev {
+                                ShellV2In::Stdin(data) => {
+                                    if let Some(ref mut writer) = w
+                                        && (writer.write_all(data).await.is_err()
+                                            || writer.flush().await.is_err())
+                                    {
+                                        w = None;
+                                        peer_clse = false;
+                                        break 'recv_loop;
+                                    }
+                                }
+                                ShellV2In::CloseStdin => {
+                                    // Drop `ChildStdin` to actually close the Unix pipe
+                                    // write fd (`shutdown()` is a no-op on pipes).
+                                    drop(w.take());
                                     peer_clse = false;
                                     break 'recv_loop;
-                                };
-                                if inbound_buf.len() >= data_end {
-                                    let sub_data =
-                                        &inbound_buf[adb_proto::SHELL_HEADER_SIZE..data_end];
-                                    match id {
-                                        ShellPacketId::Stdin => {
-                                            if let Some(ref mut writer) = w
-                                                && (writer.write_all(sub_data).await.is_err()
-                                                    || writer.flush().await.is_err())
-                                            {
-                                                w = None;
-                                                peer_clse = false;
-                                                break 'recv_loop;
-                                            }
-                                        }
-                                        ShellPacketId::CloseStdin => {
-                                            // Drop `ChildStdin` to actually close the Unix pipe
-                                            // write fd (`shutdown()` is a no-op on pipes).
-                                            drop(w.take());
-                                            peer_clse = false;
-                                            break 'recv_loop;
-                                        }
-                                        _ => {}
-                                    }
-                                    inbound_buf.drain(..data_end);
-                                } else {
-                                    break;
                                 }
-                            } else {
-                                // Stop immediately on corrupt shell_v2 framing (no O(N^2) scan).
-                                peer_clse = false;
-                                break 'recv_loop;
+                                ShellV2In::WindowSize(_) => {}
                             }
                         }
                     } else if let Some(ref mut writer) = w
@@ -1339,8 +1289,139 @@ pub(crate) fn exit_status_code(status: &std::process::ExitStatus) -> i32 {
     1
 }
 
+/// One decoded host→device shell_v2 event.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShellV2In<'a> {
+    /// A piece of a `kIdStdin` packet's payload (streamed, possibly partial).
+    Stdin(&'a [u8]),
+    /// A complete `kIdWindowSizeChange` payload (first [`WINSIZE_MAX`] bytes only).
+    WindowSize(Vec<u8>),
+    /// `kIdCloseStdin` header received.
+    CloseStdin,
+}
+
+/// Bytes of a window-size payload kept for parsing ("%dx%d,%dx%d" fits easily).
+const WINSIZE_MAX: usize = 64;
+
+/// Incremental host→device shell_v2 decoder mirroring AOSP `ShellProtocol::Read`: the 5-byte
+/// header is parsed, then the payload is consumed as it arrives (stdin bytes are forwarded
+/// chunk by chunk) instead of buffering whole packets, so a huge declared length can never make
+/// adbd allocate it. Like AOSP, any 32-bit length is accepted and packets with ids the daemon
+/// does not handle are skipped.
+#[derive(Default)]
+pub(crate) struct ShellV2Input {
+    hdr: [u8; adb_proto::SHELL_HEADER_SIZE],
+    hdr_len: usize,
+    /// Packet id and payload bytes still to consume (`None` while reading a header).
+    cur: Option<(u8, u32)>,
+    winsize: Vec<u8>,
+}
+
+impl ShellV2Input {
+    /// Consume bytes from `input` and return the next event, or `None` once `input` is used up.
+    pub(crate) fn next<'a>(&mut self, input: &mut &'a [u8]) -> Option<ShellV2In<'a>> {
+        const STDIN: u8 = ShellPacketId::Stdin as u8;
+        const CLOSE_STDIN: u8 = ShellPacketId::CloseStdin as u8;
+        const WINSIZE: u8 = ShellPacketId::WindowSizeChange as u8;
+        loop {
+            let Some((id, left)) = self.cur else {
+                let need = adb_proto::SHELL_HEADER_SIZE - self.hdr_len;
+                let n = need.min(input.len());
+                if n == 0 {
+                    return None;
+                }
+                self.hdr[self.hdr_len..self.hdr_len + n].copy_from_slice(&input[..n]);
+                self.hdr_len += n;
+                *input = &input[n..];
+                if self.hdr_len < adb_proto::SHELL_HEADER_SIZE {
+                    return None;
+                }
+                self.hdr_len = 0;
+                let id = self.hdr[0];
+                let len = u32::from_le_bytes(self.hdr[1..5].try_into().unwrap());
+                self.winsize.clear();
+                self.cur = (len > 0).then_some((id, len));
+                match id {
+                    CLOSE_STDIN => return Some(ShellV2In::CloseStdin),
+                    WINSIZE if len == 0 => return Some(ShellV2In::WindowSize(Vec::new())),
+                    _ => continue,
+                }
+            };
+            let n = (left as usize).min(input.len());
+            if n == 0 {
+                return None;
+            }
+            let data = &input[..n];
+            *input = &input[n..];
+            let left = left - n as u32;
+            self.cur = (left > 0).then_some((id, left));
+            match id {
+                STDIN => return Some(ShellV2In::Stdin(data)),
+                WINSIZE => {
+                    let room = WINSIZE_MAX.saturating_sub(self.winsize.len());
+                    self.winsize.extend_from_slice(&data[..data.len().min(room)]);
+                    if left == 0 {
+                        return Some(ShellV2In::WindowSize(std::mem::take(&mut self.winsize)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// L4: shell_v2 stdin is streamed incrementally; a 4 GiB declared length never allocates
+    /// and payload split at arbitrary points is delivered in order.
+    #[test]
+    fn shell_v2_input_streams_payload_without_buffering() {
+        use super::{ShellV2In, ShellV2Input};
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&adb_proto::encode_shell_header(adb_proto::ShellPacketId::Stdin, 5));
+        wire.extend_from_slice(b"hello");
+        wire.extend_from_slice(&adb_proto::encode_shell_header(
+            adb_proto::ShellPacketId::WindowSizeChange,
+            11,
+        ));
+        wire.extend_from_slice(b"24x80,0x0\0\0");
+        wire.push(0x42); // unknown id: skipped like AOSP
+        wire.extend_from_slice(&3u32.to_le_bytes());
+        wire.extend_from_slice(b"zzz");
+        wire.extend_from_slice(&adb_proto::encode_shell_header(adb_proto::ShellPacketId::CloseStdin, 0));
+        // Feed one byte at a time.
+        let mut dec = ShellV2Input::default();
+        let mut stdin = Vec::new();
+        let mut events = Vec::new();
+        for b in &wire {
+            let mut input: &[u8] = std::slice::from_ref(b);
+            while let Some(ev) = dec.next(&mut input) {
+                match ev {
+                    ShellV2In::Stdin(d) => stdin.extend_from_slice(d),
+                    other => events.push(format!("{other:?}")),
+                }
+            }
+        }
+        assert_eq!(stdin, b"hello");
+        assert_eq!(events.len(), 2);
+        assert!(events[0].starts_with("WindowSize"));
+        assert_eq!(events[1], "CloseStdin");
+
+        // Huge declared length: data is forwarded as it arrives, nothing is accumulated.
+        let mut dec = ShellV2Input::default();
+        let mut hdr = vec![0u8];
+        hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut input: &[u8] = &hdr;
+        assert_eq!(dec.next(&mut input), None);
+        let chunk = vec![7u8; 1 << 16];
+        for _ in 0..16 {
+            let mut input: &[u8] = &chunk;
+            assert_eq!(dec.next(&mut input), Some(ShellV2In::Stdin(&chunk[..])));
+            assert_eq!(dec.next(&mut input), None);
+        }
+        assert_eq!(dec.winsize.capacity(), 0);
+    }
+
     use super::*;
 
     fn words(h: &[u8; 56]) -> Vec<u32> {

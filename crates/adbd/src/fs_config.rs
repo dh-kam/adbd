@@ -406,7 +406,8 @@ pub fn set_file_capabilities(fd: std::os::fd::RawFd, caps: u64) -> io::Result<()
 }
 
 /// adbd `update_capabilities(path, caps)`: 0 removes a stale `security.capability` (result
-/// ignored), otherwise sets it; returns whether it succeeded.
+/// ignored), otherwise sets it; returns whether it succeeded. Never follows a symlink in the last
+/// component (`lsetxattr`/`lremovexattr`), so a raced symlink cannot redirect the change.
 pub fn update_capabilities(path: &std::path::Path, caps: u64) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -415,13 +416,23 @@ pub fn update_capabilities(path: &std::path::Path, caps: u64) -> bool {
     // SAFETY: valid C strings / buffer.
     unsafe {
         if caps == 0 {
-            libc::removexattr(c.as_ptr(), c"security.capability".as_ptr());
+            libc::lremovexattr(c.as_ptr(), c"security.capability".as_ptr());
             return true;
         }
         let v = vfs_cap_data(caps);
-        libc::setxattr(c.as_ptr(), c"security.capability".as_ptr(), v.as_ptr().cast(), v.len(), 0)
+        libc::lsetxattr(c.as_ptr(), c"security.capability".as_ptr(), v.as_ptr().cast(), v.len(), 0)
             != -1
     }
+}
+
+/// [`update_capabilities`] on an already-open descriptor.
+pub fn update_capabilities_fd(fd: std::os::fd::RawFd, caps: u64) -> bool {
+    if caps == 0 {
+        // SAFETY: valid fd and NUL-terminated name.
+        unsafe { libc::fremovexattr(fd, c"security.capability".as_ptr()) };
+        return true;
+    }
+    set_file_capabilities(fd, caps).is_ok()
 }
 
 #[cfg(test)]

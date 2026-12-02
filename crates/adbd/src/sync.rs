@@ -222,25 +222,49 @@ pub struct PushMeta {
 }
 
 /// Apply ownership, mode, capabilities and timestamps on the open descriptor (AOSP
-/// `handle_send_file`: `fchown`, `fchmod`, then `utime` with atime = mtime). No fsync (AOSP
+/// `handle_send_file` + `send_impl`: `fchown`, `selinux_android_restorecon`, `fchmod`,
+/// `update_capabilities`, then `lutimes` with atime = mtime). Used for files written through a
+/// temporary name AND for in-place writes (existing special files, `open_in_place` fallback),
+/// where `in_place_path` is the target so it is relabelled like upstream. No fsync (AOSP
 /// doesn't, and it makes pushing many small files very slow).
-fn finalize_regular_file(f: &std::fs::File, meta: &PushMeta, mtime: u32) -> std::io::Result<()> {
+#[allow(clippy::unnecessary_cast)] // mode_t is u16 on some targets
+fn finalize_pushed_file(
+    f: &std::fs::File,
+    meta: &PushMeta,
+    mtime: u32,
+    in_place_path: Option<&Path>,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
-        if meta.uid.is_some() || meta.gid.is_some() {
-            std::os::unix::fs::fchown(f, meta.uid, meta.gid)?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (meta.uid.is_some() || meta.gid.is_some())
+            && let Err(e) = std::os::unix::fs::fchown(f, meta.uid, meta.gid)
+        {
+            // AOSP: only fail when the parent directory does not have S_ISGID set.
+            let sgid_parent = in_place_path
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .and_then(|p| p.parent().and_then(|d| std::fs::symlink_metadata(d).ok()))
+                .is_some_and(|m| m.is_dir() && m.mode() & libc::S_ISGID as u32 != 0);
+            if !sgid_parent {
+                return Err(e);
+            }
+        }
+        if let Some(p) = in_place_path {
+            crate::restorecon::restorecon(p);
         }
         // Not supported by every filesystem: ignored like AOSP.
         let _ = f.set_permissions(std::fs::Permissions::from_mode(meta.mode & 0o7777));
-        if meta.capabilities != 0 {
-            crate::fs_config::set_file_capabilities(f.as_raw_fd(), meta.capabilities)?;
+        if (in_place_path.is_some() || meta.capabilities != 0)
+            && !crate::fs_config::update_capabilities_fd(f.as_raw_fd(), meta.capabilities)
+        {
+            return Err(std::io::Error::last_os_error());
         }
     }
-    // AOSP `lutimes(path, {timestamp, timestamp})` unconditionally (0 = the epoch).
+    // AOSP `lutimes(path, {timestamp, timestamp})` unconditionally (0 = the epoch); its result
+    // is ignored (e.g. pseudo filesystems).
     let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
-    f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))?;
+    let _ = f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t));
     Ok(())
 }
 
@@ -285,11 +309,20 @@ fn secure_mkdirs(dir: &Path) -> std::io::Result<()> {
         let p = Path::new(std::ffi::OsStr::from_bytes(&partial));
         match std::fs::DirBuilder::new().mode(mode).create(p) {
             Ok(()) => {
+                // Apply ownership / capabilities through an O_NOFOLLOW directory fd so a
+                // directory swapped for a symlink after mkdir cannot redirect them.
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::OpenOptionsExt;
+                let dirfd = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(p)?;
                 if uid.is_some() || gid.is_some() {
-                    std::os::unix::fs::chown(p, uid, gid)?;
+                    std::os::unix::fs::fchown(&dirfd, uid, gid)?;
                 }
+                // restorecon uses lsetxattr on the canonical path (no final-symlink follow).
                 crate::restorecon::restorecon(p);
-                if !crate::fs_config::update_capabilities(p, caps) {
+                if !crate::fs_config::update_capabilities_fd(dirfd.as_raw_fd(), caps) {
                     return Err(std::io::Error::last_os_error());
                 }
             }
@@ -564,7 +597,10 @@ pub async fn run_sync_service(stream: UnixStream) {
 
                 let is_symlink_send = (file_mode & S_IFMT) == S_IFLNK;
 
-                let safe_path = if target_raw.is_empty() {
+                // AOSP dry-run never touches the target (no lstat/open), it only consumes data.
+                let safe_path = if dry_run {
+                    None
+                } else if target_raw.is_empty() {
                     fail_msg = Some("couldn't create file: No such file or directory".into());
                     None
                 } else {
@@ -828,12 +864,13 @@ pub async fn run_sync_service(stream: UnixStream) {
                             }
                         }
                     } else if let Some(f) = file.take() {
-                        // All metadata is applied on the already-open fd (no path re-open race).
-                        // In-place writes into special files / pseudo filesystems keep their
-                        // existing metadata.
-                        if !direct_write
-                            && let Err(e) = blocking(|| finalize_regular_file(&f, &push_meta, done_mtime))
-                        {
+                        // All metadata is applied on the already-open fd (no path re-open race),
+                        // for in-place writes too (AOSP applies fchown/restorecon/fchmod/
+                        // update_capabilities/lutimes to whatever it opened).
+                        let in_place = if direct_write { safe_path.as_deref() } else { None };
+                        if let Err(e) = blocking(|| {
+                            finalize_pushed_file(&f, &push_meta, done_mtime, in_place)
+                        }) {
                             fail_msg = Some(format!("failed to finalize {target_path}: {}", errno_text(&e)));
                         }
                         drop(f);
@@ -852,7 +889,11 @@ pub async fn run_sync_service(stream: UnixStream) {
                 drop(created_tmp);
 
                 if let Some(msg) = fail_msg {
+                    // AOSP `do_send` failure makes `handle_sync_command` return false: the sync
+                    // session ends after the FAIL.
                     let _ = write_sync_fail(&mut stream, &msg).await;
+                    let _ = stream.flush().await;
+                    break;
                 } else if done_received {
                     let mut resp = [0u8; 8];
                     resp[0..4].copy_from_slice(&ID_OKAY);
@@ -1157,6 +1198,90 @@ mod tests {
         let mut msg = vec![0u8; n];
         client.read_exact(&mut msg).await.unwrap();
         assert_eq!(msg, b"open failed: No such file or directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_v1_req(target: &[u8], mode: &str, data: &[u8], mtime: u32) -> Vec<u8> {
+        let mut spec = target.to_vec();
+        spec.push(b',');
+        spec.extend_from_slice(mode.as_bytes());
+        let mut req = Vec::new();
+        req.extend_from_slice(&ID_SEND_V1);
+        req.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        req.extend_from_slice(&spec);
+        req.extend_from_slice(&ID_DATA);
+        req.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        req.extend_from_slice(data);
+        req.extend_from_slice(&ID_DONE);
+        req.extend_from_slice(&mtime.to_le_bytes());
+        req
+    }
+
+    /// L6: an in-place write into an existing special file (FIFO) still gets fchmod + lutimes
+    /// like AOSP. L8: dry-run SEND never opens the target (a directory target is OKAY), and a
+    /// SEND failure ends the sync session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_in_place_metadata_dry_run_and_fail_ends_session() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("radbd-sync-l6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // FIFO with a reader draining it.
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let fifo_r = fifo.clone();
+        let reader = std::thread::spawn(move || std::fs::read(fifo_r).unwrap());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(run_sync_service(server));
+        client
+            .write_all(&send_v1_req(fifo.as_os_str().as_bytes(), "0640", b"xyz", 12345))
+            .await
+            .unwrap();
+        let mut resp = [0u8; 8];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[0..4], &ID_OKAY);
+        assert_eq!(reader.join().unwrap(), b"xyz");
+        let meta = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()));
+        assert_eq!(meta.mode() & 0o777, 0o666, "fchmod applied to the in-place target");
+        assert_eq!(meta.mtime(), 12345, "lutimes applied to the in-place target");
+
+        // Dry-run SEND v2 to a directory: no open, OKAY.
+        let d = dir.as_os_str().as_bytes();
+        let mut req = Vec::new();
+        req.extend_from_slice(&ID_SEND_V2);
+        req.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        req.extend_from_slice(d);
+        req.extend_from_slice(
+            &SyncSendV2 { mode: 0o100644, flags: adb_proto::sync::SyncFlags(adb_proto::sync::SyncFlags::DRY_RUN) }
+                .encode(),
+        );
+        req.extend_from_slice(&ID_DATA);
+        req.extend_from_slice(&2u32.to_le_bytes());
+        req.extend_from_slice(b"hi");
+        req.extend_from_slice(&ID_DONE);
+        req.extend_from_slice(&0u32.to_le_bytes());
+        client.write_all(&req).await.unwrap();
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[0..4], &ID_OKAY, "dry-run must not open the target");
+
+        // Real SEND to a directory fails and ends the session.
+        client.write_all(&send_v1_req(d, "0644", b"x", 0)).await.unwrap();
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[0..4], &ID_FAIL);
+        let n = u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize;
+        let mut msg = vec![0u8; n];
+        client.read_exact(&mut msg).await.unwrap();
+        let mut rest = Vec::new();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("session must end after a SEND failure");
+        assert_eq!(r.unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

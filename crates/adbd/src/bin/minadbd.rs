@@ -17,7 +17,7 @@ use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use adb_proto::{A_VERSION_MIN, A_VERSION_SKIP_CHECKSUM, Command, MAX_PAYLOAD, Packet};
 use adb_transport::{PacketReader, PacketWriter, from_tcp_stream};
@@ -29,7 +29,7 @@ use adbd::usb_ffs::{Ep0EventReader, UsbFfsConfig, UsbFfsEventType, UsbFfsManager
 use bytes::Bytes;
 use clap::Parser;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -60,8 +60,10 @@ struct MinadbdCli {
     #[arg(long, default_value = "/sideload")]
     mount_point: PathBuf,
 
-    /// Fallback output file path when `/dev/fuse` mount is unavailable (unprivileged/test mode)
-    #[arg(long)]
+    /// Off-device test mode only: when `/dev/fuse` cannot be mounted, stream the package into
+    /// this file instead of failing with `kMinadbdFuseStartError` (6). Also allows running
+    /// without `--socket_fd`. Never used by recovery.
+    #[arg(long, alias = "fallback_output")]
     fallback_output: Option<PathBuf>,
 
     /// Optional TCP bind address for recovery sideload over TCP (e.g. `127.0.0.1:5555`)
@@ -84,18 +86,23 @@ const MINADBD_MESSAGE_SIZE: usize = 8;
 const SERVICES_EXIT_SUCCESS: &[u8] = b"DONEDONE";
 const SERVICES_EXIT_FAILURE: &[u8] = b"FAILFAIL";
 
-/// `MinadbdErrorCode::kMinadbdAdbVersionError` — host only knows legacy `sideload:`.
+/// AOSP `MinadbdErrorCode` (minadbd/include/minadbd/types.h).
+const EXIT_ARGUMENTS_PARSING_ERROR: i32 = 1;
+const EXIT_SOCKET_IO_ERROR: i32 = 2;
+const EXIT_MESSAGE_FORMAT_ERROR: i32 = 3;
+/// `kMinadbdAdbVersionError` — host only knows legacy `sideload:`.
 const EXIT_ADB_VERSION_ERROR: i32 = 4;
+const EXIT_HOST_COMMAND_ARGUMENT_ERROR: i32 = 5;
+const EXIT_FUSE_START_ERROR: i32 = 6;
 
 /// AOSP sideload parameter limits (prevents 32-bit truncation, 8-digit block-index overflow,
 /// and oversized Recovery ramdisk caches).
 const MIN_SIDELOAD_BLOCK_SIZE: u32 = 4096;
 const MAX_SIDELOAD_BLOCK_SIZE: u32 = 4 * 1024 * 1024; // 4 MiB
-const MAX_SIDELOAD_BLOCKS: u64 = 99_999_999; // fits 8-digit ASCII "%08u" block request
+/// AOSP `fuse_sideload.cpp` refuses files with more than `1 << 18` blocks (bounds the per-block
+/// SHA-256 table used to detect a host changing blocks after signature verification).
+const MAX_SIDELOAD_BLOCKS: u64 = adbd::fuse_sideload::MAX_FILE_BLOCKS;
 const MAX_FUSE_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB total cache budget
-
-/// Periodic rescue-mode `kNoOp` heartbeat interval (AOSP recovery kills minadbd after 300 s idle).
-const RESCUE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,38 +165,75 @@ fn read_exact_fd(fd: RawFd, mut buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Why a `COMD`/`STAT` exchange with recovery failed, mapped to the AOSP exit code.
+#[derive(Debug)]
+enum IpcFailure {
+    /// Write/read error or EOF on `socket_fd` (`kMinadbdSocketIOError`).
+    SocketIo(io::Error),
+    /// Reply without the `STAT` prefix (`kMinadbdMessageFormatError`).
+    MessageFormat([u8; MINADBD_MESSAGE_SIZE]),
+}
+
+impl std::fmt::Display for IpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IpcFailure::SocketIo(e) => write!(f, "socket I/O error: {e}"),
+            IpcFailure::MessageFormat(m) => write!(f, "failed to parse status in {m:02x?}"),
+        }
+    }
+}
+
+impl IpcFailure {
+    fn exit_code(&self) -> i32 {
+        match self {
+            IpcFailure::SocketIo(_) => EXIT_SOCKET_IO_ERROR,
+            IpcFailure::MessageFormat(_) => EXIT_MESSAGE_FORMAT_ERROR,
+        }
+    }
+}
+
 /// Write `COMD`+`cmd` (u32 LE) to recovery and block until the 8-byte `STAT`+status reply.
-fn send_command(fd: RawFd, cmd: MinadbdCommand) -> io::Result<u32> {
+fn try_send_command(fd: RawFd, cmd: MinadbdCommand) -> Result<u32, IpcFailure> {
     let mut msg = [0u8; MINADBD_MESSAGE_SIZE];
     msg[..4].copy_from_slice(MINADBD_COMMAND_PREFIX);
     msg[4..].copy_from_slice(&(cmd as u32).to_le_bytes());
-    write_all_fd(fd, &msg)?;
+    write_all_fd(fd, &msg).map_err(IpcFailure::SocketIo)?;
 
     let mut reply = [0u8; MINADBD_MESSAGE_SIZE];
-    read_exact_fd(fd, &mut reply)?;
+    read_exact_fd(fd, &mut reply).map_err(IpcFailure::SocketIo)?;
     if &reply[..4] != MINADBD_STATUS_PREFIX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("malformed recovery status message {reply:02x?}"),
-        ));
+        return Err(IpcFailure::MessageFormat(reply));
     }
     let status = u32::from_le_bytes(reply[4..].try_into().unwrap());
     debug!(?cmd, status, "recovery answered minadbd command");
     Ok(status)
 }
 
+/// Like AOSP `WriteCommandToFd` + `WaitForCommandStatus`: a broken recovery socket or a malformed
+/// status message is fatal and terminates minadbd with `kMinadbdSocketIOError` (2) /
+/// `kMinadbdMessageFormatError` (3), so recovery notices instead of the two sides desyncing.
+fn send_command(fd: RawFd, cmd: MinadbdCommand) -> io::Result<u32> {
+    match try_send_command(fd, cmd) {
+        Ok(status) => Ok(status),
+        Err(f) => {
+            error!(?cmd, "recovery IPC failed: {f}; exiting");
+            std::process::exit(f.exit_code());
+        }
+    }
+}
+
 /// Serialized IPC channel to `recovery` over `--socket_fd`, ensuring at most one `COMD`/`STAT`
-/// exchange is ever in flight at a time (including `Install` and rescue `NoOp` heartbeats).
+/// exchange is ever in flight at a time.
 #[derive(Debug)]
 struct RecoveryIpc {
     fd: RawFd,
     lock: Arc<tokio::sync::Mutex<()>>,
-    last_cmd: std::sync::Mutex<Instant>,
 }
 
-/// In-flight recovery `COMD` holding the `socket_fd` mutex until its `STAT` reply arrives.
+/// In-flight recovery `COMD`. The `socket_fd` mutex guard lives in the OS thread doing the
+/// exchange, so it is held until the `STAT` reply arrives even if the waiting session is aborted
+/// (e.g. replaced by a new USB `CNXN`) — a later command can never interleave with it.
 struct PendingRecoveryCommand {
-    _guard: OwnedMutexGuard<()>,
     rx: oneshot::Receiver<io::Result<u32>>,
 }
 
@@ -207,61 +251,24 @@ impl RecoveryIpc {
         Some(Arc::new(Self {
             fd,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            last_cmd: std::sync::Mutex::new(Instant::now()),
         }))
-    }
-
-    fn touch(&self) {
-        if let Ok(mut t) = self.last_cmd.lock() {
-            *t = Instant::now();
-        }
     }
 
     /// Acquire exclusive access to `socket_fd` and spawn a dedicated OS thread for `COMD`/`STAT`.
     async fn start_command(&self, cmd: MinadbdCommand) -> PendingRecoveryCommand {
         let guard = self.lock.clone().lock_owned().await;
-        self.touch();
         let fd = self.fd;
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(send_command(fd, cmd));
+            let res = send_command(fd, cmd);
+            drop(guard);
+            let _ = tx.send(res);
         });
-        PendingRecoveryCommand { _guard: guard, rx }
+        PendingRecoveryCommand { rx }
     }
 
     async fn run_command(&self, cmd: MinadbdCommand) -> io::Result<u32> {
-        let res = self.start_command(cmd).await.wait().await;
-        self.touch();
-        res
-    }
-
-    /// Send `MinadbdCommand::NoOp` if no command is currently active and we have been idle for
-    /// at least `min_idle` (prevents `recovery` from killing `minadbd` after 300 s).
-    async fn send_idle_noop_if_needed(&self, min_idle: Duration) -> io::Result<()> {
-        let Ok(guard) = self.lock.clone().try_lock_owned() else {
-            // Another command (e.g. Install / WipeData) is actively running on socket_fd.
-            return Ok(());
-        };
-        let elapsed = self
-            .last_cmd
-            .lock()
-            .map(|t| t.elapsed())
-            .unwrap_or(min_idle);
-        if elapsed < min_idle {
-            return Ok(());
-        }
-        self.touch();
-        let fd = self.fd;
-        let (tx, rx) = oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(send_command(fd, MinadbdCommand::NoOp));
-        });
-        let res = rx
-            .await
-            .unwrap_or_else(|_| Err(io::Error::other("recovery noop thread vanished")));
-        self.touch();
-        drop(guard);
-        res.map(|_| ())
+        self.start_command(cmd).await.wait().await
     }
 }
 
@@ -555,27 +562,33 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
     if s.cfg.rescue {
         if let Some(prop) = dest.strip_prefix("rescue-getprop:") {
             s.okay(local_id, peer_id).await?;
-            // AOSP `RescueGetpropHostService`: ping recovery with `kNoOp` so its 300 s rescue
-            // timeout resets on active rescue queries.
+            let value = rescue_getprop(prop).await;
+            s.write_data(local_id, peer_id, value.as_bytes()).await?;
+            // AOSP `RescueGetpropHostService`: after writing the reply, ping recovery with
+            // `kNoOp` (the only heartbeat) so its 300 s rescue idle timeout resets.
             if let Some(Err(e)) = run_command(s.cfg.ipc.as_ref(), MinadbdCommand::NoOp).await {
                 warn!("rescue-getprop NoOp heartbeat failed: {e}");
             }
-            let value = rescue_getprop(prop).await;
-            s.write_data(local_id, peer_id, value.as_bytes()).await?;
             s.close(local_id, peer_id).await?;
             return Ok(Next::Continue);
         }
         if let Some(args) = dest.strip_prefix("rescue-install:") {
-            if let Err(e) = sideload_service(s, local_id, peer_id, args, true).await {
-                warn!("rescue-install failed (continuing rescue session): {e}");
-            }
-            return Ok(Next::Continue);
+            return match sideload_service(s, local_id, peer_id, args, true).await {
+                Ok(next) => Ok(next),
+                Err(e) => {
+                    warn!("rescue-install failed (continuing rescue session): {e}");
+                    Ok(Next::Continue)
+                }
+            };
         }
         if let Some(args) = dest.strip_prefix("rescue-wipe:") {
-            if let Err(e) = rescue_wipe(s, local_id, peer_id, args).await {
-                warn!("rescue-wipe failed (continuing rescue session): {e}");
-            }
-            return Ok(Next::Continue);
+            return match rescue_wipe(s, local_id, peer_id, args).await {
+                Ok(next) => Ok(next),
+                Err(e) => {
+                    warn!("rescue-wipe failed (continuing rescue session): {e}");
+                    Ok(Next::Continue)
+                }
+            };
         }
         s.close(0, peer_id).await?;
         return Ok(Next::Continue);
@@ -587,17 +600,22 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
         return Ok(Next::Exit(EXIT_ADB_VERSION_ERROR));
     }
     if let Some(args) = dest.strip_prefix("sideload-host:") {
-        sideload_service(s, local_id, peer_id, args, false).await?;
-        // AOSP recovery tears minadbd down after a sideload; end the session.
-        return Ok(Next::Exit(0));
+        // AOSP `SideloadHostService` always exits after serving one install.
+        return match sideload_service(s, local_id, peer_id, args, false).await? {
+            Next::Exit(code) => Ok(Next::Exit(code)),
+            Next::Continue => Ok(Next::Exit(0)),
+        };
     }
 
     s.close(0, peer_id).await?;
     Ok(Next::Continue)
 }
 
-/// AOSP `RescueGetpropHostService` allow-list.
+const RESCUE_BATTERY_LEVEL_PROP: &str = "rescue.battery_level";
+
+/// AOSP `RescueGetpropHostService` allow-list (a sorted `std::set`, so dump order matches).
 const RESCUE_GETPROP_ALLOWED: &[&str] = &[
+    RESCUE_BATTERY_LEVEL_PROP,
     "ro.build.date.utc",
     "ro.build.fingerprint",
     "ro.build.flavor",
@@ -609,20 +627,53 @@ const RESCUE_GETPROP_ALLOWED: &[&str] = &[
     "ro.product.vendor.device",
 ];
 
+/// AOSP `GetBatteryInfo().capacity` as reported by the health HAL; recovery's default health
+/// implementation reads the kernel power_supply class. Like AOSP, an unknown capacity is
+/// reported as a fake 100.
+fn battery_capacity() -> i32 {
+    battery_capacity_from(std::path::Path::new("/sys/class/power_supply")).unwrap_or(100)
+}
+
+fn battery_capacity_from(dir: &std::path::Path) -> Option<i32> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries.into_iter().find_map(|e| {
+        let p = e.path();
+        let ty = std::fs::read_to_string(p.join("type")).ok()?;
+        if ty.trim() != "Battery" {
+            return None;
+        }
+        std::fs::read_to_string(p.join("capacity"))
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    })
+}
+
+async fn query_rescue_prop(key: &str) -> String {
+    if key == RESCUE_BATTERY_LEVEL_PROP {
+        return tokio::task::spawn_blocking(battery_capacity)
+            .await
+            .unwrap_or(100)
+            .to_string();
+    }
+    adbd::android_os::get_android_property(key)
+        .await
+        .unwrap_or_default()
+}
+
 async fn rescue_getprop(prop: &str) -> String {
     let mut result = String::new();
     if prop.is_empty() {
         for key in RESCUE_GETPROP_ALLOWED {
-            if let Some(v) = adbd::android_os::get_android_property(key).await
-                && !v.is_empty()
-            {
+            let v = query_rescue_prop(key).await;
+            if !v.is_empty() {
                 result.push_str(&format!("[{key}]: [{v}]\n"));
             }
         }
     } else if RESCUE_GETPROP_ALLOWED.contains(&prop) {
-        result = adbd::android_os::get_android_property(prop)
-            .await
-            .unwrap_or_default();
+        result = query_rescue_prop(prop).await;
         result.push('\n');
     }
     if result.is_empty() {
@@ -631,20 +682,32 @@ async fn rescue_getprop(prop: &str) -> String {
     result
 }
 
+/// Upper bound on the `rescue-wipe` reply padding (AOSP has none; adb sends 8). Keeps a hostile
+/// host from making minadbd allocate gigabytes.
+const MAX_WIPE_MESSAGE_SIZE: usize = 64 * 1024;
+
+/// Parse `userdata:<message-size>` like AOSP `WipeDeviceService` (both fields required).
+fn parse_wipe_args(args: &str) -> Option<usize> {
+    let (target, size) = args.split_once(':')?;
+    if target != "userdata" || size.contains(':') {
+        return None;
+    }
+    // android::base::ParseUint: decimal digits only (no sign).
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    size.parse::<usize>()
+        .ok()
+        .filter(|n| *n >= SERVICES_EXIT_SUCCESS.len() && *n <= MAX_WIPE_MESSAGE_SIZE)
+}
+
 /// `rescue-wipe:userdata:<message-size>` (AOSP `WipeDeviceService`).
-async fn rescue_wipe(s: &mut Session, local_id: u32, peer_id: u32, args: &str) -> io::Result<()> {
-    let mut parts = args.split(':');
-    let target = parts.next().unwrap_or_default();
-    let message_size = match parts.next() {
-        Some(n) => n.parse::<usize>().ok(),
-        None => Some(SERVICES_EXIT_SUCCESS.len()),
-    };
-    let Some(message_size) = message_size
-        .filter(|n| *n >= SERVICES_EXIT_SUCCESS.len() && *n <= 4096)
-        .filter(|_| target == "userdata" && parts.next().is_none())
-    else {
-        warn!(args, "invalid rescue-wipe arguments");
-        return s.close(0, peer_id).await;
+async fn rescue_wipe(s: &mut Session, local_id: u32, peer_id: u32, args: &str) -> io::Result<Next> {
+    let Some(message_size) = parse_wipe_args(args) else {
+        // AOSP: exit(kMinadbdHostCommandArgumentError).
+        error!(args, "Failed to parse wipe device command arguments");
+        let _ = s.close(0, peer_id).await;
+        return Ok(Next::Exit(EXIT_HOST_COMMAND_ARGUMENT_ERROR));
     };
     s.okay(local_id, peer_id).await?;
     let ok = matches!(
@@ -658,42 +721,34 @@ async fn rescue_wipe(s: &mut Session, local_id: u32, peer_id: u32, args: &str) -
     };
     response.resize(message_size, 0);
     s.write_data(local_id, peer_id, &response).await?;
-    s.close(local_id, peer_id).await
+    s.close(local_id, peer_id).await?;
+    Ok(Next::Continue)
 }
 
-fn parse_sideload_args(args: &str) -> io::Result<(u64, u32)> {
-    let mut parts = args.split(':');
-    let file_size: u64 = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file_size"))?;
-    let block_size: u32 = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid block_size"))?;
-    if parts.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unexpected trailing sideload arguments",
-        ));
+/// Parse `<file_size>:<block_size>`. Errors carry the AOSP exit code: malformed arguments are
+/// `kMinadbdHostCommandArgumentError` (5, `RunAdbFuseSideload`), out-of-range block size / block
+/// count are rejected by `run_fuse_sideload` → `kMinadbdFuseStartError` (6).
+fn parse_sideload_args(args: &str) -> Result<(u64, u32), (i32, &'static str)> {
+    let bad = |m| (EXIT_HOST_COMMAND_ARGUMENT_ERROR, m);
+    let pieces: Vec<&str> = args.split(':').collect();
+    if pieces.len() != 2 {
+        return Err(bad("expected <file_size>:<block_size>"));
     }
-    if file_size == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file_size must be > 0",
-        ));
-    }
+    let file_size: u64 = pieces[0]
+        .parse()
+        .ok()
+        .filter(|v| *v > 0 && *v <= i64::MAX as u64)
+        .ok_or(bad("invalid file_size"))?;
+    let block_size: u32 = pieces[1]
+        .parse()
+        .ok()
+        .filter(|v| *v > 0 && *v <= i32::MAX as u32)
+        .ok_or(bad("invalid block_size"))?;
     if !(MIN_SIDELOAD_BLOCK_SIZE..=MAX_SIDELOAD_BLOCK_SIZE).contains(&block_size) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "block_size must be in 4096..=4194304",
-        ));
+        return Err((EXIT_FUSE_START_ERROR, "block_size must be in 4096..=4194304"));
     }
     if file_size.div_ceil(block_size as u64) > MAX_SIDELOAD_BLOCKS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "sideload block count exceeds 8-digit protocol limit",
-        ));
+        return Err((EXIT_FUSE_START_ERROR, "file has too many blocks (> 1 << 18)"));
     }
     Ok((file_size, block_size))
 }
@@ -713,40 +768,52 @@ fn expected_block_len(file_size: u64, block_size: u32, block_idx: u32) -> Option
 }
 
 /// `sideload-host:` / `rescue-install:` — `<file_size>:<block_size>`.
+///
+/// Returns `Next::Exit(code)` where AOSP `exit()`s (bad arguments, FUSE start failure).
 async fn sideload_service(
     s: &mut Session,
     local_id: u32,
     peer_id: u32,
     args: &str,
     rescue: bool,
-) -> io::Result<()> {
+) -> io::Result<Next> {
     let (file_size, block_size) = match parse_sideload_args(args) {
         Ok(v) => v,
-        Err(e) => {
-            warn!(args, "invalid sideload/rescue-install arguments: {e}");
+        Err((code, why)) => {
+            error!(args, "bad sideload-host arguments: {why}");
             let _ = s.close(0, peer_id).await;
-            return if rescue { Ok(()) } else { Err(e) };
+            return Ok(Next::Exit(code));
         }
     };
-    s.okay(local_id, peer_id).await?;
-    info!(file_size, block_size, "minadbd sideload stream accepted");
+    info!(file_size, block_size, "sideload-host file size / block size");
 
     let mount_point = s.cfg.mount_point.clone();
     let res = match mount_dev_fuse_readonly_with_max_read(&mount_point, block_size) {
         Ok(fuse_fd) => {
+            s.okay(local_id, peer_id).await?;
             info!(
                 ?mount_point,
                 "mounted pure-Rust /dev/fuse sideload filesystem"
             );
             serve_fuse_sideload(s, local_id, peer_id, fuse_fd, file_size, block_size).await
         }
-        Err(e) => {
-            warn!(
-                ?mount_point,
-                "cannot mount /dev/fuse ({e}); using sequential file streaming fallback"
-            );
-            serve_fallback_sideload(s, local_id, peer_id, file_size, block_size).await
-        }
+        Err(e) => match s.cfg.fallback_output.clone() {
+            Some(out_path) => {
+                s.okay(local_id, peer_id).await?;
+                warn!(
+                    ?mount_point,
+                    "cannot mount /dev/fuse ({e}); test mode: streaming into {out_path:?}"
+                );
+                serve_fallback_sideload(s, local_id, peer_id, &out_path, file_size, block_size)
+                    .await
+            }
+            None => {
+                // AOSP `RunAdbFuseSideload`: "Failed to start fuse" -> kMinadbdFuseStartError.
+                error!(?mount_point, "Failed to start fuse: {e}");
+                let _ = s.close(0, peer_id).await;
+                return Ok(Next::Exit(EXIT_FUSE_START_ERROR));
+            }
+        },
     };
 
     let install_ok = match res {
@@ -755,7 +822,7 @@ async fn sideload_service(
             warn!("rescue-install transfer aborted: {e}");
             let _ = s.write_data(local_id, peer_id, SERVICES_EXIT_FAILURE).await;
             let _ = s.close(local_id, peer_id).await;
-            return Ok(());
+            return Ok(Next::Continue);
         }
         Err(e) => return Err(e),
     };
@@ -768,7 +835,7 @@ async fn sideload_service(
     };
     let _ = s.write_data(local_id, peer_id, msg).await;
     let _ = s.close(local_id, peer_id).await;
-    Ok(())
+    Ok(Next::Continue)
 }
 
 /// Unmount (detach) and wait a bounded time for the FUSE thread to finish.
@@ -814,6 +881,26 @@ async fn serve_fuse_sideload(
     let fuse_server = FuseSideloadServer::new(provider, fuse_cache_blocks(block_size));
     let mp = mount_point.clone();
     let fuse_thread = std::thread::spawn(move || run_fuse_loop(fuse_fd, fuse_server, &mp));
+    // If this future is dropped (session aborted by a new CNXN) the FUSE filesystem must not
+    // outlive it: fail further block reads and lazily unmount so the FUSE thread exits.
+    struct FuseAbortGuard {
+        mount_point: PathBuf,
+        aborted: Arc<AtomicBool>,
+        armed: bool,
+    }
+    impl Drop for FuseAbortGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.aborted.store(true, Ordering::Release);
+                detach_unmount(&self.mount_point);
+            }
+        }
+    }
+    let mut abort_guard = FuseAbortGuard {
+        mount_point: mount_point.clone(),
+        aborted: aborted.clone(),
+        armed: true,
+    };
 
     // Ask recovery to install from the FUSE package (skipped without a recovery socket: then we
     // serve until the FUSE filesystem exits on its own, e.g. via `/sideload/exit`).
@@ -857,9 +944,6 @@ async fn serve_fuse_sideload(
             } => {
                 // STAT received; release the RecoveryIpc mutex guard now.
                 pending_install = None;
-                if let Some(ipc) = s.cfg.ipc.as_ref() {
-                    ipc.touch();
-                }
                 match st {
                     Ok(Ok(status)) => {
                         install_ok = status == STATUS_SUCCESS;
@@ -904,12 +988,10 @@ async fn serve_fuse_sideload(
             Ok(status) => debug!(status, "recovery answered aborted install with STAT"),
             Err(e) => warn!("recovery install IPC failed during abort cleanup: {e}"),
         }
-        if let Some(ipc) = s.cfg.ipc.as_ref() {
-            ipc.touch();
-        }
     }
 
     teardown_fuse(&mount_point, fuse_thread).await;
+    abort_guard.armed = false;
 
     if let Some(e) = failure {
         error!("sideload transport failure: {e}");
@@ -918,18 +1000,17 @@ async fn serve_fuse_sideload(
     Ok(install_ok)
 }
 
-/// Unprivileged fallback: stream the whole package into a file, then ask recovery to install.
+/// Off-device test mode (`--fallback_output` only): stream the whole package into the given
+/// file, then ask recovery (if any) to install.
 async fn serve_fallback_sideload(
     s: &mut Session,
     local_id: u32,
     peer_id: u32,
+    out_path: &std::path::Path,
     file_size: u64,
     block_size: u32,
 ) -> io::Result<bool> {
-    let out_path = s.cfg.fallback_output.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("minadbd_package_{}.zip", std::process::id()))
-    });
-    let mut out_file = std::fs::File::create(&out_path)?;
+    let mut out_file = std::fs::File::create(out_path)?;
     let num_blocks = file_size.div_ceil(block_size as u64);
     for blk in 0..num_blocks {
         let data =
@@ -1037,6 +1118,25 @@ async fn main() {
     if cli.sideload_auto_reboot {
         debug!("--sideload_auto_reboot accepted (handled by recovery)");
     }
+    // AOSP minadbd `main`: `--socket_fd` is mandatory (exit 1 when missing/unparsable) and must
+    // be an open descriptor (exit 2 otherwise). Only the off-device test mode
+    // (`--fallback_output`) may run without a recovery socket.
+    match cli.socket_fd {
+        Some(fd) => {
+            // SAFETY: F_GETFD only queries descriptor flags.
+            if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD, 0) } == -1 {
+                error!("Failed to get minadbd socket (fd {fd})");
+                std::process::exit(EXIT_SOCKET_IO_ERROR);
+            }
+        }
+        None if cli.fallback_output.is_some() => {
+            warn!("no --socket_fd: off-device test mode, recovery commands are not sent");
+        }
+        None => {
+            error!("minadbd requires --socket_fd");
+            std::process::exit(EXIT_ARGUMENTS_PARSING_ERROR);
+        }
+    }
     let ipc = RecoveryIpc::new(cli.socket_fd);
     let cfg = Arc::new(Config {
         mount_point: cli.mount_point.clone(),
@@ -1044,30 +1144,6 @@ async fn main() {
         ipc: ipc.clone(),
         rescue: cli.rescue,
     });
-
-    // In rescue mode, periodically send `MinadbdCommand::NoOp` while idle so recovery does not
-    // kill minadbd after its 300 s inactivity timeout.
-    if cfg.rescue
-        && let Some(keepalive_ipc) = ipc
-    {
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + RESCUE_KEEPALIVE_INTERVAL,
-                RESCUE_KEEPALIVE_INTERVAL,
-            );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                if let Err(e) = keepalive_ipc
-                    .send_idle_noop_if_needed(Duration::from_secs(55))
-                    .await
-                {
-                    debug!("rescue NoOp keepalive stopped: {e}");
-                    break;
-                }
-            }
-        });
-    }
 
     let finish = |res: io::Result<Next>| match res {
         Ok(Next::Continue) | Ok(Next::Exit(0)) => {}
@@ -1243,6 +1319,17 @@ mod tests {
         assert!(parse_sideload_args("65536:65536:extra").is_err());
         let too_many_blocks = (MAX_SIDELOAD_BLOCKS + 1) * 4096;
         assert!(parse_sideload_args(&format!("{too_many_blocks}:4096")).is_err());
+        assert_eq!(MAX_SIDELOAD_BLOCKS, 1 << 18, "AOSP fuse_sideload block limit");
+        assert!(parse_sideload_args(&format!("{}:4096", MAX_SIDELOAD_BLOCKS * 4096)).is_ok());
+
+        // AOSP exit codes: malformed -> kMinadbdHostCommandArgumentError (5); range violations
+        // rejected by run_fuse_sideload -> kMinadbdFuseStartError (6).
+        for bad in ["", "1", "x:4096", "1024:", "0:65536", "-1:4096", "65536:65536:extra", "1:0"] {
+            assert_eq!(parse_sideload_args(bad).unwrap_err().0, 5, "{bad:?}");
+        }
+        for bad in ["1024:4095", "65536:8388608", &format!("{too_many_blocks}:4096")] {
+            assert_eq!(parse_sideload_args(bad).unwrap_err().0, 6, "{bad:?}");
+        }
 
         // Cache byte budget <= 8 MiB for every legal block_size.
         for bs in [4096u32, 65536, 1024 * 1024, 4 * 1024 * 1024] {
@@ -1279,5 +1366,47 @@ mod tests {
         assert_eq!(ipc.run_command(MinadbdCommand::WipeData).await.unwrap(), 0);
         assert_eq!(peer.join().unwrap(), vec![9, 8]);
         drop(min);
+    }
+
+    #[test]
+    fn rescue_wipe_requires_both_fields() {
+        assert_eq!(parse_wipe_args("userdata:8"), Some(8));
+        assert_eq!(parse_wipe_args("userdata:16"), Some(16));
+        for bad in ["userdata", "", "userdata:", "userdata:7", "cache:8", "userdata:8:x", "userdata:+8", "userdata:-8"] {
+            assert_eq!(parse_wipe_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rescue_getprop_allow_list_has_battery_level() {
+        assert!(RESCUE_GETPROP_ALLOWED.contains(&"rescue.battery_level"));
+        let mut sorted = RESCUE_GETPROP_ALLOWED.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, RESCUE_GETPROP_ALLOWED, "std::set iteration order");
+
+        let dir = std::env::temp_dir().join(format!("minadbd_ps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ac")).unwrap();
+        std::fs::write(dir.join("ac/type"), "Mains\n").unwrap();
+        assert_eq!(battery_capacity_from(&dir), None);
+        std::fs::create_dir_all(dir.join("battery")).unwrap();
+        std::fs::write(dir.join("battery/type"), "Battery\n").unwrap();
+        std::fs::write(dir.join("battery/capacity"), "42\n").unwrap();
+        assert_eq!(battery_capacity_from(&dir), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_ipc_failures_map_to_aosp_exit_codes() {
+        use std::os::fd::AsRawFd;
+        // Bad STAT prefix -> kMinadbdMessageFormatError (3).
+        let (mut rec, min) = std::os::unix::net::UnixStream::pair().unwrap();
+        rec.write_all(b"XXXX\0\0\0\0").unwrap();
+        let err = try_send_command(min.as_raw_fd(), MinadbdCommand::NoOp).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        // EOF -> kMinadbdSocketIOError (2).
+        drop(rec);
+        let err = try_send_command(min.as_raw_fd(), MinadbdCommand::NoOp).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 }

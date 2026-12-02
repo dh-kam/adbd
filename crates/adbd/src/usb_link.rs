@@ -3,8 +3,10 @@
 //!
 //! Between FunctionFS ENABLE and DISABLE/UNBIND one link owns the bulk endpoints (one reader
 //! thread, one writer) and multiplexes ADB sessions over in-process packet channels:
-//! - every host `CNXN` starts a fresh session (AOSP `handle_new_connection`; the previous session's
-//!   channels are dropped, so it exits through its normal cleanup path — no task abort);
+//! - every host `CNXN` starts a fresh session (AOSP `handle_new_connection`). The previous session
+//!   is stopped first: its channels are dropped so it can exit through its normal cleanup path,
+//!   and if it has not finished within [`OLD_SESSION_GRACE`] it is aborted and awaited, so it
+//!   can never keep holding shared resources (recovery IPC, FUSE mount, ...) next to the new one;
 //! - packets before the first `CNXN` are ignored;
 //! - a session that ends on its own (auth rejected, key revoked, ...) leaves the link up, waiting
 //!   for the next `CNXN`, unless `keep_going` says the session result ends the link.
@@ -20,6 +22,18 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 const SESSION_QUEUE: usize = 256;
+
+/// How long a session replaced by a new `CNXN` may take to wind down before it is aborted.
+const OLD_SESSION_GRACE: Duration = Duration::from_millis(500);
+
+/// Stop a session replaced by a new `CNXN`: wait briefly for a natural exit (its channels are
+/// already dropped), then abort it and wait until it is really gone.
+async fn stop_old_session<T>(mut task: JoinHandle<T>) {
+    if tokio::time::timeout(OLD_SESSION_GRACE, &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
 
 /// Why a link stopped.
 #[derive(Debug)]
@@ -98,10 +112,19 @@ where
                     }
                 };
                 if pkt.header.command == Command::Cnxn {
-                    if sess_task.take().is_some() {
-                        info!("USB host sent a new CNXN; resetting the ADB session");
-                    }
+                    // Drop the old session's channels first so it sees EOF, then make sure it
+                    // has stopped before the new session starts.
+                    drop(sess_in.take());
+                    drop(sess_out.take());
                     pending_in = None;
+                    if let Some(old) = sess_task.take() {
+                        info!("USB host sent a new CNXN; resetting the ADB session");
+                        // Keep honouring `cancel` while the old session winds down.
+                        tokio::select! {
+                            _ = &mut cancel => return LinkEnd::Cancelled,
+                            _ = stop_old_session(old) => {}
+                        }
+                    }
 
                     let (to_session, in_rx) = mpsc::channel(SESSION_QUEUE);
                     let (out_tx, from_session) = mpsc::channel(SESSION_QUEUE);
@@ -381,6 +404,69 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_millis(500), link)
             .await
             .expect("cancel blocked behind stalled writer")
+            .unwrap();
+        assert!(matches!(end, LinkEnd::Cancelled));
+    }
+
+    /// Regression for L1: a new `CNXN` must stop the previous session (abort it if it does not
+    /// exit on its own) BEFORE the new session starts, so the old one cannot keep holding shared
+    /// resources such as minadbd's recovery IPC mutex or FUSE mount.
+    #[tokio::test]
+    async fn new_cnxn_stops_previous_session_before_starting_next() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Held(Arc<AtomicU32>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let (host_tx, link_in_rx) = mpsc::channel(16);
+        let (link_out_tx, _host_rx) = mpsc::channel(16);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let live = Arc::new(AtomicU32::new(0));
+        let max_live = Arc::new(AtomicU32::new(0));
+        let started = Arc::new(AtomicU32::new(0));
+
+        let (l, m, st) = (live.clone(), max_live.clone(), started.clone());
+        let link = tokio::spawn(run_usb_link(
+            PacketReader::Channel(link_in_rx),
+            PacketWriter::Channel(link_out_tx),
+            cancel_rx,
+            move |_r, _w| {
+                let (l, m, st) = (l.clone(), m.clone(), st.clone());
+                async move {
+                    let now = l.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(now, Ordering::SeqCst);
+                    st.fetch_add(1, Ordering::SeqCst);
+                    let _held = Held(l);
+                    // Ignores EOF on its channels: only an abort stops it.
+                    std::future::pending::<()>().await;
+                }
+            },
+            |_| true,
+        ));
+
+        host_tx.send(cnxn_pkt()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        host_tx.send(cnxn_pkt()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second session never started");
+        assert_eq!(live.load(Ordering::SeqCst), 1, "old session was not stopped");
+        assert_eq!(max_live.load(Ordering::SeqCst), 1, "sessions overlapped");
+
+        let _ = cancel_tx.send(());
+        let end = tokio::time::timeout(Duration::from_secs(2), link)
+            .await
+            .unwrap()
             .unwrap();
         assert!(matches!(end, LinkEnd::Cancelled));
     }

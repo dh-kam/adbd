@@ -22,9 +22,11 @@ use crate::stream::{
 };
 
 /// AOSP keeps issuing fresh tokens for as long as the host offers signatures (a host may hold
-/// multiple `ADB_VENDOR_KEYS`); bound attempts and signature byte length tightly so an
-/// unauthenticated peer cannot exhaust RAM via `failed_sigs`.
-const MAX_AUTH_ATTEMPTS: usize = 64;
+/// multiple `ADB_VENDOR_KEYS`), with no attempt limit. Only the most recent failed signatures are
+/// remembered for the proof-of-possession check, so an unauthenticated peer cannot exhaust RAM.
+const MAX_REMEMBERED_FAILED_SIGS: usize = 64;
+/// AOSP `handle_packet`: `if (t->failed_auth_attempts++ > 256) sleep_for(1s)`.
+const AUTH_FAILURES_BEFORE_THROTTLE: usize = 256;
 /// Maximum accepted `AUTH_SIGNATURE` payload length (RSA-4096 signature is 512 bytes).
 const MAX_AUTH_SIG_BYTES: usize = 1024;
 /// Maximum concurrent open ADB streams per transport connection.
@@ -1081,8 +1083,9 @@ async fn run_daemon_transport(
         writer.write_packet(&auth_req).await?;
         writer.flush().await?;
 
-        let mut failed_sigs: Vec<([u8; adb_proto::AUTH_TOKEN_SIZE], Bytes)> = Vec::new();
-        let mut attempts = 0usize;
+        let mut failed_sigs: std::collections::VecDeque<([u8; adb_proto::AUTH_TOKEN_SIZE], Bytes)> =
+            std::collections::VecDeque::new();
+        let mut failed_auth_attempts = 0usize;
         // Once the user has been prompted, AOSP waits indefinitely (the transport just stays
         // "unauthorized"); before that, a silent peer is dropped after the handshake timeout.
         let mut prompted = false;
@@ -1122,12 +1125,14 @@ async fn run_daemon_transport(
                         session_key = Some(k);
                         break;
                     }
-                    if failed_sigs.len() < MAX_AUTH_ATTEMPTS {
-                        failed_sigs.push((token, auth_resp.payload.clone()));
+                    if failed_sigs.len() >= MAX_REMEMBERED_FAILED_SIGS {
+                        failed_sigs.pop_front();
                     }
-                    attempts += 1;
-                    if attempts >= MAX_AUTH_ATTEMPTS {
-                        return Err("authentication failed: too many signature attempts".into());
+                    failed_sigs.push_back((token, auth_resp.payload.clone()));
+                    let before = failed_auth_attempts;
+                    failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                    if before > AUTH_FAILURES_BEFORE_THROTTLE {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     rand::thread_rng().fill_bytes(&mut token);
                     let challenge = Packet::auth(adb_proto::AUTH_TOKEN, token.to_vec(), false);
@@ -1520,21 +1525,38 @@ async fn run_daemon_transport(
                         .or_else(|| dest.strip_prefix("reboot"))
                         .unwrap_or("")
                         .to_string();
-                    let ctx2 = ctx.clone();
-                    tokio::spawn(async move {
-                        let dev_stream = accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
-                        let msg = ServiceHandler::handle_reboot(&target).await;
-                        let (mut r, w) = dev_stream.split();
-                        if !msg.is_empty() {
-                            let _ = w.send(Bytes::from(msg)).await;
-                        } else if crate::android_os::is_android() {
-                            // AOSP: "Don't return early. Give the reboot command time to take
-                            // effect to avoid messing up scripts which do
-                            // `adb reboot && adb wait-for-device`" — keep the stream open.
-                            while r.recv().await.is_some() {}
-                        }
-                        w.close().await;
-                    });
+                    // AOSP `reboot_device`: only non-debuggable recovery builds set
+                    // `sys.powerctl` directly; everything else runs `/system/bin/reboot <arg>`
+                    // as a raw subprocess.
+                    let recovery_powerctl =
+                        config.device_banner == "recovery" && !config.debuggable;
+                    let subprocess = if recovery_powerctl {
+                        None
+                    } else {
+                        crate::service::aosp_subprocess_command(
+                            "/system/bin/reboot",
+                            &format!("/system/bin/reboot {target}"),
+                        )
+                    };
+                    if let Some(cmd) = subprocess {
+                        spawn_raw_subprocess(&ctx, local_id, peer_id, peer_ack, cmd);
+                    } else {
+                        let ctx2 = ctx.clone();
+                        tokio::spawn(async move {
+                            let dev_stream = accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
+                            let msg = ServiceHandler::handle_reboot(&target).await;
+                            let (mut r, w) = dev_stream.split();
+                            if !msg.is_empty() {
+                                let _ = w.send(Bytes::from(msg)).await;
+                            } else if crate::android_os::is_android() {
+                                // AOSP: "Don't return early. Give the reboot command time to take
+                                // effect to avoid messing up scripts which do
+                                // `adb reboot && adb wait-for-device`" — keep the stream open.
+                                while r.recv().await.is_some() {}
+                            }
+                            w.close().await;
+                        });
+                    }
                 } else if dest == "remount" || dest == "remount:" || dest.starts_with("remount:") {
                     let flags = dest
                         .strip_prefix("remount:")
@@ -1666,10 +1688,16 @@ async fn run_daemon_transport(
                         ServiceHandler::handle_verity(true, root).await
                     });
                 } else if let Some(port_str) = dest.strip_prefix("tcpip:") {
-                    let port_owned = port_str.to_string();
-                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
-                        ServiceHandler::handle_tcpip_switch(Some(&port_owned)).await
-                    });
+                    // AOSP: `sscanf(name, "%d", &port) != 1` refuses the service (trailing
+                    // garbage such as `5555x` is accepted).
+                    match scanf_int(port_str) {
+                        Some(port) => {
+                            spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                                ServiceHandler::handle_tcpip_switch(Some(port)).await
+                            });
+                        }
+                        None => scheduler.push_control(Packet::clse(0, peer_id)),
+                    }
                 } else if dest == "usb" || dest == "usb:" {
                     spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
                         ServiceHandler::handle_tcpip_switch(None).await
@@ -2060,7 +2088,7 @@ pub fn aosp_listen_addrs(
 }
 
 /// `sscanf(s, "%d", &v) == 1` (leading whitespace, optional sign, digits; trailing ignored).
-fn scanf_int(s: &str) -> Option<i64> {
+pub(crate) fn scanf_int(s: &str) -> Option<i64> {
     let t = s.trim_start();
     let (neg, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),

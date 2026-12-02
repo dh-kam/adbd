@@ -12,9 +12,16 @@
 //!   (the last match wins), honours the optional file type and the stem optimisation, and the
 //!   regex is anchored as `^<regex>$` (PCRE2 `DOTALL`); `<<none>>` means "do not label".
 //! - restorecon: canonical path = realpath(dirname) + basename, `lstat`, look up, compare with
-//!   `security.selinux` and `lsetxattr` when different. App data directories (`/data/data/…`,
-//!   `/data/user*/…`, …) are labelled from `seapp_contexts` + `packages.list` by libselinux; that
-//!   is not reproduced here and such paths are left untouched.
+//!   `security.selinux` and `lsetxattr` when different.
+//! - App data directories (`/data/data/<pkg>/…`, `/data/user*/<n>/<pkg>/…`, …): libselinux
+//!   (`pkgdir_selabel_lookup`) computes the label from `seapp_contexts` + `packages.list`, and the
+//!   result depends only on the package and user — every path below a package directory gets the
+//!   same type and MLS categories as the package directory installd created. Instead of porting
+//!   the seapp_contexts engine we copy the package directory's current label. Limitation: if
+//!   installd left the package directory mislabelled we propagate that label, and the package
+//!   directory itself (or paths not below a package directory) is left untouched.
+//! - Specs whose regex uses PCRE2-only syntax the Rust engine cannot express are skipped (logged
+//!   once); literal `{` that PCRE accepts is translated.
 //! - Only when SELinux is enabled (`/sys/fs/selinux` mounted); failures are logged and ignored
 //!   (adbd ignores `selinux_android_restorecon`'s result: "Not all filesystems support setting
 //!   SELinux labels").
@@ -183,15 +190,11 @@ impl FileContexts {
             if !stem_ok || (mode != 0 && spec.mode != 0 && mode != spec.mode) {
                 continue;
             }
-            let re = spec.regex.get_or_init(|| {
-                regex::bytes::RegexBuilder::new(&format!("^{}$", spec.regex_str))
-                    .unicode(false)
-                    .dot_matches_new_line(true)
-                    .build()
-                    .ok()
-            });
+            let re = spec.regex.get_or_init(|| compile_spec_regex(&spec.regex_str));
             let Some(re) = re else {
-                return None; // invalid regex: libselinux fails the lookup
+                // PCRE2-only syntax the Rust engine cannot express: skip this spec (logged
+                // once when it was first compiled) instead of failing every lookup.
+                continue;
             };
             if re.is_match(key) {
                 if spec.context == "<<none>>" {
@@ -217,6 +220,106 @@ impl FileContexts {
             return None;
         }
         Some(Self::parse(texts.iter().map(String::as_str)))
+    }
+}
+
+/// PCRE2 treats a `{` that does not start a valid quantifier (`{n}`, `{n,}`, `{n,m}`, and since
+/// PCRE2 10.43 `{,m}`) as a literal; the Rust engine rejects it. Escape such braces (and the
+/// matching literal `}`), which is an exact translation.
+fn translate_pcre_braces(re: &str) -> String {
+    let b = re.as_bytes();
+    let mut out = String::with_capacity(re.len() + 4);
+    let mut i = 0;
+    let mut in_class = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            let end = (i + 2).min(b.len());
+            out.push_str(&re[i..end]);
+            i = end;
+            continue;
+        }
+        if in_class {
+            if c == b']' {
+                in_class = false;
+            }
+        } else if c == b'[' {
+            in_class = true;
+            out.push('[');
+            i += 1;
+            // A leading `^` and/or `]` are part of the class.
+            if b.get(i) == Some(&b'^') {
+                out.push('^');
+                i += 1;
+            }
+            if b.get(i) == Some(&b']') {
+                out.push(']');
+                i += 1;
+            }
+            continue;
+        } else if c == b'{' {
+            let close = b[i..].iter().position(|&x| x == b'}').map(|p| i + p);
+            let valid = close.is_some_and(|e| {
+                let body = &re[i + 1..e];
+                let (lo, hi) = match body.split_once(',') {
+                    Some((lo, hi)) => (lo.trim(), Some(hi.trim())),
+                    None => (body, None),
+                };
+                let num = |s: &str| !s.is_empty() && s.bytes().all(|d| d.is_ascii_digit());
+                match hi {
+                    None => num(lo),
+                    Some(hi) => (num(lo) && (hi.is_empty() || num(hi))) || (lo.is_empty() && num(hi)),
+                }
+            });
+            if valid {
+                let e = close.unwrap();
+                let body = &re[i + 1..e];
+                // `{,m}` -> `{0,m}` (PCRE2 10.43 semantics).
+                if body.starts_with(',') {
+                    out.push_str("{0");
+                    out.push_str(body);
+                    out.push('}');
+                } else {
+                    out.push_str(&re[i..=e]);
+                }
+                i = e + 1;
+                continue;
+            }
+            out.push_str("\\{");
+            i += 1;
+            continue;
+        } else if c == b'}' {
+            out.push_str("\\}");
+            i += 1;
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
+/// Compile a file_contexts regex anchored as `^...$` (PCRE2 `DOTALL`). Specs using PCRE-only
+/// constructs (look-around, back-references, possessive quantifiers, ...) yield `None` and are
+/// logged once; callers skip them.
+fn compile_spec_regex(re: &str) -> Option<regex::bytes::Regex> {
+    let build = |r: &str| {
+        regex::bytes::RegexBuilder::new(&format!("^{r}$"))
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
+    };
+    match build(re) {
+        Ok(r) => Some(r),
+        Err(first) => match build(&translate_pcre_braces(re)) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                tracing::warn!(
+                    "SELinux: skipping file_contexts spec {re:?} (unsupported regex: {first})"
+                );
+                None
+            }
+        },
     }
 }
 
@@ -273,6 +376,65 @@ fn fnmatch_pathname_leading_dir(pat: &[u8], s: &[u8]) -> bool {
         .all(|(p, c)| crate::fs_config::fnmatch_noescape(p, c))
 }
 
+/// Length of the package directory prefix (`/data/data/<pkg>`, `/data/user/<n>/<pkg>`, …) of an
+/// app data path, following libselinux `extract_pkgname_and_userid`.
+fn package_root_len(p: &[u8]) -> Option<usize> {
+    const UUID: &[u8] = b"????????-????-????-????-????????????";
+    // `U` = numeric user id, `X` = expand volume UUID, `P` = package name.
+    const LAYOUTS: &[&[&[u8]]] = &[
+        &[b"data", b"data", b"P"],
+        &[b"data", b"user", b"U", b"P"],
+        &[b"data", b"user_de", b"U", b"P"],
+        &[b"data", b"storage_area", b"U", b"P"],
+        &[b"mnt", b"expand", b"X", b"user", b"U", b"P"],
+        &[b"mnt", b"expand", b"X", b"user_de", b"U", b"P"],
+        &[b"data", b"misc_ce", b"U", b"sdksandbox", b"P"],
+        &[b"data", b"misc_de", b"U", b"sdksandbox", b"P"],
+        &[b"mnt", b"expand", b"X", b"misc_ce", b"U", b"sdksandbox", b"P"],
+        &[b"mnt", b"expand", b"X", b"misc_de", b"U", b"sdksandbox", b"P"],
+    ];
+    let rest = p.strip_prefix(b"/")?;
+    let comps: Vec<&[u8]> = rest.split(|&b| b == b'/').collect();
+    'layout: for layout in LAYOUTS {
+        if comps.len() < layout.len() {
+            continue;
+        }
+        let mut len = 0usize;
+        for (want, got) in layout.iter().zip(comps.iter()) {
+            let ok = match *want {
+                b"U" => !got.is_empty() && got.iter().all(u8::is_ascii_digit),
+                b"X" => crate::fs_config::fnmatch_noescape(UUID, got),
+                b"P" => !got.is_empty() && *got != b"." && *got != b"..",
+                lit => lit == *got,
+            };
+            if !ok {
+                continue 'layout;
+            }
+            len += 1 + got.len();
+        }
+        return Some(len);
+    }
+    None
+}
+
+/// App data label (see module docs): the package directory's label for paths strictly below it.
+fn app_data_label(canon: &[u8]) -> Option<String> {
+    label_below_root(canon, package_root_len(canon)?, XATTR_SELINUX)
+}
+
+fn label_below_root(canon: &[u8], root_len: usize, xattr: &std::ffi::CStr) -> Option<String> {
+    if canon.len() <= root_len + 1 {
+        return None; // the package directory itself: owned by installd
+    }
+    let root = CString::new(&canon[..root_len]).ok()?;
+    // SAFETY: valid C string and buffers.
+    let label = read_label(|b, n| unsafe { libc::lgetxattr(root.as_ptr(), xattr.as_ptr(), b, n) })?;
+    if label.is_empty() {
+        return None;
+    }
+    String::from_utf8(label).ok()
+}
+
 /// Canonical path like `selinux_android_restorecon_common`.
 fn canonical_path(path: &Path) -> io::Result<PathBuf> {
     let base = path.file_name();
@@ -317,10 +479,12 @@ pub fn label_for(path: &Path, mode: u32) -> Option<String> {
     let fc = handle()?;
     let canon = canonical_path(path).ok()?;
     let key = canon.as_os_str().as_bytes();
+    // restorecon_sb: no file_contexts match -> nothing to do, even for app data.
+    let ctx = fc.lookup(key, mode)?;
     if is_app_data_path(key) {
-        return None;
+        return app_data_label(key);
     }
-    fc.lookup(key, mode).map(str::to_string)
+    Some(ctx.to_string())
 }
 
 /// Label an open descriptor as if it were `path` (used for files written to a temporary name
@@ -434,5 +598,74 @@ mod tests {
         ));
         assert!(!is_app_data_path(b"/data/local/tmp/x"));
         assert!(!is_app_data_path(b"/data/misc_ce/0/other"));
+    }
+
+    #[test]
+    fn app_data_package_roots() {
+        let root = |p: &[u8]| package_root_len(p).map(|n| String::from_utf8_lossy(&p[..n]).into_owned());
+        assert_eq!(root(b"/data/data/com.x/files/a").as_deref(), Some("/data/data/com.x"));
+        assert_eq!(root(b"/data/data/com.x").as_deref(), Some("/data/data/com.x"));
+        assert_eq!(root(b"/data/user/10/com.x/f").as_deref(), Some("/data/user/10/com.x"));
+        assert_eq!(root(b"/data/user_de/0/com.x/f").as_deref(), Some("/data/user_de/0/com.x"));
+        assert_eq!(
+            root(b"/data/misc_ce/0/sdksandbox/com.x/s").as_deref(),
+            Some("/data/misc_ce/0/sdksandbox/com.x")
+        );
+        assert_eq!(
+            root(b"/mnt/expand/01234567-89ab-cdef-0123-456789abcdef/user/0/com.x/f").as_deref(),
+            Some("/mnt/expand/01234567-89ab-cdef-0123-456789abcdef/user/0/com.x")
+        );
+        assert_eq!(root(b"/data/user/abc/com.x/f"), None);
+        assert_eq!(root(b"/data/data/"), None);
+        assert_eq!(root(b"/data/local/tmp/x"), None);
+    }
+
+    /// M3: files below a package directory get the package directory's label (type + MLS
+    /// categories), the package directory itself is untouched.
+    #[test]
+    fn app_data_label_copies_package_dir_label() {
+        let base = std::env::temp_dir().join(format!("rc_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pkg/files")).unwrap();
+        let pkg_path = base.join("pkg");
+        let pkg = cstr(&pkg_path).unwrap();
+        // `security.selinux` needs SELinux/CAP_SYS_ADMIN; use a user xattr for the test.
+        let xattr = c"user.rc_test";
+        let label = b"u:object_r:app_data_file:s0:c10,c256,c512,c768\0";
+        // SAFETY: valid C strings and buffer.
+        let rc = unsafe {
+            libc::lsetxattr(pkg.as_ptr(), xattr.as_ptr(), label.as_ptr().cast(), label.len(), 0)
+        };
+        if rc != 0 {
+            eprintln!("user xattrs unsupported here ({}); skipping", io::Error::last_os_error());
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let root_len = pkg_path.as_os_str().len();
+        let file = base.join("pkg/files/new.txt");
+        assert_eq!(
+            label_below_root(file.as_os_str().as_bytes(), root_len, xattr).as_deref(),
+            Some("u:object_r:app_data_file:s0:c10,c256,c512,c768")
+        );
+        assert_eq!(label_below_root(pkg_path.as_os_str().as_bytes(), root_len, xattr), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// L5: a spec the Rust engine cannot compile is skipped instead of failing every lookup;
+    /// a PCRE literal `{` is translated.
+    #[test]
+    fn unsupported_regex_spec_is_skipped() {
+        let fc = FileContexts::parse([r#"
+/data(/.*)?              u:object_r:system_data_file:s0
+/data/(?!local).*        u:object_r:lookahead:s0
+/data/a\1b               u:object_r:backref:s0
+/data/x{y(/.*)?          u:object_r:brace:s0
+/data/q{,2}              u:object_r:bounded:s0
+"#]);
+        let reg = s_ifreg();
+        assert_eq!(fc.lookup(b"/data/foo", reg), Some("u:object_r:system_data_file:s0"));
+        assert_eq!(fc.lookup(b"/data/x{y/z", reg), Some("u:object_r:brace:s0"));
+        assert_eq!(fc.lookup(b"/data/qq", reg), Some("u:object_r:bounded:s0"));
+        assert_eq!(translate_pcre_braces(r"a{2}b{c}[{]"), r"a{2}b\{c\}[{]");
     }
 }
