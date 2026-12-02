@@ -65,9 +65,10 @@ if [ "$MODE" = net ]; then
   for i in $(seq 1 180); do grep -q "pairing service" /tmp/wifi.log && break; sleep 1; done
   radb pair 127.0.0.1:5701 123456
   NAME=pairing ok test -s /root/.android/adb_known_hosts.pb
-  for i in $(seq 1 90); do radb devices | grep -q ":5711" && break; sleep 1; done
+  # AOSP names mDNS-connected transports `<instance>._adb-tls-connect._tcp`.
+  for i in $(seq 1 90); do radb devices | grep -q "_adb-tls-connect._tcp" && break; sleep 1; done
   radb devices -l
-  NAME=mdns-autoconnect ok sh -c '[ "$(radb -s $(radb devices | grep -o "[0-9.]*:5711" | head -1) shell echo wifi)" = wifi ]'
+  NAME=mdns-autoconnect ok sh -c '[ "$(radb -s $(radb devices | grep -o "^[^ 	]*_adb-tls-connect._tcp" | head -1) shell echo wifi)" = wifi ]'
   grep -iE "mdns|pair|error|warn" /tmp/wifi.log | tail -8
   radb kill-server
   echo E2E-DONE; sync; poweroff -f
