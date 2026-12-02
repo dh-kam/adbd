@@ -1539,11 +1539,27 @@ impl DeviceManager {
         if kind == DeviceKind::Local {
             if let Some(console_port) = crate::emulator::emulator_console_port(&serial) {
                 let _ = self.connect_emulator_port(console_port + 1).await;
-            } else {
-                let _ = self.connect_tcp_device(&serial).await;
+            } else if let Err(e) = self.redial_by_name(&serial).await {
+                debug!(%serial, "reconnect failed: {e}");
             }
         }
         msg
+    }
+
+    /// Re-establish a kicked socket transport through the same kind of connect spec it was
+    /// created with: its name is that spec (`localfilesystem:<path>`, an mDNS
+    /// `<instance>.<service>` name, `vsock:<cid>:<port>`, or `host:port`).
+    async fn redial_by_name(&self, name: &str) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(path) = name.strip_prefix("localfilesystem:") {
+            return self.connect_local_filesystem(name, path).await.map(|_| ());
+        }
+        if !name.starts_with("vsock:")
+            && let Some(svc) = self.mdns.connect_service_info(name)
+        {
+            return self.connect_mdns_service(&svc).await.map(|_| ());
+        }
+        self.connect_tcp_device(name).await.map(|_| ())
     }
 
     /// AOSP `host:reconnect-offline`: kick every transport that is not online.

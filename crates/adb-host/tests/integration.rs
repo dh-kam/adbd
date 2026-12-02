@@ -1378,3 +1378,61 @@ async fn killforward_ignores_selected_transport_like_aosp() {
     let list = client.host_query("host:list-forward").await.unwrap();
     assert!(list.is_empty(), "{list}");
 }
+
+/// `host:reconnect` of a `localfilesystem:` transport must redial the same unix socket (it used
+/// to be treated as `host:port` and the transport just vanished).
+#[cfg(unix)]
+#[tokio::test]
+async fn reconnect_localfilesystem_transport_redials_same_spec() {
+    let _bench_lock = BENCHMARK_MUTEX.lock().await;
+    let dir = std::env::temp_dir().join(format!("radb-lfs-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("adbd.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let accepts = Arc::new(AtomicU32::new(0));
+    let acc = accepts.clone();
+    let fake = tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            acc.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut r, mut w) = adb_transport::unix::from_unix_stream(s);
+                if r.read_packet().await.is_err() {
+                    return;
+                }
+                let banner = "device::ro.product.name=mock;features=shell_v2\0";
+                let pkt = Packet::cnxn(A_VERSION_SKIP_CHECKSUM, MAX_PAYLOAD, banner.as_bytes().to_vec());
+                if w.write_packet(&pkt).await.is_err() || w.flush().await.is_err() {
+                    return;
+                }
+                while r.read_packet().await.is_ok() {}
+            });
+        }
+    });
+
+    let (server_port, _mgr, _srv) = start_test_host_server(HandshakeConfig::default()).await;
+    let client = HostClient::new("127.0.0.1", server_port);
+    let name = format!("localfilesystem:{}", path.display());
+    let r = client.host_query(&format!("host:connect:{name}")).await.unwrap();
+    assert_eq!(r, format!("connected to {name}"));
+
+    let mut s = client.connect(false).await.unwrap();
+    adb_proto::write_protocol_string(&mut s, &format!("host-serial:{name}:reconnect"))
+        .await
+        .unwrap();
+    let mut status = [0u8; 4];
+    s.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"OKAY");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let devs = client.host_query("host:devices").await.unwrap();
+        if accepts.load(Ordering::SeqCst) >= 2 && devs.contains(&format!("{name}\tdevice")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not redialed: accepts={accepts:?} devices={devs:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fake.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
