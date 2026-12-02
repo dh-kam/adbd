@@ -293,7 +293,21 @@ impl HostClient {
         let mut s = self.connect(true).await?;
         write_protocol_string(&mut s, request).await?;
         read_status(&mut s).await?;
-        Ok(read_protocol_string(&mut s).await?)
+        // Some replies report failure after the initial OKAY (`host:pair:` = OKAY + FAIL<msg>);
+        // `FAIL` can never be a valid hex length, so it is unambiguous here.
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).await?;
+        if &len == b"FAIL" {
+            let msg = read_protocol_string(&mut s).await?;
+            return Err(HostError::Proto(adb_proto::ProtoError::RemoteFail(msg)));
+        }
+        let n = std::str::from_utf8(&len)
+            .ok()
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .ok_or_else(|| HostError::Other("protocol fault (couldn't read status length)".into()))?;
+        let mut buf = vec![0u8; n];
+        s.read_exact(&mut buf).await?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     /// Open a streaming host service (e.g. `host:track-mdns-services`): returns the socket after
@@ -413,7 +427,9 @@ impl HostClient {
             let mut id = [0u8; 8];
             s.read_exact(&mut id).await?;
         }
-        write_protocol_string(&mut s, "host:killforward-all").await?;
+        // AOSP sends `host:killforward-all` on the switched socket; naming the transport
+        // explicitly gives the same result on servers that scope host requests by prefix.
+        write_protocol_string(&mut s, &format!("{}killforward-all", host_prefix(target))).await?;
         read_status(&mut s).await?;
         read_status(&mut s).await?;
         Ok(())

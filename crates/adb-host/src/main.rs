@@ -916,6 +916,9 @@ fn user_error_line(e: &adb_host::HostError) -> String {
     }
 }
 
+/// Parsed `getopt` options (`(letter, argument)`).
+type GetoptOpts = Vec<(char, Option<String>)>;
+
 /// Minimal POSIX `getopt` (`+` = stop at the first non-option, like AOSP's `"+e:ntTx"`).
 /// `permute` = GNU behaviour (options may follow operands), used by `adb sync`.
 /// Returns `(options, operands)`; errors carry getopt's message.
@@ -924,7 +927,7 @@ fn getopt(
     args: &[String],
     spec: &str,
     permute: bool,
-) -> Result<(Vec<(char, Option<String>)>, Vec<String>), String> {
+) -> Result<(GetoptOpts, Vec<String>), String> {
     let mut opts = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;
@@ -1048,6 +1051,20 @@ async fn connect_command(client: &HostClient, target: &TransportTarget, service:
     match s {
         Ok(s) => {
             let _ = adb_host::shell::read_and_dump(s, false).await;
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", error_text(&e));
+            1
+        }
+    }
+}
+
+/// AOSP `adb_query_command`: print the answer, or `error: <msg>` and exit status 1.
+async fn query_command(client: &HostClient, request: &str) -> i32 {
+    match client.host_query(request).await {
+        Ok(out) => {
+            println!("{out}");
             0
         }
         Err(e) => {
@@ -1526,19 +1543,11 @@ async fn run(
             Ok(0)
         }
         Commands::Connect { addr } => {
-            // AOSP `adb_query_command`: prints the server's answer and exits 0.
-            let out = client.host_query(&format!("host:connect:{addr}")).await?;
-            println!("{out}");
-            Ok(0)
+            Ok(query_command(&client, &format!("host:connect:{addr}")).await)
         }
         Commands::Disconnect { addr } => {
-            let req = match addr {
-                Some(a) => format!("host:disconnect:{a}"),
-                None => "host:disconnect:".to_string(),
-            };
-            let out = client.host_query(&req).await?;
-            println!("{out}");
-            Ok(if out.starts_with("error:") { 1 } else { 0 })
+            let req = format!("host:disconnect:{}", addr.unwrap_or_default());
+            Ok(query_command(&client, &req).await)
         }
         Commands::Forward {
             list,
@@ -1667,10 +1676,8 @@ async fn run(
                     line
                 }
             };
-            // AOSP `adb_query_command`: prints the server's answer; a FAIL is an error.
-            let out = client.host_query(&format!("host:pair:{code}:{addr}")).await?;
-            println!("{out}");
-            Ok(0)
+            // AOSP `adb_query_command`: a FAIL (sent after OKAY for pairing) exits 1.
+            Ok(query_command(&client, &format!("host:pair:{code}:{addr}")).await)
         }
         Commands::Mdns { action, format } => match (action.as_str(), format.as_deref()) {
             // AOSP `adb_query_command`: prints the answer followed by a newline.
@@ -2377,7 +2384,9 @@ mod tests {
     fn wait_for_requests_follow_aosp() {
         let any = TransportTarget::Any;
         assert_eq!(wait_for_request("wait-for-device", &any).unwrap(), "host:wait-for-any-device");
-        assert_eq!(wait_for_request("wait-for-any", &any).unwrap(), "host:wait-for-any-any");
+        // Like AOSP, a transport token in third position is never followed by an implied state.
+        assert_eq!(wait_for_request("wait-for-any", &any).unwrap(), "host:wait-for-any");
+        assert_eq!(wait_for_request("wait-for-device-any", &any).unwrap(), "host:wait-for-any-device-any");
         assert_eq!(
             wait_for_request("wait-for-usb-device-recovery", &any).unwrap(),
             "host:wait-for-usb-device-recovery"

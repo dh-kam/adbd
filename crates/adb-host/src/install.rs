@@ -1472,7 +1472,7 @@ pub async fn inc_server_main(argv: &[String]) -> std::result::Result<i32, CliExi
     }
     let (mut rd, mut wr) = stream.into_split();
     let sink_out = out.clone();
-    let sink: Box<dyn FnMut(&[u8]) + Send> = Box::new(move |b: &[u8]| {
+    let sink: crate::incremental::TextSink = Box::new(move |b: &[u8]| {
         if let Ok(mut f) = sink_out.lock() {
             let _ = f.write_all(b);
         }
@@ -1480,6 +1480,22 @@ pub async fn inc_server_main(argv: &[String]) -> std::result::Result<i32, CliExi
     let res =
         crate::incremental::serve_incremental_blocks_with_text_sink(&mut rd, &mut wr, Vec::new(), &files, true, Some(sink))
             .await;
+    // Like AOSP, keep copying device output (e.g. a `Success` that follows SERVING_COMPLETE)
+    // to the output fd until the connection closes.
+    if res.is_ok() {
+        let mut buf = [0u8; 4096];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut f) = out.lock() {
+                        let _ = f.write_all(&buf[..n]);
+                    }
+                }
+            }
+        }
+    }
+    drop(wr);
     drop(out);
     match res {
         Ok(_) => Ok(0),

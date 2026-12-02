@@ -492,6 +492,9 @@ where
         .await
 }
 
+/// Receiver of the device's non-request text (see [`serve_incremental_blocks_with_text_sink`]).
+pub type TextSink = Box<dyn FnMut(&[u8]) + Send>;
+
 /// Like [`serve_incremental_blocks_split_with_prefix`], additionally forwarding every chunk of
 /// non-request device text (the Package Manager's `Success` / `Failure [...]` output) to
 /// `text_sink` as soon as it arrives (AOSP `inc-server` writes it to its output fd).
@@ -501,7 +504,7 @@ pub async fn serve_incremental_blocks_with_text_sink<R, W>(
     initial_rx: Vec<u8>,
     files: &[IncrementalFile],
     enable_lz4: bool,
-    mut text_sink: Option<Box<dyn FnMut(&[u8]) + Send>>,
+    mut text_sink: Option<TextSink>,
 ) -> Result<IncrementalServeStats>
 where
     R: AsyncRead + Unpin,

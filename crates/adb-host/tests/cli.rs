@@ -31,6 +31,7 @@ fn run(port: u16, args: &[&str]) -> Output {
         .env_remove("ANDROID_ADB_SERVER_PORT")
         .env_remove("ANDROID_ADB_SERVER_ADDRESS")
         .env_remove("ADB_COMPRESSION")
+        .env_remove("ANDROID_PRODUCT_OUT")
         .env("ADB_MDNS", "0")
         .stdin(Stdio::null())
         .output()
@@ -132,10 +133,10 @@ fn local_usage_errors_match_aosp() {
         (&["push", "a"][..], "adb: push requires <source> and <destination> arguments\n"),
         (&["push", "-z", "1", "a", "b"][..], "adb: unexpected compression type 1\n"),
         (&["pull", "-n", "a"][..], "adb: unrecognized option '-n'\n"),
-        (&["sync", "foo"][..], "adb: product directory not specified; set $ANDROID_PRODUCT_OUT\n"),
+        (&["sync", "foo"][..], "adb: don't know how to sync foo partition\n"),
+        (&["sync"][..], "adb: product directory not specified; set $ANDROID_PRODUCT_OUT\n"),
         (&["bugreport", "a", "b"][..], "adb: usage: adb bugreport [[PATH] | [--stream]]\n"),
         (&["rescue", "wipe", "x"][..], "adb: invalid rescue wipe arguments\n"),
-        (&["wait-for"][..], "adb: couldn't parse 'wait-for' command: wait-for\n"),
     ] {
         let o = run(port, args);
         assert_eq!(o.status.code(), Some(1), "{args:?}");
@@ -301,4 +302,74 @@ fn device_commands_match_aosp() {
     assert_eq!(text(&o.stdout).lines().next(), Some("Performing Streamed Install"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Minimal fake adb server: answers `host:version` and replies to everything else with `reply`.
+fn fake_server(reply: &'static [u8]) -> u16 {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            let _ = s.read_exact(&mut req);
+            if req == b"host:version" {
+                let _ = s.write_all(b"OKAY00040029");
+            } else {
+                let _ = s.write_all(reply);
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn pair_failure_after_okay_exits_nonzero() {
+    let port = fake_server(b"OKAYFAIL0010pairing failed");
+    let o = run(port, &["pair", "127.0.0.1:1", "123456"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr), "error: pairing failed\n");
+    let port = fake_server(b"OKAY001cSuccessfully paired to x [guid=g]");
+    let o = run(port, &["pair", "127.0.0.1:1", "123456"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(text(&o.stdout), "Successfully paired to x [guid=g]\n");
+}
+
+#[test]
+fn mismatched_server_version_is_reported() {
+    use std::io::{Read, Write};
+    // A server answering an older version gets killed (host:kill) and restarted; here the
+    // restart cannot bind because the fake keeps the port, so startup fails like AOSP.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            let _ = s.read_exact(&mut req);
+            if req == b"host:version" {
+                let _ = s.write_all(b"OKAY00040020");
+            } else {
+                let _ = s.write_all(b"OKAY");
+            }
+        }
+    });
+    let o = run(port, &["devices"]);
+    let err = text(&o.stderr);
+    assert!(
+        err.starts_with("adb server version (32) doesn't match this client (41); killing...\n"),
+        "{err}"
+    );
+    assert_eq!(o.status.code(), Some(1));
 }

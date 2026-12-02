@@ -1133,6 +1133,10 @@ impl SyncClient {
         let mut skip = vec![false; files.len()];
         if check_timestamps {
             for (i, (_, rpath, meta)) in files.iter().enumerate() {
+                // Symlinks are always re-sent (radb behaviour kept for existing callers).
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 let rstat = self.stat_auto(rpath, false).await?;
                 if rstat.exists && rstat.size == meta.len() && rstat.mtime == mtime_of(meta) {
                     skip[i] = true;
@@ -1651,4 +1655,54 @@ fn mtime_of(meta: &std::fs::Metadata) -> i64 {
 fn io_msg(e: &std::io::Error) -> String {
     let t = e.to_string();
     t.split(" (os error").next().unwrap_or(&t).to_string()
+}
+
+#[cfg(test)]
+mod line_printer_tests {
+    use super::*;
+
+    #[test]
+    fn dumb_terminal_keeps_only_the_last_info_line() {
+        let mut lp = LinePrinter::with_terminal(false);
+        assert_eq!(lp.render_info("[ 10%] /sdcard/a", Some(80)), None);
+        assert_eq!(lp.render_info("a: 1 file pushed, 0 skipped.", Some(80)), None);
+        assert_eq!(lp.take_keep_info_line(), "a: 1 file pushed, 0 skipped.\n");
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn smart_terminal_overwrites_and_elides() {
+        let mut lp = LinePrinter::with_terminal(true);
+        assert_eq!(lp.render_info("[ 10%] x", Some(80)).unwrap(), "\r[ 10%] x\x1b[K");
+        assert_eq!(lp.render_info("0123456789", Some(9)).unwrap(), "\r012...789\x1b[K");
+        assert_eq!(lp.take_keep_info_line(), "\n");
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn quiet_drops_info_lines() {
+        let mut lp = LinePrinter::with_terminal(true);
+        lp.quiet = true;
+        assert_eq!(lp.render_info("x", Some(80)), None);
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn ledger_lines_match_aosp() {
+        let mut l = TransferLedger::default();
+        assert_eq!(l.summary_line("d/", TransferDirection::Push, 1.0), "d/: 0 files pushed, 0 skipped.");
+        l.files_transferred = 1;
+        l.bytes_transferred = 1024 * 1024;
+        assert_eq!(
+            l.summary_line("f", TransferDirection::Pull, 2.0),
+            "f: 1 file pulled, 0 skipped. 0.5 MB/s (1048576 bytes in 2.000s)"
+        );
+        l.bytes_expected = 4 * 1024 * 1024;
+        assert_eq!(l.progress_line("/sdcard/f", 10, 100), "[ 25%] /sdcard/f");
+        l.expect_multiple_files = true;
+        assert_eq!(l.progress_line("/sdcard/f", 10, 100), "[ 25%] /sdcard/f: 10%");
+        assert_eq!(l.progress_line("/proc/x", 10, 0), "[ 25%] /proc/x: 10/?");
+        l.bytes_expected = 0;
+        assert_eq!(l.progress_line("f", 1, 2), "[   ?] f: 50%");
+    }
 }
