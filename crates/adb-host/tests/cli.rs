@@ -643,3 +643,47 @@ fn pull_with_huge_device_sizes_does_not_overflow() {
     assert_eq!(std::fs::read(dir.join("d/f2")).unwrap(), b"ab");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn command_arity_errors_match_aosp() {
+    let port = fake_server(b"FAIL0004nope");
+    for (args, msg) in [
+        (&["keygen"][..], "keygen requires an argument"),
+        (&["keygen", "a", "b"][..], "keygen requires an argument"),
+        (&["pubkey"][..], "pubkey requires an argument"),
+        (&["connect"][..], "usage: adb connect HOST[:PORT]"),
+        (&["connect", "a", "b"][..], "usage: adb connect HOST[:PORT]"),
+        (&["disconnect", "a", "b"][..], "usage: adb disconnect [HOST[:PORT]]"),
+        (&["pair"][..], "usage: adb pair HOST[:PORT] [PAIRING CODE]"),
+        (&["pair", "a", "b", "c"][..], "usage: adb pair HOST[:PORT] [PAIRING CODE]"),
+        (&["mdns"][..], "mdns requires an argument"),
+        (&["devices", "-x"][..], "adb devices [-l]"),
+        (&["devices", "-l", "x"][..], "adb devices [-l]"),
+        (&["ls"][..], "ls requires an argument"),
+        (&["ls", "a", "b"][..], "ls requires an argument"),
+        (&["track-devices", "x"][..], "usage: adb track-devices [-l][--proto-text][--proto-binary]"),
+    ] {
+        let o = run(port, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(text(&o.stderr).ends_with(&format!("adb: {msg}\n")), "{args:?}: {}", text(&o.stderr));
+    }
+}
+
+#[test]
+fn server_log_is_not_opened_through_a_symlink() {
+    let dir = scratch_dir("log");
+    let target = dir.join("victim");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.join("adb.log");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let port = free_port();
+    let o = radb_cmd()
+        .args(["-P", &port.to_string(), "start-server", "extra-arg-ignored"])
+        .env("ANDROID_ADB_LOG_PATH", &link)
+        .output()
+        .unwrap();
+    let _server = Server(port);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(&target).unwrap(), b"", "log written through a symlink");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -771,6 +771,39 @@ async fn main() {
     std::process::exit(code);
 }
 
+/// AOSP `adb_commandline` argument-count handling for commands whose clap definition would
+/// otherwise reject or word the error differently: the exact AOSP usage errors (exit 1), and
+/// extra arguments silently ignored where AOSP ignores them.
+fn aosp_arity(rest: &mut Vec<String>) {
+    let argc = rest.len();
+    let arg = |i: usize| rest.get(i).map(String::as_str);
+    match rest[0].as_str() {
+        "devices" if !(argc < 2 || (argc == 2 && arg(1) == Some("-l"))) => {
+            usage_error("adb devices [-l]")
+        }
+        "connect" if argc != 2 => usage_error("usage: adb connect HOST[:PORT]"),
+        "disconnect" if argc > 2 => usage_error("usage: adb disconnect [HOST[:PORT]]"),
+        "pair" if !(2..=3).contains(&argc) => {
+            usage_error("usage: adb pair HOST[:PORT] [PAIRING CODE]")
+        }
+        "ls" if argc != 2 => usage_error("ls requires an argument"),
+        "keygen" if argc != 2 => usage_error("keygen requires an argument"),
+        "pubkey" if argc != 2 => usage_error("pubkey requires an argument"),
+        "mdns" if argc < 2 => usage_error("mdns requires an argument"),
+        "track-devices"
+            if argc >= 2 && !matches!(arg(1), Some("-l" | "--proto-text" | "--proto-binary")) =>
+        {
+            usage_error("usage: adb track-devices [-l][--proto-text][--proto-binary]")
+        }
+        // AOSP ignores anything after these commands.
+        "start-server" | "kill-server" | "jdwp" | "track-jdwp" | "get-state" | "get-serialno"
+        | "get-devpath" | "features" | "host-features" | "root" | "unroot"
+        | "transport-id" | "server-status" | "attach" | "detach" => rest.truncate(1),
+        "track-devices" | "devices" => rest.truncate(2),
+        _ => {}
+    }
+}
+
 /// Everything after the global options (AOSP `adb_commandline` after the prologue).
 async fn dispatch(g: &Globals, client: &HostClient, target: &TransportTarget, mut rest: Vec<String>) -> i32 {
     // `wait-for-*` prefix, optionally followed by another command (`adb wait-for-device shell`).
@@ -810,6 +843,7 @@ async fn dispatch(g: &Globals, client: &HostClient, target: &TransportTarget, mu
         c if c.starts_with('-') => usage_error(&format!("unknown command {c}")),
         _ => {}
     }
+    aosp_arity(&mut rest);
     let cli = match Cli::try_parse_from(std::iter::once("radb".to_string()).chain(rest)) {
         Ok(c) => c,
         Err(e) => {
@@ -914,7 +948,8 @@ fn getopt(
         let mut j = 0;
         while j < chars.len() {
             let c = chars[j];
-            let Some(pos) = spec.find(c) else {
+            // ':' (argument marker) and '+' (mode prefix) are never option letters.
+            let Some(pos) = spec.find(c).filter(|_| c != ':' && c != '+') else {
                 return Err(format!("{prog}: invalid option -- '{c}'"));
             };
             if spec[pos + c.len_utf8()..].starts_with(':') {
@@ -2152,30 +2187,33 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             // (mode, size, mtime, name, uid, gid)
-            let entries: Vec<(u32, u64, u64, String, u32, u32)> = if v1 || !sync.supports_ls_v2 {
+            let entries: Vec<(u32, u64, u64, Vec<u8>, u32, u32)> = if v1 || !sync.supports_ls_v2 {
                 sync.list_v1(&remote)
                     .await?
                     .into_iter()
-                    .map(|e| (e.mode, e.size as u64, e.mtime as u64, e.name, 0, 0))
+                    .map(|e| (e.mode, e.size as u64, e.mtime as u64, e.raw_name, 0, 0))
                     .collect()
             } else {
                 sync.list_v2(&remote)
                     .await?
                     .into_iter()
-                    .map(|e| (e.mode, e.size, e.mtime as u64, e.name, e.uid, e.gid))
+                    .map(|e| (e.mode, e.size, e.mtime as u64, e.raw_name, e.uid, e.gid))
                     .collect()
             };
             sync.finish().await?;
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
             for (mode, size, mtime, name, uid, gid) in entries {
-                if long {
-                    println!(
-                        "{} {uid:>8} {gid:>8} {size:>10} {mtime:>10} {name}",
-                        format_mode(mode)
-                    );
+                // Names are printed as the raw bytes the device sent (like AOSP's `%s`).
+                let prefix = if long {
+                    format!("{} {uid:>8} {gid:>8} {size:>10} {mtime:>10} ", format_mode(mode))
                 } else {
                     // AOSP `do_sync_ls`: `%08x %08x %08x %s` (mode, size, mtime) for LIST and LIS2.
-                    println!("{}", ls_line(mode, size, mtime, &name));
-                }
+                    ls_line(mode, size, mtime, "")
+                };
+                let _ = out.write_all(prefix.as_bytes());
+                let _ = out.write_all(&name);
+                let _ = out.write_all(b"\n");
             }
             Ok(0)
         }
@@ -2312,15 +2350,28 @@ fn setup_daemon_logging() {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let path = adb_host::server::server_log_path();
+    // Hardening beyond AOSP: never follow a symlink planted at the (predictable, /tmp-based)
+    // log path, and refuse a file that belongs to someone else.
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
     else {
         eprintln!("cannot open {path}");
         return;
     };
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ours = file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.uid() == unsafe { libc::geteuid() });
+        if !ours {
+            eprintln!("cannot open {path}: not a regular file owned by the current user");
+            return;
+        }
+    }
     unsafe {
         libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO);
         libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
@@ -2490,6 +2541,14 @@ mod tests {
         assert_eq!(
             getopt("adb shell", &v(&["-y"]), "e:ntTx", false).unwrap_err(),
             "adb shell: invalid option -- 'y'"
+        );
+        assert_eq!(
+            getopt("adb shell", &v(&["-:"]), "e:ntTx", false).unwrap_err(),
+            "adb shell: invalid option -- ':'"
+        );
+        assert_eq!(
+            getopt("adb sync", &v(&["-:"]), "lnz:Zq", true).unwrap_err(),
+            "adb sync: invalid option -- ':'"
         );
     }
 
