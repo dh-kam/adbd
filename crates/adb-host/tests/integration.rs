@@ -1436,3 +1436,41 @@ async fn reconnect_localfilesystem_transport_redials_same_spec() {
     fake.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// STLS on a transport that cannot carry TLS (here `localfilesystem:`-style unix socket) must
+/// fail the handshake clearly instead of acknowledging it and hanging / claiming TLS.
+#[cfg(unix)]
+#[tokio::test]
+async fn stls_on_non_tcp_transport_fails_clearly() {
+    use adb_host::device::{DeviceKind, DeviceSession};
+    let (host_side, dev_side) = tokio::net::UnixStream::pair().unwrap();
+    let fake = tokio::spawn(async move {
+        let (mut r, mut w) = adb_transport::unix::from_unix_stream(dev_side);
+        let _ = r.read_packet().await;
+        w.write_packet(&Packet::stls(adb_proto::A_STLS_VERSION)).await.unwrap();
+        w.flush().await.unwrap();
+        // The host must not answer STLS; it just drops the link.
+        r.read_packet().await.is_err()
+    });
+    let (r, w) = adb_transport::unix::from_unix_stream(host_side);
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        DeviceSession::connect_or_pending(
+            "localfilesystem:/x".into(),
+            1,
+            DeviceKind::Local,
+            None,
+            r,
+            w,
+            HandshakeConfig {
+                keypair: Some(Arc::new(AdbKeyPair::generate().unwrap())),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("handshake must not hang");
+    let err = res.err().expect("STLS on a unix transport must fail").to_string();
+    assert!(err.contains("TLS is only supported on TCP"), "{err}");
+    assert!(tokio::time::timeout(Duration::from_secs(5), fake).await.unwrap().unwrap());
+}

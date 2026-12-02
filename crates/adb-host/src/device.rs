@@ -438,6 +438,12 @@ pub enum ConnectOutcome {
     PendingApproval(PendingAuthApproval),
 }
 
+/// STLS can only be honoured on a plain TCP link: TLS runs over the reunited `TcpStream`.
+/// (vsock / `localfilesystem:` transports are refused rather than silently left in plaintext.)
+fn supports_tls_upgrade(r: &PacketReader, w: &PacketWriter) -> bool {
+    matches!((r, w), (PacketReader::Tcp(_), PacketWriter::Tcp(_)))
+}
+
 /// Grace period after sending `AUTH_RSAPUBLICKEY` before surfacing `DeviceState::Unauthorized`
 /// while keeping the transport open in the background for live user approval.
 const UNAUTHORIZED_GRACE: Duration = Duration::from_secs(2);
@@ -543,6 +549,14 @@ impl DeviceSession {
                                 "device requested STLS upgrade while enable_tls=false".into(),
                             ));
                         }
+                        if !rw.as_ref().is_some_and(|(r, w)| supports_tls_upgrade(r, w)) {
+                            // Never acknowledge an upgrade we cannot perform (the device would
+                            // switch to TLS and the handshake would hang), and never report the
+                            // link as TLS-protected.
+                            return Err(HostError::Other(format!(
+                                "device {serial} requested STLS, but TLS is only supported on TCP transports"
+                            )));
+                        }
                         debug!(%serial, "received pre-CNXN STLS from device; upgrading to mTLS");
                         let (r, mut w) = rw.take().unwrap();
                         let stls_reply = Packet::stls(adb_proto::A_STLS_VERSION);
@@ -579,7 +593,7 @@ impl DeviceSession {
                                         .await?;
                                 (PacketReader::Tls(tls_r), PacketWriter::Tls(tls_w))
                             }
-                            (r, w) => (r, w),
+                            _ => unreachable!("checked by supports_tls_upgrade"),
                         };
                         upgraded_to_tls = true;
                         rw = Some((new_r, new_w));
@@ -725,7 +739,21 @@ impl DeviceSession {
         let delayed_ack = config.enable_delayed_ack && banner.supports_delayed_ack();
 
         // Optional post-CNXN STLS upgrade if device advertised `tls` feature and did not already upgrade.
-        if !upgraded_to_tls && kind == DeviceKind::Local && config.enable_tls && banner.supports_tls() {
+        let tls_capable = supports_tls_upgrade(&reader, &writer);
+        if !upgraded_to_tls
+            && kind == DeviceKind::Local
+            && config.enable_tls
+            && banner.supports_tls()
+            && !tls_capable
+        {
+            debug!(%serial, "device supports TLS, but this transport cannot be upgraded");
+        }
+        if !upgraded_to_tls
+            && kind == DeviceKind::Local
+            && config.enable_tls
+            && banner.supports_tls()
+            && tls_capable
+        {
             let stls_pkt = Packet::stls(adb_proto::A_STLS_VERSION);
             if let Err(e) = writer.write_packet(&stls_pkt).await {
                 if config.require_tls {
@@ -768,7 +796,7 @@ impl DeviceSession {
                                 debug!(%serial, "TLS connection established successfully");
                                 (PacketReader::Tls(tls_r), PacketWriter::Tls(tls_w))
                             }
-                            (r, w) => (r, w),
+                            _ => unreachable!("checked by supports_tls_upgrade"),
                         };
                         reader = new_r;
                         writer = new_w;
