@@ -32,6 +32,7 @@ subtle.workspace = true
 zeroize.workspace = true
 mdns-sd.workspace = true
 prost.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 
 [dev-dependencies]
 adb-host = { path = "../adb-host" }

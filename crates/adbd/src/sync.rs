@@ -9,7 +9,7 @@ use adb_proto::compress::{SyncCompression, SyncStreamDecoder, SyncStreamEncoder}
 use adb_proto::sync::{
     ID_DATA, ID_DONE, ID_FAIL, ID_LIST_V1, ID_LIST_V2, ID_LSTAT_V2, ID_OKAY, ID_QUIT,
     ID_RECV_V1, ID_RECV_V2, ID_SEND_V1, ID_SEND_V2, ID_STAT_V1, ID_STAT_V2, SYNC_DATA_MAX,
-    SyncDentV1, SyncDentV2, SyncRecvV2, SyncSendV2, SyncStatV1, SyncStatV2,
+    SyncRecvV2, SyncSendV2, SyncStatV1, SyncStatV2,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -61,6 +61,85 @@ pub fn sanitize_sync_path(raw: &str) -> Result<PathBuf, &'static str> {
     // AOSP does not restrict paths (the daemon's uid/SELinux domain is the security boundary);
     // `..` components are legitimate (`adb push f /data/local/tmp/sub/../f`).
     Ok(PathBuf::from(raw))
+}
+
+/// AOSP sync request path: raw bytes used as a C string (`name[path_length] = 0`), so anything
+/// after an embedded NUL is ignored; no UTF-8 requirement.
+pub fn sync_path(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let c = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    PathBuf::from(std::ffi::OsStr::from_bytes(c))
+}
+
+/// AOSP `do_send_v2` / `do_recv_v2` flag parsing (error texts included).
+pub fn parse_sync_v2_flags(flags: u32, allow_dry_run: bool) -> Result<(SyncCompression, bool), String> {
+    const BROTLI: u32 = 1;
+    const LZ4: u32 = 2;
+    const ZSTD: u32 = 4;
+    const DRY_RUN: u32 = 0x8000_0000;
+    let orig = flags as i32;
+    let mut rest = flags;
+    let mut compression: Option<SyncCompression> = None;
+    for (bit, c) in [(BROTLI, SyncCompression::Brotli), (LZ4, SyncCompression::Lz4), (ZSTD, SyncCompression::Zstd)] {
+        if rest & bit != 0 {
+            rest &= !bit;
+            if compression.is_some() {
+                return Err(format!("multiple compression flags received: {orig}"));
+            }
+            compression = Some(c);
+        }
+    }
+    let mut dry_run = false;
+    if allow_dry_run && rest & DRY_RUN != 0 {
+        rest &= !DRY_RUN;
+        dry_run = true;
+    }
+    if rest != 0 {
+        return Err(format!("unknown flags: {}", rest as i32));
+    }
+    Ok((compression.unwrap_or(SyncCompression::None), dry_run))
+}
+
+fn dent_v1_bytes(mode: u32, size: u32, mtime: u32, name: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20 + name.len());
+    b.extend_from_slice(&adb_proto::sync::ID_DENT_V1);
+    b.extend_from_slice(&mode.to_le_bytes());
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&mtime.to_le_bytes());
+    b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    b.extend_from_slice(name);
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dent_v2_bytes(
+    error: u32,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    times: (i64, i64, i64),
+    name: &[u8],
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(76 + name.len());
+    b.extend_from_slice(&adb_proto::sync::ID_DENT_V2);
+    b.extend_from_slice(&error.to_le_bytes());
+    b.extend_from_slice(&dev.to_le_bytes());
+    b.extend_from_slice(&ino.to_le_bytes());
+    b.extend_from_slice(&mode.to_le_bytes());
+    b.extend_from_slice(&nlink.to_le_bytes());
+    b.extend_from_slice(&uid.to_le_bytes());
+    b.extend_from_slice(&gid.to_le_bytes());
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&times.0.to_le_bytes());
+    b.extend_from_slice(&times.1.to_le_bytes());
+    b.extend_from_slice(&times.2.to_le_bytes());
+    b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    b.extend_from_slice(name);
+    b
 }
 
 /// Create a short, unique temporary file path in the same directory as `target` for atomic
@@ -159,10 +238,9 @@ fn finalize_regular_file(f: &std::fs::File, meta: &PushMeta, mtime: u32) -> std:
             crate::fs_config::set_file_capabilities(f.as_raw_fd(), meta.capabilities)?;
         }
     }
-    if mtime > 0 {
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
-        f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))?;
-    }
+    // AOSP `lutimes(path, {timestamp, timestamp})` unconditionally (0 = the epoch).
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
+    f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))?;
     Ok(())
 }
 
@@ -176,39 +254,48 @@ fn blocking<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// `secure_mkdirs`: create missing parents with mode 0775 (AOSP), applying Android
-/// `fs_config_dirs` ownership/mode on newly created directories under system partitions.
-fn mkdirs_0775(dir: &Path) -> std::io::Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.exists() {
-        missing.push(cur.to_path_buf());
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => break,
-        }
+/// AOSP `secure_mkdirs(dir)`: walk every component from `/`; each `mkdir(mode)` that succeeds is
+/// followed by `chown(uid, gid)` (fs_config, `-1` = unchanged), `selinux_android_restorecon`
+/// and `update_capabilities`. Default mode 0775 (umask 0 under init).
+fn secure_mkdirs(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    let bytes = dir.as_os_str().as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
-    for sub in missing.into_iter().rev() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            match std::fs::DirBuilder::new().mode(0o775).create(&sub) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-            if let Some(meta) = crate::fs_config::fs_config_dir_for(&sub.to_string_lossy()) {
-                if let (Some(uid), Some(gid)) = (meta.uid, meta.gid) {
-                    let _ = std::os::unix::fs::chown(&sub, Some(uid), Some(gid));
-                }
-                let _ = std::fs::set_permissions(
-                    &sub,
-                    std::fs::Permissions::from_mode(meta.mode & 0o7777),
-                );
-            }
+    let mut partial: Vec<u8> = Vec::new();
+    for comp in bytes.split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
         }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&sub)?;
+        if partial.last() != Some(&b'/') {
+            partial.push(b'/');
+        }
+        partial.extend_from_slice(comp);
+        let mut uid: Option<u32> = None;
+        let mut gid: Option<u32> = None;
+        let mut mode = 0o775;
+        let mut caps = 0u64;
+        if crate::fs_config::should_use_fs_config(&partial)
+            && let Some(c) = crate::fs_config::adbd_fs_config(&partial, true)
+        {
+            (uid, gid, mode, caps) = (Some(c.uid), Some(c.gid), c.mode, c.capabilities);
+        }
+        let p = Path::new(std::ffi::OsStr::from_bytes(&partial));
+        match std::fs::DirBuilder::new().mode(mode).create(p) {
+            Ok(()) => {
+                if uid.is_some() || gid.is_some() {
+                    std::os::unix::fs::chown(p, uid, gid)?;
+                }
+                crate::restorecon::restorecon(p);
+                if !crate::fs_config::update_capabilities(p, caps) {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -303,282 +390,125 @@ pub async fn run_sync_service(stream: UnixStream) {
                 if stream.read_exact(&mut path_bytes).await.is_err() {
                     break;
                 }
-                let stat_v1 = if let Ok(path_str) = std::str::from_utf8(&path_bytes)
-                    && let Ok(safe_path) = sanitize_sync_path(path_str)
-                {
-                    match tokio::fs::symlink_metadata(&safe_path).await {
-                        Ok(meta) => {
-                            #[cfg(unix)]
-                            use std::os::unix::fs::MetadataExt;
-                            #[cfg(unix)]
-                            let mode = meta.mode();
-                            #[cfg(not(unix))]
-                            let mode = 0o100644;
-
-                            let size = meta.len() as u32;
-                            let mtime = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as u32)
-                                .unwrap_or(0);
-
-                            SyncStatV1 { mode, size, mtime }
+                // AOSP `do_lstat_v1`: zeroed reply when lstat fails.
+                let path = sync_path(&path_bytes);
+                let stat_v1 = match tokio::fs::symlink_metadata(&path).await {
+                    Ok(meta) => {
+                        use std::os::unix::fs::MetadataExt;
+                        SyncStatV1 {
+                            mode: meta.mode(),
+                            size: meta.size() as u32,
+                            mtime: meta.mtime() as u32,
                         }
-                        Err(_) => SyncStatV1 {
-                            mode: 0,
-                            size: 0,
-                            mtime: 0,
-                        },
                     }
-                } else {
-                    SyncStatV1 {
-                        mode: 0,
-                        size: 0,
-                        mtime: 0,
-                    }
+                    Err(_) => SyncStatV1 { mode: 0, size: 0, mtime: 0 },
                 };
-
                 if stream.write_all(&stat_v1.encode()).await.is_err() {
                     break;
                 }
             }
 
-            // 2. STAT v2 (STA2) & LSTAT v2 (LST2)
             ID_STAT_V2 | ID_LSTAT_V2 => {
                 let mut path_bytes = vec![0u8; arg];
                 if stream.read_exact(&mut path_bytes).await.is_err() {
                     break;
                 }
-                let safe_path_res = std::str::from_utf8(&path_bytes)
-                    .map_err(|_| libc::EINVAL as u32)
-                    .and_then(|s| sanitize_sync_path(s).map_err(|_| libc::EACCES as u32));
-                let stat_v2 = match safe_path_res {
-                    Ok(safe_path) => {
-                        let meta_res = if cmd == ID_STAT_V2 {
-                            tokio::fs::metadata(&safe_path).await
-                        } else {
-                            tokio::fs::symlink_metadata(&safe_path).await
-                        };
-
-                        match meta_res {
-                            Ok(meta) => {
-                                #[cfg(unix)]
-                                use std::os::unix::fs::MetadataExt;
-                                #[cfg(unix)]
-                                {
-                                    SyncStatV2 {
-                                        id: cmd,
-                                        error: 0,
-                                        dev: meta.dev(),
-                                        ino: meta.ino(),
-                                        mode: meta.mode(),
-                                        nlink: meta.nlink() as u32,
-                                        uid: meta.uid(),
-                                        gid: meta.gid(),
-                                        size: meta.len(),
-                                        atime: meta.atime(),
-                                        mtime: meta.mtime(),
-                                        ctime: meta.ctime(),
-                                    }
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    let mtime = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    SyncStatV2 {
-                                        id: cmd,
-                                        error: 0,
-                                        dev: 0,
-                                        ino: 0,
-                                        mode: 0o100644,
-                                        nlink: 1,
-                                        uid: 0,
-                                        gid: 0,
-                                        size: meta.len(),
-                                        atime: mtime,
-                                        mtime,
-                                        ctime: mtime,
-                                    }
-                                }
-                            }
-                            Err(e) => SyncStatV2 {
-                                id: cmd,
-                                error: e.raw_os_error().unwrap_or(2) as u32,
-                                ..Default::default()
-                            },
+                let path = sync_path(&path_bytes);
+                let meta_res = if cmd == ID_STAT_V2 {
+                    tokio::fs::metadata(&path).await
+                } else {
+                    tokio::fs::symlink_metadata(&path).await
+                };
+                let stat_v2 = match meta_res {
+                    Ok(meta) => {
+                        use std::os::unix::fs::MetadataExt;
+                        SyncStatV2 {
+                            id: cmd,
+                            error: 0,
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                            mode: meta.mode(),
+                            nlink: meta.nlink() as u32,
+                            uid: meta.uid(),
+                            gid: meta.gid(),
+                            size: meta.size(),
+                            atime: meta.atime(),
+                            mtime: meta.mtime(),
+                            ctime: meta.ctime(),
                         }
                     }
-                    Err(errno) => SyncStatV2 {
+                    Err(e) => SyncStatV2 {
                         id: cmd,
-                        error: errno,
+                        error: e.raw_os_error().unwrap_or(libc::ENOENT) as u32,
                         ..Default::default()
                     },
                 };
-
                 if stream.write_all(&stat_v2.encode()).await.is_err() {
                     break;
                 }
             }
 
-            // 3. LIST v1 (streamed entry-by-entry; L-10)
-            ID_LIST_V1 => {
+            // AOSP `do_list<v2>`: every readdir entry (incl. `.`/`..`), names as raw bytes;
+            // v1 skips entries whose lstat fails, v2 reports the errno.
+            ID_LIST_V1 | ID_LIST_V2 => {
+                let v2 = cmd == ID_LIST_V2;
                 let mut path_bytes = vec![0u8; arg];
                 if stream.read_exact(&mut path_bytes).await.is_err() {
                     break;
                 }
                 let mut write_failed = false;
-
-                if let Ok(path_str) = std::str::from_utf8(&path_bytes)
-                    && let Ok(safe_path) = sanitize_sync_path(path_str)
-                    && let Ok(mut dir) = tokio::fs::read_dir(&safe_path).await
-                {
-                    let dot_entries = [
-                        (".".to_string(), safe_path.clone()),
-                        ("..".to_string(), safe_path.join("..")),
-                    ];
-                    let mut next_static = dot_entries.into_iter();
+                let path = sync_path(&path_bytes);
+                if let Ok(mut dir) = tokio::fs::read_dir(&path).await {
+                    use std::os::unix::ffi::OsStrExt;
+                    let mut dots = [b".".as_slice(), b"..".as_slice()].into_iter();
                     loop {
-                        let (name, path) = if let Some(pair) = next_static.next() {
-                            pair
-                        } else {
-                            match dir.next_entry().await {
-                                Ok(Some(entry)) => match entry.file_name().into_string() {
-                                    Ok(name) => (name, entry.path()),
-                                    Err(_) => continue,
-                                },
+                        let name: Vec<u8> = match dots.next() {
+                            Some(d) => d.to_vec(),
+                            None => match dir.next_entry().await {
+                                Ok(Some(entry)) => entry.file_name().as_bytes().to_vec(),
                                 _ => break,
-                            }
-                        };
-                        let (mode, size, mtime) = match tokio::fs::symlink_metadata(&path).await {
-                            Ok(meta) => {
-                                #[cfg(unix)]
-                                use std::os::unix::fs::MetadataExt;
-                                #[cfg(unix)]
-                                let mode = meta.mode();
-                                #[cfg(not(unix))]
-                                let mode = 0o100644;
-                                let size = meta.len() as u32;
-                                let mtime = meta
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs() as u32)
-                                    .unwrap_or(0);
-                                (mode, size, mtime)
-                            }
-                            Err(_) => (0, 0, 0),
-                        };
-
-                        let dent = SyncDentV1 {
-                            mode,
-                            size,
-                            mtime,
-                            name,
-                        };
-                        if stream.write_all(&dent.encode()).await.is_err() {
-                            write_failed = true;
-                            break;
-                        }
-                    }
-                }
-                if write_failed {
-                    break;
-                }
-
-                let mut done = [0u8; 20];
-                done[0..4].copy_from_slice(&ID_DONE);
-                if stream.write_all(&done).await.is_err() {
-                    break;
-                }
-            }
-
-            // 4. LIST v2 (LIS2 — streamed entry-by-entry; L-10)
-            ID_LIST_V2 => {
-                let mut path_bytes = vec![0u8; arg];
-                if stream.read_exact(&mut path_bytes).await.is_err() {
-                    break;
-                }
-                let mut write_failed = false;
-
-                if let Ok(path_str) = std::str::from_utf8(&path_bytes)
-                    && let Ok(safe_path) = sanitize_sync_path(path_str)
-                    && let Ok(mut dir) = tokio::fs::read_dir(&safe_path).await
-                {
-                    let dot_entries = [
-                        (".".to_string(), safe_path.clone()),
-                        ("..".to_string(), safe_path.join("..")),
-                    ];
-                    let mut next_static = dot_entries.into_iter();
-                    loop {
-                        let (name, path) = if let Some(pair) = next_static.next() {
-                            pair
-                        } else {
-                            match dir.next_entry().await {
-                                Ok(Some(entry)) => match entry.file_name().into_string() {
-                                    Ok(name) => (name, entry.path()),
-                                    Err(_) => continue,
-                                },
-                                _ => break,
-                            }
-                        };
-                        let dent = match tokio::fs::symlink_metadata(&path).await {
-                            Ok(meta) => {
-                                #[cfg(unix)]
-                                use std::os::unix::fs::MetadataExt;
-                                #[cfg(unix)]
-                                {
-                                    SyncDentV2 {
-                                        error: 0,
-                                        dev: meta.dev(),
-                                        ino: meta.ino(),
-                                        mode: meta.mode(),
-                                        nlink: meta.nlink() as u32,
-                                        uid: meta.uid(),
-                                        gid: meta.gid(),
-                                        size: meta.len(),
-                                        atime: meta.atime(),
-                                        mtime: meta.mtime(),
-                                        ctime: meta.ctime(),
-                                        name,
-                                    }
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    let mtime = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    SyncDentV2 {
-                                        error: 0,
-                                        dev: 0,
-                                        ino: 0,
-                                        mode: 0o100644,
-                                        nlink: 1,
-                                        uid: 0,
-                                        gid: 0,
-                                        size: meta.len(),
-                                        atime: mtime,
-                                        mtime,
-                                        ctime: mtime,
-                                        name,
-                                    }
-                                }
-                            }
-                            Err(e) => SyncDentV2 {
-                                error: e.raw_os_error().unwrap_or(2) as u32,
-                                name,
-                                ..Default::default()
                             },
                         };
-
-                        if stream.write_all(&dent.encode()).await.is_err() {
+                        // `StringPrintf("%s/%s", path, d_name)`.
+                        let mut full = path.as_os_str().as_bytes().to_vec();
+                        full.push(b'/');
+                        full.extend_from_slice(&name);
+                        let full = PathBuf::from(std::ffi::OsStr::from_bytes(&full));
+                        let st = tokio::fs::symlink_metadata(&full).await;
+                        let bytes = {
+                            use std::os::unix::fs::MetadataExt;
+                            match (st, v2) {
+                                (Ok(m), false) => {
+                                    dent_v1_bytes(m.mode(), m.size() as u32, m.mtime() as u32, &name)
+                                }
+                                (Err(_), false) => continue,
+                                (Ok(m), true) => dent_v2_bytes(
+                                    0,
+                                    m.dev(),
+                                    m.ino(),
+                                    m.mode(),
+                                    m.nlink() as u32,
+                                    m.uid(),
+                                    m.gid(),
+                                    m.size(),
+                                    (m.atime(), m.mtime(), m.ctime()),
+                                    &name,
+                                ),
+                                (Err(e), true) => dent_v2_bytes(
+                                    e.raw_os_error().unwrap_or(libc::ENOENT) as u32,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    (0, 0, 0),
+                                    &name,
+                                ),
+                            }
+                        };
+                        if stream.write_all(&bytes).await.is_err() {
                             write_failed = true;
                             break;
                         }
@@ -587,29 +517,22 @@ pub async fn run_sync_service(stream: UnixStream) {
                 if write_failed {
                     break;
                 }
-
-                let mut done = [0u8; 76];
+                let done: &[u8] = if v2 { &[0u8; 76] } else { &[0u8; 20] };
+                let mut done = done.to_vec();
                 done[0..4].copy_from_slice(&ID_DONE);
                 if stream.write_all(&done).await.is_err() {
                     break;
                 }
             }
 
-            // 5. SEND v1 & SEND v2 (SND2) — O(1)-RAM streaming decode + S_IFLNK + DRY_RUN
             ID_SEND_V1 | ID_SEND_V2 => {
                 let mut path_bytes = vec![0u8; arg];
                 if stream.read_exact(&mut path_bytes).await.is_err() {
                     break;
                 }
                 let mut fail_msg: Option<String> = None;
-                let path_str = match std::str::from_utf8(&path_bytes) {
-                    Ok(s) => s.to_string(),
-                    Err(_) => {
-                        fail_msg = Some("invalid UTF-8 path".into());
-                        String::new()
-                    }
-                };
-                let (target_path, file_mode, compression, dry_run) = if cmd == ID_SEND_V2 {
+                let raw_path = path_bytes.split(|&b| b == 0).next().unwrap_or(&[]).to_vec();
+                let (target_raw, file_mode, compression, dry_run) = if cmd == ID_SEND_V2 {
                     let mut setup_buf = [0u8; SyncSendV2::ENCODED_SIZE];
                     if stream.read_exact(&mut setup_buf).await.is_err() {
                         break;
@@ -617,41 +540,59 @@ pub async fn run_sync_service(stream: UnixStream) {
                     let Some(setup) = SyncSendV2::decode(&setup_buf) else {
                         break;
                     };
-                    let compression = match SyncCompression::try_from_flags(setup.flags) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            fail_msg = Some(format!("unsupported sync flags: {e}"));
-                            SyncCompression::None
+                    match parse_sync_v2_flags(setup.flags.0, true) {
+                        Ok((c, dry)) => (raw_path, setup.mode, c, dry),
+                        Err(msg) => {
+                            // AOSP fails before reading any data and ends the session.
+                            let _ = write_sync_fail(&mut stream, &msg).await;
+                            let _ = stream.flush().await;
+                            break;
                         }
-                    };
-                    (path_str, setup.mode, compression, setup.flags.is_dry_run())
+                    }
                 } else {
                     // AOSP: `<path>,<mode>` split at the LAST comma (paths may contain commas).
-                    let (p, m) = match path_str.rsplit_once(',') {
-                        Some((p, m)) => (p.to_string(), parse_c_ulong(m).unwrap_or(0o644)),
-                        None => (path_str, 0o644),
+                    let Some(comma) = raw_path.iter().rposition(|&b| b == b',') else {
+                        let _ = write_sync_fail(&mut stream, "missing , in ID_SEND_V1").await;
+                        let _ = stream.flush().await;
+                        break;
                     };
-                    (p, m, SyncCompression::None, false)
+                    let mode_str = String::from_utf8_lossy(&raw_path[comma + 1..]).into_owned();
+                    let mode = parse_c_ulong(&mode_str).unwrap_or(0);
+                    (raw_path[..comma].to_vec(), mode, SyncCompression::None, false)
                 };
+                let target_path = String::from_utf8_lossy(&target_raw).into_owned();
 
                 let is_symlink_send = (file_mode & S_IFMT) == S_IFLNK;
 
-                let safe_path = match sanitize_sync_path(&target_path) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        fail_msg.get_or_insert_with(|| format!("path rejected: {e}"));
-                        None
-                    }
+                let safe_path = if target_raw.is_empty() {
+                    fail_msg = Some("couldn't create file: No such file or directory".into());
+                    None
+                } else {
+                    Some(sync_path(&target_raw))
                 };
-                // AOSP `do_send`: build-time ownership/mode on system partitions, otherwise the
-                // requested mode with the user bits copied to group/other.
-                let push_meta = blocking(|| crate::fs_config::fs_config_for(&target_path, file_mode))
-                    .unwrap_or(PushMeta {
-                        uid: None,
-                        gid: None,
-                        mode: aosp_push_mode(file_mode),
-                        capabilities: 0,
-                    });
+                // AOSP `send_impl`: requested mode with the user bits copied to group/other, then
+                // (unless dry-run) libcutils fs_config when running as root.
+                let mut push_meta = PushMeta {
+                    uid: None,
+                    gid: None,
+                    mode: aosp_push_mode(file_mode),
+                    capabilities: 0,
+                };
+                if !dry_run
+                    && !is_symlink_send
+                    && crate::fs_config::should_use_fs_config(&target_raw)
+                    && let Some(c) = blocking(|| crate::fs_config::adbd_fs_config(&target_raw, false))
+                {
+                    push_meta = PushMeta {
+                        uid: Some(c.uid),
+                        gid: Some(c.gid),
+                        mode: c.mode,
+                        capabilities: c.capabilities,
+                    };
+                }
+                if !dry_run && !is_symlink_send {
+                    crate::seclog::bswrite(crate::seclog::SEC_TAG_ADB_SEND_FILE, &target_raw);
+                }
 
                 // What is at the destination decides how we write (AOSP replaces regular files and
                 // symlinks, but writes INTO existing special files such as FIFOs or devices).
@@ -679,9 +620,13 @@ pub async fn run_sync_service(stream: UnixStream) {
                     && let Some(parent) = p.parent()
                     && !parent.as_os_str().is_empty()
                     && !blocking(|| parent.exists())
-                    && let Err(e) = blocking(|| mkdirs_0775(parent))
+                    && let Err(e) = blocking(|| secure_mkdirs(parent))
                 {
-                    fail_msg = Some(format!("secure_mkdirs failed: {}", errno_text(&e)));
+                    fail_msg = Some(if is_symlink_send {
+                        format!("secure_mkdirs failed: {}", errno_text(&e))
+                    } else {
+                        format!("secure_mkdirs() failed: {}", errno_text(&e))
+                    });
                 }
 
                 let open_in_place = |p: &Path, truncate: bool| -> std::io::Result<std::fs::File> {
@@ -717,6 +662,19 @@ pub async fn run_sync_service(stream: UnixStream) {
                         match blocking(|| create_temp_file_nofollow(&tmp)) {
                             Ok(f) => {
                                 created_tmp = TempFileGuard::new(tmp);
+                                // AOSP `selinux_android_restorecon(path)`: label the new file
+                                // for its final path (it is renamed into place later).
+                                {
+                                    use std::os::fd::AsRawFd;
+                                    let fd = f.as_raw_fd();
+                                    blocking(|| {
+                                        crate::restorecon::restorecon_fd_as(
+                                            fd,
+                                            p,
+                                            libc::S_IFREG as u32,
+                                        )
+                                    });
+                                }
                                 file = Some(f);
                             }
                             Err(_) if existing_regular => match open_in_place(p, true) {
@@ -837,28 +795,30 @@ pub async fn run_sync_service(stream: UnixStream) {
                     if is_symlink_send {
                         #[cfg(unix)]
                         if let Some(ref dest) = safe_path {
-                            match std::str::from_utf8(&symlink_target_buf) {
-                                Err(_) => {
-                                    fail_msg = Some("invalid UTF-8 symlink target".into());
+                            use std::os::unix::ffi::OsStrExt;
+                            // AOSP uses the DATA payload as a C string.
+                            let target = symlink_target_buf
+                                .split(|&b| b == 0)
+                                .next()
+                                .unwrap_or(&[])
+                                .to_vec();
+                            match target.as_slice() {
+                                [] => {
+                                    fail_msg =
+                                        Some("symlink failed: No such file or directory".into());
                                 }
-                                Ok(target_str)
-                                    if target_str.is_empty() || target_str.contains('\0') =>
-                                {
-                                    fail_msg = Some("invalid symlink target".into());
-                                }
-                                Ok(target_str) => {
+                                target_bytes => {
+                                    let target_os = std::ffi::OsStr::from_bytes(target_bytes);
                                     let tmp_link = make_temp_path(dest);
                                     if let Err(e) =
-                                        tokio::fs::symlink(target_str, &tmp_link).await
+                                        tokio::fs::symlink(target_os, &tmp_link).await
                                     {
-                                        fail_msg = Some(format!("symlink creation failed: {e}"));
+                                        fail_msg =
+                                            Some(format!("symlink failed: {}", errno_text(&e)));
                                     } else {
-                                        if done_mtime > 0 {
-                                            let link_for_mtime = tmp_link.clone();
-                                            blocking(|| {
-                                                set_symlink_mtime(&link_for_mtime, done_mtime)
-                                            });
-                                        }
+                                        // AOSP `lutimes` unconditionally (0 = the epoch).
+                                        let link_for_mtime = tmp_link.clone();
+                                        blocking(|| set_symlink_mtime(&link_for_mtime, done_mtime));
                                         if let Err(e) = tokio::fs::rename(&tmp_link, dest).await {
                                             let _ = tokio::fs::remove_file(&tmp_link).await;
                                             fail_msg = Some(format!("symlink rename failed: {e}"));
@@ -919,26 +879,27 @@ pub async fn run_sync_service(stream: UnixStream) {
                     let Some(setup) = SyncRecvV2::decode(&setup_buf) else {
                         break;
                     };
-                    match SyncCompression::try_from_flags(setup.flags) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = write_sync_fail(
-                                &mut stream,
-                                &format!("unsupported sync flags: {e}"),
-                            )
-                            .await;
-                            continue;
+                    match parse_sync_v2_flags(setup.flags.0, false) {
+                        Ok((c, _)) => c,
+                        Err(msg) => {
+                            let _ = write_sync_fail(&mut stream, &msg).await;
+                            let _ = stream.flush().await;
+                            break;
                         }
                     }
                 } else {
                     SyncCompression::None
                 };
 
-                let Ok(path_str) = std::str::from_utf8(&path_bytes) else {
-                    let _ = write_sync_fail(&mut stream, "invalid UTF-8 path").await;
-                    continue;
-                };
-                let safe_recv_path = sanitize_sync_path(path_str);
+                let recv_path = sync_path(&path_bytes);
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    crate::seclog::bswrite(
+                        crate::seclog::SEC_TAG_ADB_RECV_FILE,
+                        recv_path.as_os_str().as_bytes(),
+                    );
+                }
+                let safe_recv_path: Result<PathBuf, &str> = Ok(recv_path);
                 let open_res = match safe_recv_path {
                     Ok(ref p) => {
                         // Open with O_NONBLOCK so pulling a FIFO never blocks a Tokio worker forever.
@@ -948,10 +909,10 @@ pub async fn run_sync_service(stream: UnixStream) {
                         opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
                         match opts.open(p).await {
                             Ok(f) => match f.metadata().await {
-                                Ok(m) if m.is_dir() => Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidInput,
-                                    "Is a directory",
-                                )),
+                                // AOSP: open succeeds, the first read fails.
+                                Ok(m) if m.is_dir() => {
+                                    Err(std::io::Error::from_raw_os_error(libc::EISDIR))
+                                }
                                 #[cfg(unix)]
                                 Ok(m) if {
                                     use std::os::unix::fs::FileTypeExt;
@@ -1004,7 +965,7 @@ pub async fn run_sync_service(stream: UnixStream) {
                                         }
                                     }
                                     Err(e) => {
-                                        err_msg = Some(format!("read error: {e}"));
+                                        err_msg = Some(format!("read failed: {}", errno_text(&e)));
                                         break;
                                     }
                                 }
@@ -1015,9 +976,10 @@ pub async fn run_sync_service(stream: UnixStream) {
                             }
 
                             if let Some(msg) = err_msg {
-                                if write_sync_fail(&mut stream, &msg).await.is_err() {
-                                    break;
-                                }
+                                // AOSP `recv_impl` failure ends the sync session.
+                                let _ = write_sync_fail(&mut stream, &msg).await;
+                                let _ = stream.flush().await;
+                                break;
                             } else {
                                 enc_out.clear();
                                 if let Err(e) = blocking(|| encoder.finish(&mut enc_out)) {
@@ -1056,15 +1018,14 @@ pub async fn run_sync_service(stream: UnixStream) {
                         }
                     },
                     Err(e) => {
-                        if write_sync_fail(
-                            &mut stream,
-                            &format!("failed to open file {path_str}: {e}"),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
+                        let msg = if e.raw_os_error() == Some(libc::EISDIR) {
+                            format!("read failed: {}", errno_text(&e))
+                        } else {
+                            format!("open failed: {}", errno_text(&e))
+                        };
+                        let _ = write_sync_fail(&mut stream, &msg).await;
+                        let _ = stream.flush().await;
+                        break;
                     }
                 }
             }
@@ -1085,5 +1046,117 @@ pub async fn run_sync_service(stream: UnixStream) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_flag_errors_match_aosp() {
+        assert!(matches!(parse_sync_v2_flags(0, true), Ok((SyncCompression::None, false))));
+        assert!(matches!(parse_sync_v2_flags(4, true), Ok((SyncCompression::Zstd, false))));
+        assert!(matches!(
+            parse_sync_v2_flags(0x8000_0002, true),
+            Ok((SyncCompression::Lz4, true))
+        ));
+        assert_eq!(
+            parse_sync_v2_flags(3, true).unwrap_err(),
+            "multiple compression flags received: 3"
+        );
+        assert_eq!(parse_sync_v2_flags(0x10, true).unwrap_err(), "unknown flags: 16");
+        // RECV v2 has no dry-run flag.
+        assert_eq!(
+            parse_sync_v2_flags(0x8000_0000, false).unwrap_err(),
+            "unknown flags: -2147483648"
+        );
+    }
+
+    #[test]
+    fn sync_paths_are_raw_c_strings() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = sync_path(b"/data/local/tmp/\xff\xfe\0ignored");
+        assert_eq!(p.as_os_str().as_bytes(), b"/data/local/tmp/\xff\xfe");
+        let d = dent_v1_bytes(0o100644, 3, 0, b"\xff");
+        assert_eq!(&d[0..4], b"DENT");
+        assert_eq!(&d[16..20], &1u32.to_le_bytes());
+        assert_eq!(d[20], 0xff);
+        let d2 = dent_v2_bytes(2, 0, 0, 0, 0, 0, 0, 0, (0, 0, 0), b"ab");
+        assert_eq!(d2.len(), 76 + 2);
+        assert_eq!(&d2[4..8], &2u32.to_le_bytes());
+        assert_eq!(&d2[72..76], &2u32.to_le_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_and_push_with_non_utf8_names_and_epoch_mtime() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("radbd-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(run_sync_service(server));
+
+        // SEND v1 to a non-UTF-8 name in a missing subdirectory, mtime 0.
+        let mut target = dir.as_os_str().as_bytes().to_vec();
+        target.extend_from_slice(b"/sub/\xffname");
+        let mut spec = target.clone();
+        spec.extend_from_slice(b",0644");
+        let mut req = Vec::new();
+        req.extend_from_slice(&ID_SEND_V1);
+        req.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        req.extend_from_slice(&spec);
+        req.extend_from_slice(&ID_DATA);
+        req.extend_from_slice(&3u32.to_le_bytes());
+        req.extend_from_slice(b"abc");
+        req.extend_from_slice(&ID_DONE);
+        req.extend_from_slice(&0u32.to_le_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut resp = [0u8; 8];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[0..4], &ID_OKAY);
+        let pushed = PathBuf::from(std::ffi::OsStr::from_bytes(&target));
+        let meta = std::fs::metadata(&pushed).unwrap();
+        assert_eq!(meta.mtime(), 0);
+        assert_eq!(std::fs::read(&pushed).unwrap(), b"abc");
+
+        // LIST v1 of the subdirectory returns the raw name.
+        let sub = dir.join("sub");
+        let sub_b = sub.as_os_str().as_bytes();
+        let mut req = Vec::new();
+        req.extend_from_slice(&ID_LIST_V1);
+        req.extend_from_slice(&(sub_b.len() as u32).to_le_bytes());
+        req.extend_from_slice(sub_b);
+        client.write_all(&req).await.unwrap();
+        let mut names = Vec::new();
+        loop {
+            let mut hdr = [0u8; 20];
+            client.read_exact(&mut hdr).await.unwrap();
+            if hdr[0..4] == ID_DONE {
+                break;
+            }
+            let n = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+            let mut name = vec![0u8; n];
+            client.read_exact(&mut name).await.unwrap();
+            names.push(name);
+        }
+        assert!(names.contains(&b"\xffname".to_vec()), "{names:?}");
+
+        // RECV of a missing file: AOSP error text.
+        let missing = b"/nonexistent-radbd/x";
+        let mut req = Vec::new();
+        req.extend_from_slice(&ID_RECV_V1);
+        req.extend_from_slice(&(missing.len() as u32).to_le_bytes());
+        req.extend_from_slice(missing);
+        client.write_all(&req).await.unwrap();
+        let mut hdr = [0u8; 8];
+        client.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr[0..4], &ID_FAIL);
+        let n = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let mut msg = vec![0u8; n];
+        client.read_exact(&mut msg).await.unwrap();
+        assert_eq!(msg, b"open failed: No such file or directory");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

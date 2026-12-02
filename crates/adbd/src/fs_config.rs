@@ -1,284 +1,386 @@
-//! Minimal libcutils `fs_config` for `adb push` onto system partitions (after `adb remount`):
-//! decides uid / gid / mode / file capabilities exactly like the build system would.
+//! Pure-Rust port of libcutils `get_fs_config()` (`fs_config.cpp`, android-17.0.0_r1) as used by
+//! adbd's `libadbd_fs` (`adbd_fs_config`) when pushing files and creating directories.
 //!
-//! Lookup order (libcutils `fs_config.cpp`):
-//! 1. Lexically normalize `.`, `..`, and repeated `/` components BEFORE checking system
-//!    partitions, then resolve Android 10–15 SAR logical partition symlink prefixes
-//!    (`system/vendor/` -> `vendor/`, `system/product/` -> `product/`,
-//!    `system/system_ext/` -> `system_ext/`, `vendor/odm/` -> `odm/`).
-//! 2. Cached per-partition override files (`/<partition>/etc/fs_config_files` and
-//!    `/<partition>/etc/fs_config_dirs`, binary `fs_path_config_from_file` records).
-//! 3. Built-in AOSP `android_files[]` / `android_dirs[]` subset.
-//! 4. Defaults: `0644 root:root` for files, `0755 root:root` for directories.
+//! Semantics (exactly like libcutils):
+//! - one leading `/` is stripped, the path is otherwise used verbatim (no normalisation);
+//! - the device's override files are consulted first, in this order and first match wins:
+//!   `/system`, `/vendor`, `/oem`, `/odm`, `/product`, `/system_ext` `etc/fs_config_{files,dirs}`
+//!   (binary `fs_path_config_from_file` records), then the built-in `android_files[]` /
+//!   `android_dirs[]` tables;
+//! - matching is `fnmatch(FNM_NOESCAPE)` (no `FNM_PATHNAME`: `*` also matches `/`); for
+//!   directories the input gets a trailing `/` and the pattern a trailing `/*`; logical partition
+//!   aliases (`system/vendor/…` ↔ `vendor/…`, `vendor/odm/…` ↔ `odm/…`) are also tried;
+//! - no match: `None` (adbd then keeps uid/gid `-1`, the requested mode and no capabilities).
+//!
+//! `adbd_fs_config` only applies the result when adbd runs as root.
 
 use std::io;
-use std::sync::OnceLock;
 
 const AID_ROOT: u32 = 0;
+const AID_SYSTEM: u32 = 1000;
+const AID_DHCP: u32 = 1014;
+const AID_MEDIA_RW: u32 = 1023;
+const AID_SDCARD_R: u32 = 1028;
+const AID_LOGD: u32 = 1036;
+const AID_SHARED_RELRO: u32 = 1037;
 const AID_SHELL: u32 = 2000;
+const AID_CACHE: u32 = 2001;
+const AID_MISC: u32 = 9998;
+const AID_APP: u32 = 10000;
 
-const CAP_SETUID: u32 = 7;
-const CAP_SETGID: u32 = 6;
+const CAP_SETGID: u64 = 6;
+const CAP_SETUID: u64 = 7;
+const CAP_BLOCK_SUSPEND: u64 = 36;
 
-/// Partitions whose files/directories get build-time ownership/permissions when pushed.
-const SYSTEM_PARTITIONS: &[&str] = &["system", "vendor", "product", "system_ext", "odm", "oem"];
+/// `fs_config` lookup result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsConfig {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub capabilities: u64,
+}
 
-/// Subset of libcutils `android_files[]` relevant to pushed executables.
-const BUILTIN_FILES: &[(u32, u32, u32, u64, &str)] = &[
+type Entry = (u32, u32, u32, u64, &'static str);
+
+/// libcutils `android_dirs[]` ("first match").
+const ANDROID_DIRS: &[Entry] = &[
+    (0o0770, AID_SYSTEM, AID_CACHE, 0, "cache"),
+    (0o0555, AID_ROOT, AID_ROOT, 0, "config"),
+    (0o0771, AID_SYSTEM, AID_SYSTEM, 0, "data/app"),
+    (0o0771, AID_SYSTEM, AID_SYSTEM, 0, "data/app-private"),
+    (0o0771, AID_SYSTEM, AID_SYSTEM, 0, "data/app-ephemeral"),
+    (0o0771, AID_ROOT, AID_ROOT, 0, "data/dalvik-cache"),
+    (0o0771, AID_SYSTEM, AID_SYSTEM, 0, "data/data"),
+    (0o0771, AID_SHELL, AID_SHELL, 0, "data/local/tmp"),
+    (0o0771, AID_SHELL, AID_SHELL, 0, "data/local"),
+    (0o0770, AID_DHCP, AID_DHCP, 0, "data/misc/dhcp"),
+    (0o0771, AID_SHARED_RELRO, AID_SHARED_RELRO, 0, "data/misc/shared_relro"),
+    (0o1771, AID_SYSTEM, AID_MISC, 0, "data/misc"),
+    (0o0775, AID_MEDIA_RW, AID_MEDIA_RW, 0, "data/media/Music"),
+    (0o0775, AID_MEDIA_RW, AID_MEDIA_RW, 0, "data/media"),
+    (0o0775, AID_ROOT, AID_ROOT, 0, "data/preloads"),
+    (0o0771, AID_SYSTEM, AID_SYSTEM, 0, "data"),
+    (0o0755, AID_ROOT, AID_SYSTEM, 0, "mnt"),
+    (0o0751, AID_ROOT, AID_SHELL, 0, "product/bin"),
+    (0o0777, AID_ROOT, AID_ROOT, 0, "sdcard"),
+    (0o0751, AID_ROOT, AID_SDCARD_R, 0, "storage"),
+    (0o0751, AID_ROOT, AID_SHELL, 0, "system/bin"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "system/etc/ppp"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/vendor"),
+    (0o0750, AID_ROOT, AID_SHELL, 0, "system/xbin"),
+    (0o0751, AID_ROOT, AID_SHELL, 0, "system_ext/bin"),
+    (0o0751, AID_ROOT, AID_SHELL, 0, "vendor/bin"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "vendor"),
+];
+
+/// libcutils `android_files[]` ("first match"; LP64 build).
+const ANDROID_FILES: &[Entry] = &[
+    (0o0644, AID_SYSTEM, AID_SYSTEM, 0, "data/app/*"),
+    (0o0644, AID_SYSTEM, AID_SYSTEM, 0, "data/app-ephemeral/*"),
+    (0o0644, AID_SYSTEM, AID_SYSTEM, 0, "data/app-private/*"),
+    (0o0644, AID_APP, AID_APP, 0, "data/data/*"),
+    (0o0644, AID_MEDIA_RW, AID_MEDIA_RW, 0, "data/media/*"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "default.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "system/etc/prop.default"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "odm/build.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "odm/default.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "odm/etc/build.prop"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "odm/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "odm/etc/fs_config_files"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "oem/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "oem/etc/fs_config_files"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "product/build.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "product/etc/build.prop"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "product/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "product/etc/fs_config_files"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "system_ext/build.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "system_ext/etc/build.prop"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "system_ext/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "system_ext/etc/fs_config_files"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/bin/crash_dump32"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/bin/crash_dump64"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/bin/debuggerd"),
+    (0o0550, AID_LOGD, AID_LOGD, 0, "system/bin/logd"),
+    (0o0700, AID_ROOT, AID_ROOT, 0, "system/bin/secilc"),
+    (0o0750, AID_ROOT, AID_ROOT, 0, "system/bin/uncrypt"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "system/build.prop"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "system/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "system/etc/fs_config_files"),
+    (0o0440, AID_ROOT, AID_SHELL, 0, "system/etc/init.goldfish.rc"),
+    (0o0550, AID_ROOT, AID_SHELL, 0, "system/etc/init.goldfish.sh"),
+    (0o0550, AID_ROOT, AID_SHELL, 0, "system/etc/init.ril"),
+    (0o0555, AID_ROOT, AID_ROOT, 0, "system/etc/ppp/*"),
+    (0o0555, AID_ROOT, AID_ROOT, 0, "system/etc/rc.*"),
+    (0o0750, AID_ROOT, AID_ROOT, 0, "vendor/bin/install-recovery.sh"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "vendor/build.prop"),
+    (0o0600, AID_ROOT, AID_ROOT, 0, "vendor/default.prop"),
+    (0o0440, AID_ROOT, AID_ROOT, 0, "vendor/etc/recovery.img"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "vendor/etc/fs_config_dirs"),
+    (0o0444, AID_ROOT, AID_ROOT, 0, "vendor/etc/fs_config_files"),
+    (0o6755, AID_ROOT, AID_ROOT, 0, "system/xbin/procmem"),
+    (0o4750, AID_ROOT, AID_SHELL, 0, "system/xbin/su"),
+    (0o0700, AID_SYSTEM, AID_SHELL, 1 << CAP_BLOCK_SUSPEND, "system/bin/inputflinger"),
+    (0o0750, AID_ROOT, AID_SHELL, (1 << CAP_SETUID) | (1 << CAP_SETGID), "system/bin/run-as"),
     (
-        0o750,
+        0o0750,
         AID_ROOT,
         AID_SHELL,
         (1 << CAP_SETUID) | (1 << CAP_SETGID),
-        "system/bin/run-as",
+        "system/bin/simpleperf_app_runner",
     ),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/xbin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/apex/*/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system_ext/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system_ext/apex/*/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/xbin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/apex/*/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "odm/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "product/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "product/apex/*/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "oem/bin/*"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/e2fsck"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/linker64"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/resize2fs"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/snapuserd"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/snapuserd_ramdisk"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/tune2fs"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage_ramdisk/system/bin/fsck.f2fs"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "bin/*"),
+    (0o0755, AID_ROOT, AID_ROOT, 0, "first_stage.sh"),
+    (0o0640, AID_ROOT, AID_SHELL, 0, "fstab.*"),
+    (0o0750, AID_ROOT, AID_SHELL, 0, "init*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "*.rc"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "odm/bin/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "odm/framework/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "odm/app/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "odm/priv-app/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "product/bin/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "product/framework/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "product/app/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "product/priv-app/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/bin/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system/xbin/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system/framework/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system/app/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system/priv-app/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "system_ext/bin/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system_ext/framework/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system_ext/app/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "system_ext/priv-app/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "vendor/bin/*"),
+    (0o0755, AID_ROOT, AID_SHELL, 0, "vendor/xbin/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "vendor/framework/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "vendor/app/*"),
+    (0o0644, AID_ROOT, AID_ROOT, 0, "vendor/priv-app/*"),
 ];
 
-/// Subset of libcutils `android_dirs[]` relevant to system-partition directories.
-const BUILTIN_DIRS: &[(u32, u32, u32, u64, &str)] = &[
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/xbin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system/xbin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system_ext/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "system_ext/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/xbin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "vendor/xbin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "odm"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "odm/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "odm/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "product/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "product/bin/*"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "oem/bin"),
-    (0o755, AID_ROOT, AID_SHELL, 0, "oem/bin/*"),
+/// libcutils `conf[][2]`: `(files, dirs)` override paths, in lookup order.
+const CONF_FILES: &[(&str, &str)] = &[
+    ("/system/etc/fs_config_files", "/system/etc/fs_config_dirs"),
+    ("/vendor/etc/fs_config_files", "/vendor/etc/fs_config_dirs"),
+    ("/oem/etc/fs_config_files", "/oem/etc/fs_config_dirs"),
+    ("/odm/etc/fs_config_files", "/odm/etc/fs_config_dirs"),
+    ("/product/etc/fs_config_files", "/product/etc/fs_config_dirs"),
+    ("/system_ext/etc/fs_config_files", "/system_ext/etc/fs_config_dirs"),
 ];
 
-struct ConfigRecord {
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    caps: u64,
-    prefix: String,
-}
-
-static FILE_CONFIG_CACHE: [OnceLock<Vec<ConfigRecord>>; 6] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
-
-static DIR_CONFIG_CACHE: [OnceLock<Vec<ConfigRecord>>; 6] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
-
-/// Does `path` (no leading `/`) match libcutils prefix `pat` (`*` = any run of characters)?
-///
-/// Uses an iterative two-pointer glob matcher (`O(|pat| * |path|)` worst-case, zero recursion),
-/// eliminating exponential backtracking on multi-`*` patterns.
-fn fs_config_match(pat: &str, path: &str) -> bool {
-    let p = pat.as_bytes();
-    let s = path.as_bytes();
+/// glibc/bionic `fnmatch(pattern, s, FNM_NOESCAPE)`: `*`, `?` and `[...]` (with `!`/`^`
+/// negation and ranges); `*` and `?` also match `/` (no `FNM_PATHNAME`), and there is no
+/// leading-period special case (no `FNM_PERIOD`).
+pub fn fnmatch_noescape(pat: &[u8], s: &[u8]) -> bool {
     let (mut pi, mut si) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
-
-    while si < s.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            while pi < p.len() && p[pi] == b'*' {
-                pi += 1;
-            }
-            star_pi = Some(pi);
-            star_si = si;
-        } else if pi < p.len() && p[pi] == s[si] {
-            pi += 1;
-            si += 1;
-        } else if let Some(after_star) = star_pi {
-            star_si += 1;
-            si = star_si;
-            pi = after_star;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Lexically normalize `.`, `..`, and repeated `/`, then resolve Android 10–15 SAR logical
-/// partition symlink prefixes (`system/vendor/` -> `vendor/`, `system/product/` -> `product/`,
-/// `system/system_ext/` -> `system_ext/`, `vendor/odm/` -> `odm/`).
-///
-/// Returns `Some((partition_idx, normalized_rel_path))` when the final path resides on one of
-/// [`SYSTEM_PARTITIONS`], or `None` otherwise.
-fn normalize_system_path(path: &str, is_dir: bool) -> Option<(usize, String)> {
-    if !is_dir && path.ends_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let mut rel = parts.join("/");
-    // Repeatedly strip SAR logical partition symlink prefixes (handles e.g.
-    // `/system/vendor/odm/...` -> `vendor/odm/...` -> `odm/...`).
+    let mut star: Option<(usize, usize)> = None;
     loop {
-        let rewritten = if matches!(
-            rel.as_str(),
-            "system/vendor" | "system/product" | "system/system_ext"
-        ) || rel.starts_with("system/vendor/")
-            || rel.starts_with("system/product/")
-            || rel.starts_with("system/system_ext/")
-        {
-            rel.strip_prefix("system/").map(str::to_string)
-        } else if rel == "vendor/odm" || rel.starts_with("vendor/odm/") {
-            rel.strip_prefix("vendor/").map(str::to_string)
-        } else {
-            None
-        };
-        match rewritten {
-            Some(next) => rel = next,
-            None => break,
+        if pi < pat.len() {
+            match pat[pi] {
+                b'*' => {
+                    while pi < pat.len() && pat[pi] == b'*' {
+                        pi += 1;
+                    }
+                    star = Some((pi, si));
+                    continue;
+                }
+                b'?' if si < s.len() => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                b'[' if si < s.len() => {
+                    if let Some((matched, next)) = match_bracket(pat, pi, s[si]) {
+                        if matched {
+                            pi = next;
+                            si += 1;
+                            continue;
+                        }
+                    } else if s[si] == b'[' {
+                        // Unterminated bracket: literal '['.
+                        pi += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+                c if c != b'?' && c != b'[' && si < s.len() && c == s[si] => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if si == s.len() {
+            return true;
+        }
+        // Mismatch: backtrack to the last `*`.
+        match star {
+            Some((sp, ss)) if ss < s.len() => {
+                star = Some((sp, ss + 1));
+                pi = sp;
+                si = ss + 1;
+            }
+            _ => return false,
         }
     }
-    let first = rel.split('/').next().unwrap_or("");
-    let idx = SYSTEM_PARTITIONS.iter().position(|&p| p == first)?;
-    Some((idx, rel))
 }
 
-/// Parse binary `fs_path_config_from_file { u16 len; u16 mode; u16 uid; u16 gid; u64 caps; char prefix[]; }`.
-fn parse_config_records(data: &[u8]) -> Vec<ConfigRecord> {
-    let mut out = Vec::new();
+/// Match `c` against the bracket expression starting at `pat[start] == '['`.
+/// Returns `(matched, index after ']')`, or `None` when the bracket is unterminated.
+fn match_bracket(pat: &[u8], start: usize, c: u8) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let negate = i < pat.len() && (pat[i] == b'!' || pat[i] == b'^');
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        let lo = pat[i];
+        if lo == b']' && !first {
+            return Some((matched != negate, i + 1));
+        }
+        first = false;
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            let hi = pat[i + 2];
+            if lo <= c && c <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if lo == c {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_partition(path: &[u8]) -> bool {
+    [&b"odm/"[..], b"oem/", b"product/", b"system_ext/", b"vendor/"]
+        .iter()
+        .any(|p| path.starts_with(p))
+}
+
+/// libcutils `fs_config_cmp`.
+pub fn fs_config_cmp(dir: bool, prefix: &[u8], path: &[u8]) -> bool {
+    let mut pattern = prefix.to_vec();
+    let mut input = path.to_vec();
+    if dir {
+        if !input.ends_with(b"/") {
+            input.push(b'/');
+        }
+        if !pattern.ends_with(b"/*") {
+            if pattern.ends_with(b"/") {
+                pattern.push(b'*');
+            } else {
+                pattern.extend_from_slice(b"/*");
+            }
+        }
+    }
+    if fnmatch_noescape(&pattern, &input) {
+        return true;
+    }
+    for logical in [&b"system/product/"[..], b"system/system_ext/", b"system/vendor/", b"vendor/odm/"] {
+        if input.starts_with(logical) {
+            let slash = input.iter().position(|&b| b == b'/').unwrap_or(0);
+            let in_partition = &input[slash + 1..];
+            if !is_partition(in_partition) {
+                continue;
+            }
+            if fnmatch_noescape(&pattern, in_partition) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scan one binary `fs_config_{files,dirs}` file (`u16 len, u16 mode, u16 uid, u16 gid,
+/// u64 capabilities, char prefix[len - 16]` NUL-terminated records).
+fn lookup_config_data(data: &[u8], dir: bool, path: &[u8]) -> Option<FsConfig> {
     let mut off = 0usize;
     while off + 16 <= data.len() {
         let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]) as u32;
         let len = u16_at(off) as usize;
-        if len < 16 || off + len > data.len() {
-            break;
+        if len <= 16 {
+            break; // "len too short"
         }
-        let mode = u16_at(off + 2);
-        let uid = u16_at(off + 4);
-        let gid = u16_at(off + 6);
-        let caps = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
-        let raw = &data[off + 16..off + len];
-        let prefix = raw.split(|&b| b == 0).next().unwrap_or(&[]);
-        if let Ok(p) = std::str::from_utf8(prefix) {
-            out.push(ConfigRecord {
-                mode,
-                uid,
-                gid,
-                caps,
-                prefix: p.to_string(),
+        let Some(prefix_raw) = data.get(off + 16..off + len) else {
+            break; // "prefix is truncated"
+        };
+        let Some(nul) = prefix_raw.iter().position(|&b| b == 0) else {
+            break; // "missing terminating NUL"
+        };
+        if fs_config_cmp(dir, &prefix_raw[..nul], path) {
+            return Some(FsConfig {
+                mode: u16_at(off + 2),
+                uid: u16_at(off + 4),
+                gid: u16_at(off + 6),
+                capabilities: u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap()),
             });
         }
         off += len;
     }
-    out
+    None
 }
 
-fn load_partition_config(partition: &str, filename: &str) -> Vec<ConfigRecord> {
-    let path = format!("/{partition}/etc/{filename}");
-    match std::fs::read(&path) {
-        Ok(data) => parse_config_records(&data),
-        Err(_) => Vec::new(),
+/// libcutils `get_fs_config(path, dir, nullptr, &conf)`.
+pub fn get_fs_config(path: &[u8], dir: bool) -> Option<FsConfig> {
+    get_fs_config_with(path, dir, |p| std::fs::read(p).ok())
+}
+
+fn get_fs_config_with(
+    path: &[u8],
+    dir: bool,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<FsConfig> {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    for &(files, dirs) in CONF_FILES {
+        if let Some(data) = read(if dir { dirs } else { files })
+            && let Some(c) = lookup_config_data(&data, dir, path)
+        {
+            return Some(c);
+        }
     }
-}
-
-fn lookup_cached_records(records: &[ConfigRecord], rel: &str) -> Option<(u32, u32, u32, u64)> {
-    records
+    let table = if dir { ANDROID_DIRS } else { ANDROID_FILES };
+    table
         .iter()
-        .find(|r| fs_config_match(&r.prefix, rel))
-        .map(|r| (r.mode, r.uid, r.gid, r.caps))
+        .find(|e| fs_config_cmp(dir, e.4.as_bytes(), path))
+        .map(|&(mode, uid, gid, capabilities, _)| FsConfig { uid, gid, mode, capabilities })
 }
 
-#[cfg(test)]
-fn lookup_config_file(data: &[u8], path: &str) -> Option<(u32, u32, u32, u64)> {
-    let records = parse_config_records(data);
-    lookup_cached_records(&records, path)
+/// `adbd_fs_config` (libadbd_fs): only root can apply fs_config.
+pub fn adbd_fs_config(path: &[u8], dir: bool) -> Option<FsConfig> {
+    // SAFETY: getuid has no preconditions.
+    if unsafe { libc::getuid() } != 0 {
+        return None;
+    }
+    get_fs_config(path, dir)
 }
 
-/// Build-time metadata for a pushed file, or `None` when the normalized path is not on a system
-/// partition.
-pub fn fs_config_for(path: &str, requested_mode: u32) -> Option<crate::sync::PushMeta> {
-    let (part_idx, rel) = normalize_system_path(path, false)?;
-    let part = SYSTEM_PARTITIONS[part_idx];
-    let records =
-        FILE_CONFIG_CACHE[part_idx].get_or_init(|| load_partition_config(part, "fs_config_files"));
-    let (mode, uid, gid, caps) = lookup_cached_records(records, &rel)
-        .or_else(|| {
-            BUILTIN_FILES
-                .iter()
-                .find(|(_, _, _, _, p)| fs_config_match(p, &rel))
-                .map(|&(m, u, g, c, _)| (m, u, g, c))
-        })
-        .unwrap_or((0o644, AID_ROOT, AID_ROOT, 0));
-    Some(crate::sync::PushMeta {
-        uid: Some(uid),
-        gid: Some(gid),
-        mode: (requested_mode & !0o7777) | (mode & 0o7777),
-        capabilities: caps,
-    })
+/// adbd `should_use_fs_config`: before Android V (API 35) `/data/` paths keep host permissions.
+pub fn should_use_fs_config(path: &[u8]) -> bool {
+    if crate::android_os::is_android() {
+        let api = crate::android_os::get_android_property_sync("ro.build.version.sdk")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if api < 35 {
+            return !path.starts_with(b"/data/");
+        }
+    }
+    true
 }
 
-/// Build-time metadata for a directory created on a system partition (queries cached per-partition
-/// `/<partition>/etc/fs_config_dirs` and built-in `android_dirs[]`), or `None` outside system
-/// partitions.
-pub fn fs_config_dir_for(path: &str) -> Option<crate::sync::PushMeta> {
-    let (part_idx, rel) = normalize_system_path(path, true)?;
-    let part = SYSTEM_PARTITIONS[part_idx];
-    let records =
-        DIR_CONFIG_CACHE[part_idx].get_or_init(|| load_partition_config(part, "fs_config_dirs"));
-    let (mode, uid, gid, caps) = lookup_cached_records(records, &rel)
-        .or_else(|| {
-            BUILTIN_DIRS
-                .iter()
-                .find(|(_, _, _, _, p)| fs_config_match(p, &rel))
-                .map(|&(m, u, g, c, _)| (m, u, g, c))
-        })
-        .unwrap_or((0o755, AID_ROOT, AID_ROOT, 0));
-    Some(crate::sync::PushMeta {
-        uid: Some(uid),
-        gid: Some(gid),
-        mode: mode & 0o7777,
-        capabilities: caps,
-    })
-}
-
-/// Set `security.capability` (VFS_CAP_REVISION_2, effective) on an open file.
-pub fn set_file_capabilities(fd: std::os::fd::RawFd, caps: u64) -> io::Result<()> {
+fn vfs_cap_data(caps: u64) -> Vec<u8> {
     const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
     const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
     let mut v = Vec::with_capacity(20);
@@ -287,98 +389,105 @@ pub fn set_file_capabilities(fd: std::os::fd::RawFd, caps: u64) -> io::Result<()
     v.extend_from_slice(&0u32.to_le_bytes()); // inheritable[0]
     v.extend_from_slice(&((caps >> 32) as u32).to_le_bytes()); // permitted[1]
     v.extend_from_slice(&0u32.to_le_bytes()); // inheritable[1]
-    let name = c"security.capability";
+    v
+}
+
+/// Set `security.capability` (VFS_CAP_REVISION_2, effective) on an open file.
+pub fn set_file_capabilities(fd: std::os::fd::RawFd, caps: u64) -> io::Result<()> {
+    let v = vfs_cap_data(caps);
     // SAFETY: valid fd, NUL-terminated name, buffer of v.len() bytes.
-    let rc = unsafe { libc::fsetxattr(fd, name.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+    let rc = unsafe {
+        libc::fsetxattr(fd, c"security.capability".as_ptr(), v.as_ptr().cast(), v.len(), 0)
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// adbd `update_capabilities(path, caps)`: 0 removes a stale `security.capability` (result
+/// ignored), otherwise sets it; returns whether it succeeded.
+pub fn update_capabilities(path: &std::path::Path, caps: u64) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: valid C strings / buffer.
+    unsafe {
+        if caps == 0 {
+            libc::removexattr(c.as_ptr(), c"security.capability".as_ptr());
+            return true;
+        }
+        let v = vfs_cap_data(caps);
+        libc::setxattr(c.as_ptr(), c"security.capability".as_ptr(), v.as_ptr().cast(), v.len(), 0)
+            != -1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn matching_and_defaults() {
-        assert!(fs_config_match("system/bin/*", "system/bin/sh"));
-        assert!(fs_config_match("system/apex/*/bin/*", "system/apex/x/bin/y"));
-        assert!(!fs_config_match("system/bin/run-as", "system/bin/run-as2"));
-        assert!(fs_config_for("/data/local/tmp/x", 0o100600).is_none());
-        let sh = fs_config_for("/system/bin/foo", 0o100600).unwrap();
-        assert_eq!(
-            (sh.uid, sh.gid, sh.mode & 0o7777),
-            (Some(0), Some(2000), 0o755)
-        );
-        let lib = fs_config_for("/vendor/lib64/libx.so", 0o100600).unwrap();
-        assert_eq!(
-            (lib.uid, lib.gid, lib.mode & 0o7777),
-            (Some(0), Some(0), 0o644)
-        );
-        let runas = fs_config_for("/system/bin/run-as", 0o100755).unwrap();
-        assert_eq!(runas.capabilities, (1 << CAP_SETUID) | (1 << CAP_SETGID));
+    fn cfg(path: &str, dir: bool) -> Option<(u32, u32, u32, u64)> {
+        get_fs_config_with(path.as_bytes(), dir, |_| None)
+            .map(|c| (c.mode, c.uid, c.gid, c.capabilities))
     }
 
     #[test]
-    fn config_file_records() {
+    fn fnmatch_semantics() {
+        assert!(fnmatch_noescape(b"system/bin/*", b"system/bin/sh"));
+        assert!(fnmatch_noescape(b"system/bin/*", b"system/bin/a/b"));
+        assert!(fnmatch_noescape(b"system/etc/rc.*", b"system/etc/rc.local"));
+        assert!(fnmatch_noescape(b"a?c", b"abc"));
+        assert!(fnmatch_noescape(b"a[b-d]c", b"acc"));
+        assert!(!fnmatch_noescape(b"a[!b-d]c", b"acc"));
+        assert!(fnmatch_noescape(b"*.rc", b"init.rc"));
+        assert!(!fnmatch_noescape(b"system/bin/run-as", b"system/bin/run-as2"));
+        let pat = b"a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        assert!(!fnmatch_noescape(pat, format!("{}c", "a".repeat(64)).as_bytes()));
+        assert!(fnmatch_noescape(b"*", b""));
+    }
+
+    #[test]
+    fn builtin_tables_match_libcutils() {
+        assert_eq!(cfg("/system/bin/foo", false), Some((0o755, 0, 2000, 0)));
+        assert_eq!(cfg("/system/bin/run-as", false), Some((0o750, 0, 2000, 0xc0)));
+        assert_eq!(cfg("/system/xbin/su", false), Some((0o4750, 0, 2000, 0)));
+        assert_eq!(cfg("/vendor/lib64/libx.so", false), None);
+        assert_eq!(cfg("/data/local/tmp/x", false), None);
+        assert_eq!(cfg("/data/app/x.apk", false), Some((0o644, 1000, 1000, 0)));
+        // Directories: pattern + "/*" against input + "/".
+        assert_eq!(cfg("/data/local/tmp", true), Some((0o771, 2000, 2000, 0)));
+        assert_eq!(cfg("/data/local/tmp/sub", true), Some((0o771, 2000, 2000, 0)));
+        assert_eq!(cfg("/data/misc/x", true), Some((0o1771, 1000, 9998, 0)));
+        assert_eq!(cfg("/system/bin", true), Some((0o751, 0, 2000, 0)));
+        assert_eq!(cfg("/foo", true), None);
+        // Logical partition aliases.
+        assert_eq!(cfg("/system/vendor/bin/hw/svc", false), Some((0o755, 0, 2000, 0)));
+        assert_eq!(cfg("/vendor/odm/bin/x", false), Some((0o755, 0, 2000, 0)));
+        // No normalisation, like libcutils.
+        assert_eq!(cfg("/system/./bin/x", false), None);
+    }
+
+    #[test]
+    fn override_files_take_precedence() {
         let mut rec = Vec::new();
-        let prefix = b"vendor/bin/special\0\0";
+        let prefix = b"system/bin/special\0\0";
         rec.extend_from_slice(&((16 + prefix.len()) as u16).to_le_bytes());
         rec.extend_from_slice(&0o700u16.to_le_bytes());
         rec.extend_from_slice(&1000u16.to_le_bytes());
         rec.extend_from_slice(&1001u16.to_le_bytes());
         rec.extend_from_slice(&5u64.to_le_bytes());
         rec.extend_from_slice(prefix);
+        let read = |p: &str| (p == "/vendor/etc/fs_config_files").then(|| rec.clone());
         assert_eq!(
-            lookup_config_file(&rec, "vendor/bin/special"),
-            Some((0o700, 1000, 1001, 5))
+            get_fs_config_with(b"/system/bin/special", false, read),
+            Some(FsConfig { mode: 0o700, uid: 1000, gid: 1001, capabilities: 5 })
         );
-        assert_eq!(lookup_config_file(&rec, "vendor/bin/other"), None);
-    }
-
-    /// Regression for H-11: `..`/`.` lexical normalization + SAR symlink partition aliasing +
-    /// `fs_config_dir_for` + polynomial/linear iterative glob matching.
-    #[test]
-    fn dotdot_sar_normalization_dirs_and_linear_glob() {
-        // Traversal out of `/system` must NOT match a system partition.
-        assert!(fs_config_for("/system/../data/local/tmp/x", 0o100600).is_none());
-        assert!(fs_config_for("/system/bin/../../data/local/tmp/x", 0o100600).is_none());
-        assert!(fs_config_dir_for("/system/../data/local/tmp/d").is_none());
-
-        // Redundant `.` and `//` collapse cleanly.
-        let sh = fs_config_for("/system/./bin//tool", 0o100600).unwrap();
-        assert_eq!((sh.uid, sh.gid, sh.mode & 0o7777), (Some(0), Some(2000), 0o755));
-
-        // Android 10–15 SAR logical partition symlink prefixes normalize before lookup.
-        for sar_path in [
-            "/system/vendor/bin/hw/svc",
-            "/system/product/bin/app",
-            "/system/system_ext/bin/helper",
-            "/vendor/odm/bin/odm_tool",
-            "/system/vendor/odm/bin/nested_odm",
-        ] {
-            let meta = fs_config_for(sar_path, 0o100600).expect(sar_path);
-            assert_eq!(
-                (meta.uid, meta.gid, meta.mode & 0o7777),
-                (Some(0), Some(2000), 0o755),
-                "SAR path {sar_path} must match partition bin rule"
-            );
-        }
-
-        // `fs_config_dir_for` resolves directories (including trailing `/` and SAR prefixes).
-        assert!(fs_config_dir_for("/data/local/tmp/dir").is_none());
-        let d_bin = fs_config_dir_for("/system/vendor/bin/").unwrap();
-        assert_eq!((d_bin.uid, d_bin.gid, d_bin.mode), (Some(0), Some(2000), 0o755));
-        let d_app = fs_config_dir_for("/system/app/MyApp").unwrap();
-        assert_eq!((d_app.uid, d_app.gid, d_app.mode), (Some(0), Some(0), 0o755));
-
-        // Exponential backtracking input must finish instantaneously.
-        let pat = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
-        let input = format!("{}c", "a".repeat(64));
-        assert!(!fs_config_match(pat, &input));
-        assert!(fs_config_match("a*b*c", "axbxxbxc"));
-        assert!(fs_config_match("a**b", "ab"));
-        assert!(fs_config_match("*", ""));
+        let read = |p: &str| (p == "/vendor/etc/fs_config_files").then(|| rec.clone());
+        assert_eq!(
+            get_fs_config_with(b"/system/bin/other", false, read).map(|c| c.mode),
+            Some(0o755)
+        );
     }
 }

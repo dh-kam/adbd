@@ -11,6 +11,7 @@ pub mod logd;
 pub mod mdns;
 pub mod pairing;
 pub mod property;
+pub mod restorecon;
 pub mod pty;
 pub mod scheduler;
 pub mod seclog;

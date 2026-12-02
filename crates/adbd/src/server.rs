@@ -30,7 +30,8 @@ const MAX_AUTH_SIG_BYTES: usize = 1024;
 /// Maximum concurrent open ADB streams per transport connection.
 const MAX_CONCURRENT_STREAMS: usize = 512;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const AUTH_USER_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// "Forever" for the framework connection wait (AOSP queues the prompt until it connects).
+const AUTH_FRAMEWORK_WAIT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -1082,10 +1083,17 @@ async fn run_daemon_transport(
 
         let mut failed_sigs: Vec<([u8; adb_proto::AUTH_TOKEN_SIZE], Bytes)> = Vec::new();
         let mut attempts = 0usize;
+        // Once the user has been prompted, AOSP waits indefinitely (the transport just stays
+        // "unauthorized"); before that, a silent peer is dropped after the handshake timeout.
+        let mut prompted = false;
         loop {
-            let auth_resp = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
-                .await
-                .map_err(|_| "AUTH handshake timed out")??;
+            let auth_resp = if prompted {
+                reader.read_packet().await?
+            } else {
+                tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
+                    .await
+                    .map_err(|_| "AUTH handshake timed out")??
+            };
             if auth_resp.header.command != Command::Auth {
                 return Err("expected AUTH packet from host during authentication".into());
             }
@@ -1168,15 +1176,17 @@ async fn run_daemon_transport(
                         warn!("rejecting unauthorized AUTH_RSAPUBLICKEY (no interactive approval)");
                         return Err("unauthorized host public key".into());
                     };
-                    // Wait for interactive user approval while still polling `reader` so a peer
-                    // disconnect immediately cancels the prompt instead of stalling for 120s.
+                    // Wait for interactive user approval (AOSP: no timeout; the request is queued
+                    // until the framework connects) while still polling `reader` so a peer
+                    // disconnect immediately cancels the prompt.
+                    prompted = true;
                     let prompt_res = tokio::select! {
-                        res = tokio::time::timeout(AUTH_USER_PROMPT_TIMEOUT, async {
-                            if !auth_srv.wait_for_framework(AUTH_USER_PROMPT_TIMEOUT).await {
+                        res = async {
+                            if !auth_srv.wait_for_framework(AUTH_FRAMEWORK_WAIT).await {
                                 return Err(std::io::Error::other("framework unavailable"));
                             }
                             auth_srv.prompt_user_approval(&canonical_line).await
-                        }) => res,
+                        } => res,
                         pkt_res = reader.read_packet() => {
                             match pkt_res {
                                 Ok(_) => return Err("unexpected packet while awaiting user approval".into()),
@@ -1185,7 +1195,7 @@ async fn run_daemon_transport(
                         }
                     };
                     match prompt_res {
-                        Ok(Ok(true)) => {
+                        Ok(true) => {
                             // Valid for THIS connection only ("Always allow" is persisted to
                             // adb_keys by system_server and picked up by the next auth).
                             info!("host public key approved via adbd_auth framework IPC");
@@ -1193,15 +1203,14 @@ async fn run_daemon_transport(
                             session_key = Some(offered);
                             break;
                         }
-                        Ok(Ok(false)) => {
+                        // AOSP has no "denied" callback: the transport simply stays
+                        // unauthorized, still processing further AUTH packets from the host.
+                        Ok(false) => {
                             warn!("host public key denied by user via adbd_auth IPC");
-                            return Err("host public key denied by user".into());
                         }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             warn!("adbd_auth IPC error: {e}");
-                            return Err("adbd_auth IPC failed".into());
                         }
-                        Err(_) => return Err("adbd_auth user prompt timed out".into()),
                     }
                 }
                 _ => return Err("unknown AUTH type".into()),
