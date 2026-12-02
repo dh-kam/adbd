@@ -4104,6 +4104,122 @@ async fn test_phase5_minadbd_recovery_socket_comd_stat_install_handshake() {
     let _ = tokio::fs::remove_dir_all(&base).await;
 }
 
+/// AOSP minadbd parity: `--socket_fd` is mandatory (exit 1), and when the FUSE mount fails the
+/// sideload ends with `kMinadbdFuseStartError` (6) instead of streaming the package to a temp
+/// file and still asking recovery to install it (only `--fallback_output` test mode may do that).
+#[tokio::test]
+async fn test_minadbd_requires_socket_fd_and_exits_6_when_fuse_fails() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let _lock = TEST_MUTEX.lock().await;
+    let minadbd_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_minadbd"));
+
+    // 1. No --socket_fd -> kMinadbdArgumentsParsingError (1).
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(&minadbd_bin)
+            .args(["--tcp", "127.0.0.1:0"])
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    // 2. --socket_fd that is not open -> kMinadbdSocketIOError (2).
+    let status = tokio::process::Command::new(&minadbd_bin)
+        .args(["--tcp", "127.0.0.1:0", "--socket_fd", "987"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    // 3. FUSE cannot be mounted (mount point below a regular file) -> exit 6, no kInstall.
+    let base = std::env::temp_dir().join(format!("radb_minadbd_fuse6_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&base).await;
+    tokio::fs::create_dir_all(&base).await.unwrap();
+    let ota_zip = base.join("ota.zip");
+    tokio::fs::write(&ota_zip, vec![7u8; 100_000]).await.unwrap();
+    tokio::fs::write(base.join("file"), b"x").await.unwrap();
+    let mount_dir = base.join("file").join("mnt");
+
+    let (mut recovery_end, minadbd_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let child_fd = minadbd_end.as_raw_fd();
+    let free_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cmd = tokio::process::Command::new(&minadbd_bin);
+    cmd.args([
+        "--tcp",
+        &format!("127.0.0.1:{free_port}"),
+        "--socket_fd",
+        &child_fd.to_string(),
+        "--mount-point",
+        mount_dir.to_str().unwrap(),
+    ])
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    // SAFETY: only async-signal-safe fcntl in the forked child.
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(child_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(minadbd_end);
+
+    let manager = Arc::new(DeviceManager::new(HandshakeConfig {
+        enable_tls: false,
+        ..Default::default()
+    }));
+    let (server, host_listener) = AdbServer::bind("127.0.0.1:0", manager.clone())
+        .await
+        .unwrap();
+    let host_port = server.local_addr().port();
+    let host_task = tokio::spawn(async move {
+        let _ = server.serve(host_listener).await;
+    });
+    let host_client = HostClient::new("127.0.0.1", host_port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match manager
+            .connect_tcp_device(&format!("127.0.0.1:{free_port}"))
+            .await
+        {
+            Ok(_) => break,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("cannot connect to minadbd: {e}"),
+        }
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        host_client.sideload_file(&TransportTarget::Any, &ota_zip, 65536),
+    )
+    .await;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(6), "kMinadbdFuseStartError");
+    // Recovery never received a kInstall command.
+    recovery_end.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(recovery_end.read(&mut buf).unwrap(), 0, "no COMD may be sent");
+    assert!(!base.join("file").join("mnt").exists());
+
+    host_task.abort();
+    let _ = tokio::fs::remove_dir_all(&base).await;
+}
+
 #[tokio::test]
 async fn test_hardening_pairing_junk_connections_do_not_lock_out() {
     let _lock = TEST_MUTEX.lock().await;

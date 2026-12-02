@@ -87,8 +87,16 @@ pub struct FuseSideloadServer<P: SideloadBlockProvider> {
     cache: HashMap<u32, Vec<u8>>,
     cache_order: VecDeque<u32>,
     max_cached_blocks: usize,
+    /// SHA-256 of every block fetched so far (over the zero-padded `block_size` bytes, exactly
+    /// like AOSP `fuse_sideload.cpp`). A later re-fetch (after LRU eviction) whose digest differs
+    /// is rejected with `EIO`, so a malicious host cannot swap bytes after the package signature
+    /// has been verified. Bounded by the number of file blocks (<= `MAX_FILE_BLOCKS`).
+    hashes: HashMap<u32, [u8; 32]>,
     pub exit_requested: bool,
 }
+
+/// AOSP `fuse_sideload.cpp`: `if (fd.file_blocks > (1 << 18))` -> refuse to run.
+pub const MAX_FILE_BLOCKS: u64 = 1 << 18;
 
 impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
     pub fn new(provider: P, max_cached_blocks: usize) -> Self {
@@ -97,6 +105,7 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             max_cached_blocks: max_cached_blocks.max(1),
+            hashes: HashMap::new(),
             exit_requested: false,
         }
     }
@@ -119,11 +128,13 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
             }
             self.cache_order.push_back(block_idx);
         } else {
-            let data = self.provider.read_block(block_idx)?;
+            let mut data = self.provider.read_block(block_idx)?;
             let expected = self.expected_block_len(block_idx);
             if data.len() < expected {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
+            data.truncate(expected);
+            self.verify_block_hash(block_idx, &data)?;
             while self.cache.len() >= self.max_cached_blocks {
                 match self.cache_order.pop_front() {
                     Some(evict) => {
@@ -139,6 +150,37 @@ impl<P: SideloadBlockProvider> FuseSideloadServer<P> {
             .get(&block_idx)
             .map(Vec::as_slice)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    /// AOSP `fetch_block` hash check: the first fetch of a block records its SHA-256 (computed
+    /// over the block zero-padded to `block_size`); any later fetch must match it or `EIO`.
+    fn verify_block_hash(&mut self, block_idx: u32, data: &[u8]) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let blk_sz = self.provider.block_size() as usize;
+        let mut h = Sha256::new();
+        h.update(data);
+        let pad = blk_sz.saturating_sub(data.len());
+        if pad > 0 {
+            const ZEROS: [u8; 4096] = [0u8; 4096];
+            let mut left = pad;
+            while left > 0 {
+                let n = left.min(ZEROS.len());
+                h.update(&ZEROS[..n]);
+                left -= n;
+            }
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        match self.hashes.get(&block_idx) {
+            Some(prev) if *prev != digest => {
+                tracing::error!("sideload block {block_idx} changed after first read; refusing");
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.hashes.insert(block_idx, digest);
+                Ok(())
+            }
+        }
     }
 
     fn read_range(&mut self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
@@ -844,5 +886,70 @@ mod tests {
         // First 6 bytes from block 65536 (0x10000 & 0xff == 0), last 7 bytes from block 65537 (1).
         assert_eq!(&r2[16..22], &[0u8; 6]);
         assert_eq!(&r2[22..29], &[1u8; 7]);
+    }
+
+    /// Regression for C1: a host that serves different bytes for an evicted-then-refetched block
+    /// (i.e. after the package signature was verified) must get `EIO`, like AOSP's per-block
+    /// SHA-256 check in `fuse_sideload.cpp::fetch_block`.
+    #[test]
+    fn fuse_sideload_refetch_with_different_bytes_is_eio() {
+        struct Evil {
+            calls: HashMap<u32, u32>,
+            flip: bool,
+        }
+        impl SideloadBlockProvider for Evil {
+            fn file_size(&self) -> u64 {
+                4096 * 3 + 100
+            }
+            fn block_size(&self) -> u32 {
+                4096
+            }
+            fn read_block(&mut self, i: u32) -> io::Result<Vec<u8>> {
+                let c = self.calls.entry(i).or_insert(0);
+                *c += 1;
+                let len = if i == 3 { 100 } else { 4096 };
+                let b = if self.flip && *c > 1 { 0xEE } else { 0xAA };
+                Ok(vec![b; len])
+            }
+        }
+        let status = |r: &[u8]| i32::from_le_bytes(r[4..8].try_into().unwrap());
+
+        // Honest host: re-fetches after eviction (including the zero-padded tail block) succeed.
+        let mut ok = FuseSideloadServer::new(
+            Evil {
+                calls: HashMap::new(),
+                flip: false,
+            },
+            1,
+        );
+        for round in 0..2u64 {
+            for blk in 0..4u64 {
+                let r = ok
+                    .handle_kernel_request(&read_req(10 * round + blk, blk * 4096, 4096))
+                    .unwrap();
+                assert_eq!(status(&r), 0, "honest refetch of block {blk}");
+                assert!(r[16..].iter().all(|&b| b == 0xAA));
+            }
+        }
+
+        // Malicious host: first read is fine, refetch after eviction serves other bytes -> EIO.
+        let mut srv = FuseSideloadServer::new(
+            Evil {
+                calls: HashMap::new(),
+                flip: true,
+            },
+            2,
+        );
+        let first = srv.handle_kernel_request(&read_req(1, 0, 4096)).unwrap();
+        assert_eq!(status(&first), 0);
+        assert_eq!(first[16], 0xAA);
+        srv.handle_kernel_request(&read_req(2, 4096, 4096)).unwrap();
+        srv.handle_kernel_request(&read_req(3, 8192, 4096)).unwrap(); // evicts block 0
+        let second = srv.handle_kernel_request(&read_req(4, 0, 4096)).unwrap();
+        assert_eq!(status(&second), -libc::EIO);
+        assert_eq!(second.len(), 16, "no data returned on hash mismatch");
+        // The tampered block is not cached: a further read still fails.
+        let third = srv.handle_kernel_request(&read_req(5, 0, 4096)).unwrap();
+        assert_eq!(status(&third), -libc::EIO);
     }
 }
