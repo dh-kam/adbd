@@ -75,6 +75,23 @@ impl SyncCompression {
             _ => None,
         }
     }
+
+    /// AOSP `parse_compression_type`: `Some(None)` = `any` (negotiate the best codec both sides
+    /// support), `Some(Some(c))` = a specific codec, `None` = invalid. `allow_numbers` (used for
+    /// `$ADB_COMPRESSION`) additionally accepts `0` (= none) and `1` (= any). Names are matched
+    /// case-sensitively like upstream.
+    pub fn parse_request(s: &str, allow_numbers: bool) -> Option<Option<Self>> {
+        match s {
+            "0" if allow_numbers => Some(Some(Self::None)),
+            "1" if allow_numbers => Some(None),
+            "any" => Some(None),
+            "none" => Some(Some(Self::None)),
+            "brotli" => Some(Some(Self::Brotli)),
+            "lz4" => Some(Some(Self::Lz4)),
+            "zstd" => Some(Some(Self::Zstd)),
+            _ => None,
+        }
+    }
 }
 
 /// True O(1)-RAM chunk-streaming encoder for ADB Sync v2 (`zstd`, `lz4`, `brotli`, `none`).
@@ -1056,6 +1073,22 @@ pub fn decompress_buffer(data: &[u8], compression: SyncCompression) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_request_matches_aosp_parse_compression_type() {
+        assert_eq!(SyncCompression::parse_request("any", false), Some(None));
+        assert_eq!(SyncCompression::parse_request("none", false), Some(Some(SyncCompression::None)));
+        assert_eq!(SyncCompression::parse_request("zstd", false), Some(Some(SyncCompression::Zstd)));
+        assert_eq!(SyncCompression::parse_request("lz4", false), Some(Some(SyncCompression::Lz4)));
+        assert_eq!(SyncCompression::parse_request("brotli", false), Some(Some(SyncCompression::Brotli)));
+        // Numbers only for $ADB_COMPRESSION.
+        assert_eq!(SyncCompression::parse_request("0", false), None);
+        assert_eq!(SyncCompression::parse_request("1", false), None);
+        assert_eq!(SyncCompression::parse_request("0", true), Some(Some(SyncCompression::None)));
+        assert_eq!(SyncCompression::parse_request("1", true), Some(None));
+        assert_eq!(SyncCompression::parse_request("ZSTD", true), None);
+        assert_eq!(SyncCompression::parse_request("2", true), None);
+    }
 
     #[test]
     fn test_zstd_compression_roundtrip() {

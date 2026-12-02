@@ -74,13 +74,313 @@ impl RemoteStat {
 /// Outstanding SEND acknowledgements before the client blocks for one (AOSP pipelines too).
 const MAX_DEFERRED_ACKS: usize = 64;
 
+/// Set while a smart-terminal progress line is on screen without a trailing newline, so the
+/// CLI's final error line starts with `\r` like AOSP `LinePrinter::Print(ERROR)`.
+static PROGRESS_LINE_DANGLING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True if a progress line was left on the terminal without a newline.
+pub fn progress_line_dangling() -> bool {
+    PROGRESS_LINE_DANGLING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Port of AOSP `client/line_printer.cpp` (all output on stderr).
+///
+/// On a "smart terminal" (stderr is a tty and `$TERM` is set and not `dumb`) INFO lines overwrite
+/// each other (`\r` + elided text + `ESC[K`); otherwise only the last INFO line is kept and printed
+/// by [`LinePrinter::keep_info_line`]. `quiet` drops INFO lines entirely.
+pub struct LinePrinter {
+    smart_terminal: bool,
+    have_blank_line: bool,
+    info_line: String,
+    pub quiet: bool,
+}
+
+impl Default for LinePrinter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinePrinter {
+    pub fn new() -> Self {
+        let term_ok = std::env::var("TERM").map(|t| t != "dumb").unwrap_or(false);
+        let tty = unsafe { libc::isatty(libc::STDERR_FILENO) } == 1;
+        Self::with_terminal(tty && term_ok)
+    }
+
+    pub fn with_terminal(smart_terminal: bool) -> Self {
+        Self { smart_terminal, have_blank_line: true, info_line: String::new(), quiet: false }
+    }
+
+    fn out(&self, s: &str) {
+        use std::io::Write;
+        let mut e = std::io::stderr().lock();
+        let _ = e.write_all(s.as_bytes());
+        let _ = e.flush();
+    }
+
+    /// Render an INFO line exactly as AOSP would write it (`None` = nothing written now).
+    pub fn render_info(&mut self, to_print: &str, width: Option<usize>) -> Option<String> {
+        if self.quiet {
+            return None;
+        }
+        if !self.smart_terminal {
+            self.info_line = format!("{to_print}\n");
+            return None;
+        }
+        let shown = match width {
+            Some(w) if w > 0 => elide_middle(to_print, w),
+            _ => to_print.to_string(),
+        };
+        self.have_blank_line = false;
+        PROGRESS_LINE_DANGLING.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(format!("\r{shown}\x1b[K"))
+    }
+
+    pub fn print_info(&mut self, to_print: &str) {
+        let width = terminal_width();
+        if let Some(s) = self.render_info(to_print, width) {
+            self.out(&s);
+        }
+    }
+
+    /// ERROR / WARNING lines: always printed (with a leading `\r` on a smart terminal).
+    pub fn print_line(&mut self, to_print: &str) {
+        if self.smart_terminal {
+            self.out(&format!("\r{to_print}\n"));
+            self.have_blank_line = true;
+            PROGRESS_LINE_DANGLING.store(false, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.out(&format!("{to_print}\n"));
+        }
+    }
+
+    /// What `keep_info_line` writes (and resets).
+    pub fn take_keep_info_line(&mut self) -> String {
+        if self.smart_terminal {
+            let r = if self.have_blank_line { String::new() } else { "\n".to_string() };
+            self.have_blank_line = true;
+            PROGRESS_LINE_DANGLING.store(false, std::sync::atomic::Ordering::Relaxed);
+            r
+        } else {
+            std::mem::take(&mut self.info_line)
+        }
+    }
+
+    pub fn keep_info_line(&mut self) {
+        let s = self.take_keep_info_line();
+        if !s.is_empty() {
+            self.out(&s);
+        }
+    }
+}
+
+fn terminal_width() -> Option<usize> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(0, libc::TIOCGWINSZ as _, &mut ws) } == 0 && ws.ws_col > 0 {
+        Some(ws.ws_col as usize)
+    } else {
+        None
+    }
+}
+
+/// AOSP `ElideMiddle` (byte based, like upstream).
+pub fn elide_middle(s: &str, width: usize) -> String {
+    const MARGIN: usize = 3;
+    if s.len() + MARGIN > width && width >= MARGIN {
+        let elide = (width - MARGIN) / 2;
+        let b = s.as_bytes();
+        let mut r = String::from_utf8_lossy(&b[..elide.min(b.len())]).into_owned();
+        r.push_str("...");
+        r.push_str(&String::from_utf8_lossy(&b[b.len().saturating_sub(elide)..]));
+        r
+    } else {
+        s.to_string()
+    }
+}
+
+/// Direction of a transfer for the AOSP summary line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    Push,
+    Pull,
+}
+
+/// AOSP `TransferLedger`.
+#[derive(Debug, Clone)]
+pub struct TransferLedger {
+    start: std::time::Instant,
+    pub files_transferred: u64,
+    pub files_skipped: u64,
+    pub bytes_transferred: u64,
+    pub bytes_expected: u64,
+    pub expect_multiple_files: bool,
+    last_progress_str: String,
+    last_progress_time: Option<std::time::Instant>,
+}
+
+impl Default for TransferLedger {
+    fn default() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            files_transferred: 0,
+            files_skipped: 0,
+            bytes_transferred: 0,
+            bytes_expected: 0,
+            expect_multiple_files: false,
+            last_progress_str: String::new(),
+            last_progress_time: None,
+        }
+    }
+}
+
+impl TransferLedger {
+    fn same_counts(&self, o: &Self) -> bool {
+        self.files_transferred == o.files_transferred
+            && self.files_skipped == o.files_skipped
+            && self.bytes_transferred == o.bytes_transferred
+    }
+
+    /// AOSP `TransferRate()`: empty when nothing was transferred.
+    pub fn transfer_rate(&self, secs: f64) -> String {
+        if self.bytes_transferred == 0 || secs == 0.0 {
+            return String::new();
+        }
+        let rate = (self.bytes_transferred as f64 / secs) / (1024.0 * 1024.0);
+        format!(" {rate:.1} MB/s ({} bytes in {secs:.3}s)", self.bytes_transferred)
+    }
+
+    /// AOSP `ReportTransferRate` line (`$ANDROID_PRODUCT_OUT` prefix stripped from the name).
+    pub fn summary_line(&self, name: &str, direction: TransferDirection, secs: f64) -> String {
+        let mut out = String::new();
+        if !name.is_empty() {
+            let mut display = name;
+            if let Ok(po) = std::env::var("ANDROID_PRODUCT_OUT") {
+                display = display.strip_prefix(po.as_str()).unwrap_or(display);
+            }
+            out.push_str(display);
+            out.push_str(": ");
+        }
+        let n = self.files_transferred;
+        out.push_str(&format!(
+            "{n} file{} {}, {} skipped.",
+            if n == 1 { "" } else { "s" },
+            if direction == TransferDirection::Push { "pushed" } else { "pulled" },
+            self.files_skipped
+        ));
+        out.push_str(&self.transfer_rate(secs));
+        out
+    }
+
+    /// AOSP `ReportProgress` text (without the 100 ms throttle).
+    pub fn progress_line(&self, file: &str, copied: u64, total: u64) -> String {
+        let mut pct = "?".to_string();
+        if self.bytes_expected != 0 && self.bytes_transferred <= self.bytes_expected {
+            let p = self.bytes_transferred * 100 / self.bytes_expected;
+            if p <= 100 {
+                pct = format!("{p}%");
+            }
+        }
+        if copied > total || total == 0 {
+            format!("[{pct:>4}] {file}: {copied}/?")
+        } else if self.expect_multiple_files {
+            format!("[{pct:>4}] {file}: {}%", copied * 100 / total)
+        } else {
+            format!("[{pct:>4}] {file}")
+        }
+    }
+}
+
+/// CLI progress / summary reporting state of a [`SyncClient`] (AOSP `SyncConnection` ledgers).
+pub struct SyncReporter {
+    pub lp: LinePrinter,
+    current: TransferLedger,
+    global: TransferLedger,
+}
+
+impl SyncReporter {
+    pub fn new(quiet: bool) -> Self {
+        let mut lp = LinePrinter::new();
+        lp.quiet = quiet;
+        Self { lp, current: TransferLedger::default(), global: TransferLedger::default() }
+    }
+
+    fn new_transfer(&mut self) {
+        self.current = TransferLedger::default();
+    }
+
+    fn set_expected_total(&mut self, bytes: u64) {
+        self.current.bytes_expected = bytes;
+        self.current.expect_multiple_files = false;
+    }
+
+    fn set_expected_multiple(&mut self, bytes: u64) {
+        self.current.bytes_expected = bytes;
+        self.current.expect_multiple_files = true;
+    }
+
+    fn bytes(&mut self, n: u64) {
+        self.current.bytes_transferred += n;
+        self.global.bytes_transferred += n;
+    }
+
+    fn files(&mut self, n: u64) {
+        self.current.files_transferred += n;
+        self.global.files_transferred += n;
+    }
+
+    fn skipped(&mut self, n: u64) {
+        self.current.files_skipped += n;
+        self.global.files_skipped += n;
+    }
+
+    fn progress(&mut self, file: &str, copied: u64, total: u64) {
+        let now = std::time::Instant::now();
+        if let Some(t) = self.current.last_progress_time
+            && now < t + std::time::Duration::from_millis(100)
+        {
+            return;
+        }
+        let line = self.current.progress_line(file, copied, total);
+        if line != self.current.last_progress_str {
+            self.lp.print_info(&line);
+            self.current.last_progress_str = line;
+            self.current.last_progress_time = Some(now);
+        }
+    }
+
+    fn transfer_rate(&mut self, name: &str, dir: TransferDirection) {
+        let secs = self.current.start.elapsed().as_secs_f64();
+        let line = self.current.summary_line(name, dir, secs);
+        self.lp.print_info(&line);
+        self.lp.keep_info_line();
+    }
+
+    fn overall(&mut self, dir: TransferDirection) {
+        if !self.current.same_counts(&self.global) {
+            let secs = self.global.start.elapsed().as_secs_f64();
+            let line = self.global.summary_line("", dir, secs);
+            self.lp.print_info(&line);
+            self.lp.keep_info_line();
+        }
+    }
+
+    fn println(&mut self, line: &str) {
+        self.lp.print_info(line);
+        self.lp.keep_info_line();
+    }
+}
+
 pub struct SyncClient {
     client: HostClient,
     target: TransportTarget,
     stream: TcpStream,
     /// AOSP `deferred_acknowledgements`: remote paths whose SEND was written but whose OKAY/FAIL
     /// has not been read yet (pushes are pipelined instead of one round trip per file).
-    pending_acks: std::collections::VecDeque<String>,
+    pending_acks: std::collections::VecDeque<(String, String)>,
+    /// CLI progress/summary output (`None` = library mode: silent).
+    report: Option<SyncReporter>,
     pub supports_stat_v2: bool,
     pub supports_ls_v2: bool,
     pub supports_v2: bool,
@@ -123,6 +423,7 @@ impl SyncClient {
             target: target.clone(),
             stream,
             pending_acks: std::collections::VecDeque::new(),
+            report: None,
             supports_stat_v2,
             supports_ls_v2,
             supports_v2,
@@ -329,31 +630,47 @@ impl SyncClient {
         Ok(entries)
     }
 
-    async fn list_entries_auto(&mut self, path: &str) -> Result<Vec<(String, u32, i64)>> {
+    /// `(name, mode, mtime, size)` of every entry of `path` (LIS2 when available, else LIST).
+    async fn list_entries_auto(&mut self, path: &str) -> Result<Vec<(String, u32, i64, u64)>> {
         if self.supports_ls_v2 {
             let entries = self.list_v2(path).await?;
             Ok(entries
                 .into_iter()
                 .filter(|e| e.error == 0)
-                .map(|e| (e.name, e.mode, e.mtime))
+                .map(|e| (e.name, e.mode, e.mtime, e.size))
                 .collect())
         } else {
             let entries = self.list_v1(path).await?;
             Ok(entries
                 .into_iter()
-                .map(|e| (e.name, e.mode, e.mtime as i64))
+                .map(|e| (e.name, e.mode, e.mtime as i64, e.size as u64))
                 .collect())
+        }
+    }
+
+    /// Enable AOSP-style CLI output (live `[ NN%] file` progress on a smart terminal, per-source
+    /// and overall summary lines on stderr). `quiet` (`-q`) suppresses everything but errors.
+    pub fn enable_reporting(&mut self, quiet: bool) {
+        self.report = Some(SyncReporter::new(quiet));
+    }
+
+    /// AOSP `SyncConnection::Warning`.
+    fn warning(&mut self, msg: &str) {
+        let line = format!("adb: warning: {msg}");
+        match self.report.as_mut() {
+            Some(r) => r.lp.print_line(&line),
+            None => eprintln!("{line}"),
         }
     }
 
     /// Write bytes for an in-progress push; if writing fails (e.g. `BrokenPipe` because the
     /// device already sent `ID_FAIL` like `Read-only file system` and closed the stream), drain
     /// pending acknowledgements to surface the real remote `ID_FAIL` error verbatim.
-    async fn write_push_bytes(&mut self, bytes: &[u8], current_path: &str) -> Result<()> {
+    async fn write_push_bytes(&mut self, bytes: &[u8], ack: &(String, String)) -> Result<()> {
         match self.stream.write_all(bytes).await {
             Ok(()) => Ok(()),
             Err(io_err) => {
-                self.pending_acks.push_back(current_path.to_string());
+                self.pending_acks.push_back(ack.clone());
                 while !self.pending_acks.is_empty() {
                     match self.read_one_ack().await {
                         Ok(()) => continue,
@@ -366,15 +683,15 @@ impl SyncClient {
         }
     }
 
-    async fn write_data_chunks(&mut self, bytes: &[u8], current_path: &str) -> Result<()> {
+    async fn write_data_chunks(&mut self, bytes: &[u8], ack: &(String, String)) -> Result<()> {
         let mut rem = bytes;
         while !rem.is_empty() {
             let n = rem.len().min(SYNC_DATA_MAX);
             let mut hdr = [0u8; 8];
             hdr[0..4].copy_from_slice(&ID_DATA);
             hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            self.write_push_bytes(&hdr, current_path).await?;
-            self.write_push_bytes(&rem[..n], current_path).await?;
+            self.write_push_bytes(&hdr, ack).await?;
+            self.write_push_bytes(&rem[..n], ack).await?;
             rem = &rem[n..];
         }
         Ok(())
@@ -408,6 +725,7 @@ impl SyncClient {
             tokio::fs::symlink_metadata(local_path).await?
         };
         let is_symlink = meta.file_type().is_symlink();
+        let ack = (local_path.display().to_string(), remote_path.to_string());
 
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -424,9 +742,7 @@ impl SyncClient {
             .unwrap_or(0);
 
         if dry_run && !self.supports_dry_run {
-            return Err(HostError::Other(
-                "device does not support dry-run push (sendrecv_v2_dry_run_send); refusing to write files".into(),
-            ));
+            return Err(HostError::Other("dry-run not supported by the device".into()));
         }
         let effective_comp = if !self.supports_v2 || is_symlink {
             SyncCompression::None
@@ -483,20 +799,26 @@ impl SyncClient {
             };
             if data.len() > SYNC_DATA_MAX {
                 // Grew since stat(): fall back to chunked writes.
-                self.write_push_bytes(&req, remote_path).await?;
-                self.write_data_chunks(&data, remote_path).await?;
-                self.write_push_bytes(&done, remote_path).await?;
+                self.write_push_bytes(&req, &ack).await?;
+                self.write_data_chunks(&data, &ack).await?;
+                self.write_push_bytes(&done, &ack).await?;
             } else {
                 if !data.is_empty() {
                     push_data(&mut req, &data);
                 }
                 req.extend_from_slice(&done);
-                self.write_push_bytes(&req, remote_path).await?;
+                self.write_push_bytes(&req, &ack).await?;
             }
-            data.len() as u64
+            let n = data.len() as u64;
+            if let Some(r) = self.report.as_mut() {
+                r.bytes(n);
+                r.progress(remote_path, n, n);
+            }
+            n
         } else {
-            self.write_push_bytes(&req, remote_path).await?;
+            self.write_push_bytes(&req, &ack).await?;
             let mut file = File::open(local_path).await?;
+            let total_size = meta.len();
             let mut encoder = SyncStreamEncoder::new(effective_comp)
                 .map_err(|e| HostError::Other(format!("encoder init failed: {e}")))?;
             let mut raw_buf = vec![0u8; SYNC_DATA_MAX];
@@ -514,7 +836,11 @@ impl SyncClient {
                     .push_chunk(&raw_buf[..n], &mut enc_buf)
                     .map_err(|e| HostError::Other(format!("compression failed: {e}")))?;
                 if !enc_buf.is_empty() {
-                    self.write_data_chunks(&enc_buf, remote_path).await?;
+                    self.write_data_chunks(&enc_buf, &ack).await?;
+                }
+                if let Some(r) = self.report.as_mut() {
+                    r.bytes(n as u64);
+                    r.progress(remote_path, total_raw, total_size);
                 }
             }
             enc_buf.clear();
@@ -522,13 +848,16 @@ impl SyncClient {
                 .finish(&mut enc_buf)
                 .map_err(|e| HostError::Other(format!("compression finalize failed: {e}")))?;
             if !enc_buf.is_empty() {
-                self.write_data_chunks(&enc_buf, remote_path).await?;
+                self.write_data_chunks(&enc_buf, &ack).await?;
             }
-            self.write_push_bytes(&done, remote_path).await?;
+            self.write_push_bytes(&done, &ack).await?;
             total_raw
         };
 
-        self.pending_acks.push_back(remote_path.to_string());
+        if let Some(r) = self.report.as_mut() {
+            r.files(1);
+        }
+        self.pending_acks.push_back(ack);
         if self.pending_acks.len() >= MAX_DEFERRED_ACKS {
             self.read_one_ack().await?;
         }
@@ -544,7 +873,7 @@ impl SyncClient {
     }
 
     async fn read_one_ack(&mut self) -> Result<()> {
-        let Some(path) = self.pending_acks.pop_front() else {
+        let Some((from, to)) = self.pending_acks.pop_front() else {
             return Ok(());
         };
         let mut resp_hdr = [0u8; 8];
@@ -562,19 +891,20 @@ impl SyncClient {
             let mut msg = vec![0u8; len];
             self.stream.read_exact(&mut msg).await?;
             Err(HostError::Other(format!(
-                "failed to copy to '{path}': remote {}",
+                "failed to copy '{from}' to '{to}': remote {}",
                 String::from_utf8_lossy(&msg)
             )))
         } else {
             Err(HostError::Other(format!(
-                "unexpected push response: {:?}",
-                resp_id
+                "unexpected response from daemon: id = {:#x}",
+                u32::from_le_bytes(resp_id)
             )))
         }
     }
 
-    /// Push one or more local files/directories recursively to `remote_dst`
-    /// (supports basename joining into existing remote dirs, `--sync`, `-n` dry-run, symlinks).
+    /// Push one or more local files/directories recursively to `remote_dst` (AOSP
+    /// `do_sync_push`: basename joining into existing remote dirs, `--sync`, `-n` dry-run,
+    /// symlinks; one summary line per source plus an overall line when reporting is enabled).
     pub async fn push_paths(
         &mut self,
         sources: &[PathBuf],
@@ -591,7 +921,9 @@ impl SyncClient {
 
         let mut stats = TransferStats::default();
         for src in sources {
-            let meta = tokio::fs::metadata(src).await?;
+            let meta = tokio::fs::metadata(src).await.map_err(|e| {
+                HostError::Other(format!("cannot stat '{}': {}", src.display(), io_msg(&e)))
+            })?;
             let remote_target = if dst_is_dir {
                 let canon = if src.file_name().is_none() {
                     tokio::fs::canonicalize(src).await.unwrap_or_else(|_| src.clone())
@@ -609,30 +941,68 @@ impl SyncClient {
             };
 
             if meta.is_dir() {
-                self.push_dir_recursive(src, &remote_target, compression, opts, &mut stats)
-                    .await?;
-            } else if !meta.is_file() {
-                skip_special_file(src, &meta, &mut stats);
-            } else {
-                self.push_file_if_needed(
+                let mut label = src.display().to_string();
+                if !label.ends_with('/') {
+                    label.push('/');
+                }
+                self.copy_local_dir_remote(
                     src,
-                    &meta,
                     &remote_target,
+                    &label,
+                    opts.only_if_newer,
                     compression,
                     opts,
                     &mut stats,
-                    true,
                 )
                 .await?;
+            } else if !meta.is_file() {
+                self.warning(&format!(
+                    "skipping special file '{}' (mode = 0o{:o})",
+                    src.display(),
+                    mode_of(&meta)
+                ));
+            } else {
+                if let Some(r) = self.report.as_mut() {
+                    r.new_transfer();
+                    r.set_expected_total(meta.len());
+                }
+                let mut skip = false;
+                if opts.only_if_newer {
+                    // AOSP `sync_send(sync=true)`: skip when the remote mtime matches.
+                    let rstat = self.stat_auto(&remote_target, false).await?;
+                    if rstat.exists && rstat.mtime == mtime_of(&meta) {
+                        skip = true;
+                    }
+                }
+                if skip {
+                    stats.files_skipped += 1;
+                    if let Some(r) = self.report.as_mut() {
+                        r.skipped(1);
+                    }
+                } else {
+                    let n = self
+                        .push_single_with_flags(src, &remote_target, compression, opts.dry_run, true)
+                        .await?;
+                    stats.files_transferred += 1;
+                    stats.total_bytes += n;
+                }
+                let label = src.display().to_string();
+                if let Some(r) = self.report.as_mut() {
+                    r.transfer_rate(&label, TransferDirection::Push);
+                }
             }
         }
         // Surface any deferred per-file failure before reporting success.
         self.flush_acks().await?;
+        if let Some(r) = self.report.as_mut() {
+            r.overall(TransferDirection::Push);
+        }
         Ok(stats)
     }
 
-    /// Push the *contents* of `local_dir` into `remote_dir` (used by `adb sync` so
-    /// `$ANDROID_PRODUCT_OUT/system` maps to `/system`, never `/system/system`).
+    /// Push the *contents* of `local_dir` into `remote_dir` (AOSP `do_sync_sync`, used by
+    /// `adb sync` so `$ANDROID_PRODUCT_OUT/system` maps to `/system`, never `/system/system`).
+    /// Files whose remote size and mtime already match are skipped.
     pub async fn push_dir_contents(
         &mut self,
         local_dir: &Path,
@@ -641,9 +1011,26 @@ impl SyncClient {
     ) -> Result<TransferStats> {
         let compression = self.negotiate_compression(opts);
         let mut stats = TransferStats::default();
-        self.push_dir_recursive(local_dir, remote_dir, compression, opts, &mut stats)
-            .await?;
+        let mut label = local_dir.display().to_string();
+        if !label.ends_with('/') {
+            label.push('/');
+        }
+        self.copy_local_dir_remote(
+            local_dir,
+            remote_dir,
+            &label,
+            opts.only_if_newer,
+            compression,
+            opts,
+            &mut stats,
+        )
+        .await?;
         self.flush_acks().await?;
+        if !opts.list_only
+            && let Some(r) = self.report.as_mut()
+        {
+            r.overall(TransferDirection::Push);
+        }
         Ok(stats)
     }
 
@@ -692,14 +1079,24 @@ impl SyncClient {
         Ok(())
     }
 
-    async fn push_dir_recursive(
+    /// AOSP `copy_local_dir_remote`: build the file list, optionally skip files whose remote
+    /// size+mtime match (`check_timestamps`), then push (or `would push:` with `list_only`).
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_local_dir_remote(
         &mut self,
         local_dir: &Path,
         remote_dir: &str,
+        label: &str,
+        check_timestamps: bool,
         compression: SyncCompression,
         opts: &SyncTransferOptions,
         stats: &mut TransferStats,
     ) -> Result<()> {
+        if let Some(r) = self.report.as_mut() {
+            r.new_transfer();
+        }
+        // 1. Build the list (lstat semantics: symlinks are sent as links).
+        let mut files: Vec<(PathBuf, String, std::fs::Metadata)> = Vec::new();
         let mut stack = vec![(local_dir.to_path_buf(), remote_dir.to_string())];
         let mut empty_dirs = Vec::new();
         while let Some((cur_local, cur_remote)) = stack.pop() {
@@ -715,78 +1112,78 @@ impl SyncClient {
             children.sort();
             for child in children {
                 let meta = tokio::fs::symlink_metadata(&child).await?;
-                let name = child.file_name().unwrap().to_string_lossy();
+                let name = child.file_name().unwrap().to_string_lossy().into_owned();
                 let child_remote = join_remote_path(&cur_remote, &name);
                 if meta.is_dir() {
                     stack.push((child, child_remote));
                 } else if !meta.is_file() && !meta.file_type().is_symlink() {
                     // AOSP `should_push_file`: only regular files and symlinks.
-                    skip_special_file(&child, &meta, stats);
+                    self.warning(&format!(
+                        "skipping special file '{}' (mode = 0o{:o})",
+                        child.display(),
+                        mode_of(&meta)
+                    ));
+                    stats.files_skipped += 1;
                 } else {
-                    self.push_file_if_needed(
-                        &child,
-                        &meta,
-                        &child_remote,
-                        compression,
-                        opts,
-                        stats,
-                        false,
-                    )
-                    .await?;
+                    files.push((child, child_remote, meta));
                 }
             }
         }
-        if !empty_dirs.is_empty() {
+        // 2. `--sync` / `adb sync`: skip files whose remote size and mtime match.
+        let mut skip = vec![false; files.len()];
+        if check_timestamps {
+            for (i, (_, rpath, meta)) in files.iter().enumerate() {
+                // Symlinks are always re-sent (radb behaviour kept for existing callers).
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let rstat = self.stat_auto(rpath, false).await?;
+                if rstat.exists && rstat.size == meta.len() && rstat.mtime == mtime_of(meta) {
+                    skip[i] = true;
+                }
+            }
+        }
+        let expected: u64 = files
+            .iter()
+            .zip(&skip)
+            .filter(|(_, s)| !**s)
+            .map(|((_, _, m), _)| m.len())
+            .sum();
+        if let Some(r) = self.report.as_mut() {
+            r.set_expected_multiple(expected);
+        }
+        if !empty_dirs.is_empty() && !opts.list_only && !opts.dry_run {
+            self.create_remote_dirs(&empty_dirs).await?;
+        }
+        // 3. Transfer.
+        let mut skipped = 0u64;
+        for ((lpath, rpath, _), skip) in files.iter().zip(skip) {
+            if skip {
+                skipped += 1;
+                continue;
+            }
             if opts.list_only {
-                for d in &empty_dirs {
-                    println!("would mkdir: {d}");
+                let line = format!("would push: {} -> {rpath}", lpath.display());
+                match self.report.as_mut() {
+                    Some(r) => r.println(&line),
+                    None => println!("{line}"),
                 }
-            } else if !opts.dry_run {
-                self.create_remote_dirs(&empty_dirs).await?;
+                continue;
             }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn push_file_if_needed(
-        &mut self,
-        local_path: &Path,
-        local_meta: &std::fs::Metadata,
-        remote_path: &str,
-        compression: SyncCompression,
-        opts: &SyncTransferOptions,
-        stats: &mut TransferStats,
-        follow_symlinks: bool,
-    ) -> Result<()> {
-        if opts.only_if_newer && !local_meta.file_type().is_symlink() {
-            let local_mtime = local_meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let rstat = self.stat_auto(remote_path, false).await?;
-            let remote_is_reg = (rstat.mode & S_IFMT) == 0o100000;
-            if rstat.exists
-                && remote_is_reg
-                && rstat.size == local_meta.len()
-                && rstat.mtime >= local_mtime
-            {
-                stats.files_skipped += 1;
-                return Ok(());
-            }
-        }
-        if opts.list_only {
-            println!("would push: {} -> {remote_path}", local_path.display());
+            let n = self
+                .push_single_with_flags(lpath, rpath, compression, opts.dry_run, false)
+                .await?;
             stats.files_transferred += 1;
-            return Ok(());
+            stats.total_bytes += n;
         }
-        let n = self
-            .push_single_with_flags(local_path, remote_path, compression, opts.dry_run, follow_symlinks)
-            .await?;
-        stats.files_transferred += 1;
-        stats.total_bytes += n;
+        stats.files_skipped += skipped;
+        if let Some(r) = self.report.as_mut() {
+            r.skipped(skipped);
+        }
+        self.flush_acks().await?;
+        if let Some(r) = self.report.as_mut() {
+            r.transfer_rate(label, TransferDirection::Push);
+        }
         Ok(())
     }
 
@@ -797,7 +1194,7 @@ impl SyncClient {
         local_path: &Path,
         compression: SyncCompression,
     ) -> Result<()> {
-        self.pull_single_with_meta(remote_path, local_path, compression, None)
+        self.pull_single_with_meta(remote_path, local_path, compression, None, 0)
             .await
             .map(|_| ())
     }
@@ -808,10 +1205,12 @@ impl SyncClient {
         local_path: &Path,
         compression: SyncCompression,
         preserve_stat: Option<RemoteStat>,
+        expected_size: u64,
     ) -> Result<u64> {
         self.flush_acks().await?;
         let comp = self.send_recv_request(remote_path, compression).await?;
-        self.receive_file(local_path, comp, preserve_stat).await
+        self.receive_file(remote_path, local_path, comp, preserve_stat, expected_size)
+            .await
     }
 
     /// Write a RECV/RCV2 request; returns the compression actually requested.
@@ -853,9 +1252,11 @@ impl SyncClient {
     /// Read one RECV reply (DATA... DONE | FAIL) into `local_path`.
     async fn receive_file(
         &mut self,
+        remote_path: &str,
         local_path: &Path,
         effective_comp: SyncCompression,
         preserve_stat: Option<RemoteStat>,
+        expected_size: u64,
     ) -> Result<u64> {
         if let Some(parent) = local_path.parent()
             && !parent.as_os_str().is_empty()
@@ -868,6 +1269,11 @@ impl SyncClient {
             .map_err(|e| HostError::Other(format!("decoder init failed: {e}")))?;
         let mut total_written = 0u64;
         let mut hdr = [0u8; 8];
+        let open_local = |p: &Path| {
+            open_pull_output_file(p).map_err(|e| {
+                HostError::Other(format!("cannot create '{}': {}", p.display(), io_msg(&e)))
+            })
+        };
 
         loop {
             self.stream.read_exact(&mut hdr).await?;
@@ -877,14 +1283,14 @@ impl SyncClient {
             if id == ID_DATA {
                 if len > SYNC_DATA_MAX {
                     return Err(HostError::Other(format!(
-                        "pull DATA chunk length {len} exceeds SYNC_DATA_MAX ({SYNC_DATA_MAX})"
+                        "msg.data.size too large: {len} (max {SYNC_DATA_MAX})"
                     )));
                 }
                 let mut chunk = vec![0u8; len];
                 self.stream.read_exact(&mut chunk).await?;
 
                 if local_file.is_none() {
-                    local_file = Some(open_pull_output_file(local_path)?);
+                    local_file = Some(open_local(local_path)?);
                 }
                 // Stream decoded slices (each <= 64 KiB) straight to disk: O(1) RAM even for
                 // highly-compressible / sparse files.
@@ -897,11 +1303,15 @@ impl SyncClient {
                         written_now += slice.len() as u64;
                         Ok(())
                     })
-                    .map_err(|e| HostError::Other(format!("decompression failed: {e}")))?;
+                    .map_err(|e| HostError::Other(format!("decompress failed: {e}")))?;
                 total_written += written_now;
+                if let Some(r) = self.report.as_mut() {
+                    r.bytes(written_now);
+                    r.progress(remote_path, total_written, expected_size);
+                }
             } else if id == ID_DONE {
                 if local_file.is_none() {
-                    local_file = Some(open_pull_output_file(local_path)?);
+                    local_file = Some(open_local(local_path)?);
                 }
                 let f = local_file.as_mut().unwrap();
                 let mut written_now = 0u64;
@@ -912,8 +1322,11 @@ impl SyncClient {
                         written_now += slice.len() as u64;
                         Ok(())
                     })
-                    .map_err(|e| HostError::Other(format!("decompression finalize failed: {e}")))?;
+                    .map_err(|e| HostError::Other(format!("decompress failed: {e}")))?;
                 total_written += written_now;
+                if let Some(r) = self.report.as_mut() {
+                    r.bytes(written_now);
+                }
                 break;
             } else if id == ID_FAIL {
                 if len > MAX_SYNC_FAIL_MSG_LEN {
@@ -924,7 +1337,8 @@ impl SyncClient {
                 let mut msg = vec![0u8; len];
                 self.stream.read_exact(&mut msg).await?;
                 return Err(HostError::Other(format!(
-                    "remote pull failed: {}",
+                    "failed to copy '{remote_path}' to '{}': remote {}",
+                    local_path.display(),
                     String::from_utf8_lossy(&msg)
                 )));
             } else {
@@ -957,12 +1371,16 @@ impl SyncClient {
                 }
             }
         }
+        if let Some(r) = self.report.as_mut() {
+            r.files(1);
+        }
 
         Ok(total_written)
     }
 
-    /// Pull one or more remote files/directories recursively into `local_dst`
-    /// (supports basename joining into existing local dirs, `-a` archive mode).
+    /// Pull one or more remote files/directories recursively into `local_dst` (AOSP
+    /// `do_sync_pull`: basename joining into existing local dirs, `-a` archive mode, one summary
+    /// line per source plus an overall line when reporting is enabled).
     pub async fn pull_paths(
         &mut self,
         remote_sources: &[String],
@@ -1004,43 +1422,74 @@ impl SyncClient {
 
             if rstat.is_dir() {
                 stats.source_is_dir = true;
-                self.pull_dir_recursive(remote_src, &local_target, compression, opts, &mut stats)
+                let mut label = remote_src.clone();
+                if !label.ends_with('/') {
+                    label.push('/');
+                }
+                self.pull_dir_recursive(remote_src, &local_target, &label, compression, opts, &mut stats)
                     .await?;
+            } else if !is_pullable_mode(rstat.mode) {
+                self.warning(&format!(
+                    "skipping special file '{remote_src}' (mode = 0o{:o})",
+                    rstat.mode
+                ));
             } else {
+                if let Some(r) = self.report.as_mut() {
+                    r.new_transfer();
+                    r.set_expected_total(rstat.size);
+                }
                 let meta_opt = if opts.preserve_meta {
                     Some(rstat)
                 } else {
                     None
                 };
                 let n = self
-                    .pull_single_with_meta(remote_src, &local_target, compression, meta_opt)
+                    .pull_single_with_meta(remote_src, &local_target, compression, meta_opt, rstat.size)
                     .await?;
                 stats.files_transferred += 1;
                 stats.total_bytes += n;
+                if let Some(r) = self.report.as_mut() {
+                    r.transfer_rate(remote_src, TransferDirection::Pull);
+                }
             }
+        }
+        if let Some(r) = self.report.as_mut() {
+            r.overall(TransferDirection::Pull);
         }
         Ok(stats)
     }
 
+    /// AOSP `copy_remote_dir_local`: build the complete remote file list first (so the overall
+    /// percentage is known), then pipeline the RECVs.
     async fn pull_dir_recursive(
         &mut self,
         remote_dir: &str,
         local_dir: &Path,
+        label: &str,
         compression: SyncCompression,
         opts: &SyncTransferOptions,
         stats: &mut TransferStats,
     ) -> Result<()> {
+        if let Some(r) = self.report.as_mut() {
+            r.new_transfer();
+            r.lp.print_info("pull: building file list...");
+        }
         // Depth bound guards against symlink loops (directory symlinks are followed like AOSP).
         const MAX_SYMLINK_DIR_DEPTH: usize = 32;
         let mut stack = vec![(remote_dir.to_string(), local_dir.to_path_buf(), 0usize)];
+        // (remote, local, preserved stat, expected size)
+        let mut files: Vec<(String, PathBuf, Option<RemoteStat>, u64)> = Vec::new();
+        let mut skipped = 0u64;
         while let Some((cur_remote, cur_local, link_depth)) = stack.pop() {
-            tokio::fs::create_dir_all(&cur_local).await?;
+            tokio::fs::create_dir_all(&cur_local).await.map_err(|e| {
+                HostError::Other(format!(
+                    "failed to create directory '{}': {}",
+                    cur_local.display(),
+                    io_msg(&e)
+                ))
+            })?;
             let entries = self.list_entries_auto(&cur_remote).await?;
-            // Classify first (symlinks need a STAT), then pipeline the RECVs of all files of
-            // this directory: the device answers sync requests in order, so up to
-            // PULL_PIPELINE requests are kept in flight instead of one round trip per file.
-            let mut files: Vec<(String, PathBuf, Option<RemoteStat>)> = Vec::new();
-            for (name, mode, mtime) in entries {
+            for (name, mode, mtime, size) in entries {
                 if name == "." || name == ".." {
                     continue;
                 }
@@ -1060,49 +1509,58 @@ impl SyncClient {
                         if link_depth < MAX_SYMLINK_DIR_DEPTH {
                             stack.push((child_remote, child_local, link_depth + 1));
                         } else {
-                            eprintln!("adb: warning: skipping deep symlink loop '{child_remote}'");
-                            stats.files_skipped += 1;
+                            self.warning(&format!("skipping deep symlink loop '{child_remote}'"));
+                            skipped += 1;
                         }
                     } else if st.exists && !is_pullable_mode(st.mode) {
-                        eprintln!(
-                            "adb: warning: skipping special file '{child_remote}' (mode = 0o{:o})",
-                            st.mode & 0o7777
-                        );
-                        stats.files_skipped += 1;
+                        self.warning(&format!(
+                            "skipping special file '{child_remote}' (mode = 0o{:o})",
+                            st.mode
+                        ));
+                        skipped += 1;
                     } else if st.exists {
                         let meta_opt = if opts.preserve_meta { Some(st) } else { None };
-                        files.push((child_remote, child_local, meta_opt));
+                        files.push((child_remote, child_local, meta_opt, st.size));
                     }
                 } else if !is_pullable_mode(mode) {
-                    eprintln!(
-                        "adb: warning: skipping special file '{child_remote}' (mode = 0o{:o})",
-                        mode & 0o7777
-                    );
-                    stats.files_skipped += 1;
+                    self.warning(&format!(
+                        "skipping special file '{child_remote}' (mode = 0o{mode:o})"
+                    ));
+                    skipped += 1;
                 } else {
                     let meta_opt = opts.preserve_meta.then_some(RemoteStat {
                         exists: true,
                         mode,
-                        size: 0,
+                        size,
                         mtime,
                     });
-                    files.push((child_remote, child_local, meta_opt));
+                    files.push((child_remote, child_local, meta_opt, size));
                 }
             }
-            const PULL_PIPELINE: usize = 32;
-            let mut comps = std::collections::VecDeque::new();
-            let mut sent = 0usize;
-            for idx in 0..files.len() {
-                while sent < files.len() && sent < idx + PULL_PIPELINE {
-                    comps.push_back(self.send_recv_request(&files[sent].0, compression).await?);
-                    sent += 1;
-                }
-                let comp = comps.pop_front().expect("request sent");
-                let (_, local, meta) = &files[idx];
-                let n = self.receive_file(local, comp, *meta).await?;
-                stats.files_transferred += 1;
-                stats.total_bytes += n;
+        }
+        if let Some(r) = self.report.as_mut() {
+            r.set_expected_multiple(files.iter().map(|f| f.3).sum());
+        }
+        // The device answers sync requests in order, so up to PULL_PIPELINE requests are kept
+        // in flight instead of one round trip per file.
+        const PULL_PIPELINE: usize = 32;
+        let mut comps = std::collections::VecDeque::new();
+        let mut sent = 0usize;
+        for idx in 0..files.len() {
+            while sent < files.len() && sent < idx + PULL_PIPELINE {
+                comps.push_back(self.send_recv_request(&files[sent].0, compression).await?);
+                sent += 1;
             }
+            let comp = comps.pop_front().expect("request sent");
+            let (remote, local, meta, size) = &files[idx];
+            let n = self.receive_file(remote, local, comp, *meta, *size).await?;
+            stats.files_transferred += 1;
+            stats.total_bytes += n;
+        }
+        stats.files_skipped += skipped;
+        if let Some(r) = self.report.as_mut() {
+            r.skipped(skipped);
+            r.transfer_rate(label, TransferDirection::Pull);
         }
         Ok(())
     }
@@ -1172,18 +1630,79 @@ fn is_pullable_mode(mode: u32) -> bool {
     matches!(mode & S_IFMT, 0o100000 | 0o060000 | 0o020000)
 }
 
-/// AOSP `should_push_file` rejection: warn and count as skipped.
-fn skip_special_file(path: &Path, meta: &std::fs::Metadata, stats: &mut TransferStats) {
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
-    let mode = {
+    {
         use std::os::unix::fs::MetadataExt;
-        meta.mode() & 0o7777
-    };
+        meta.mode()
+    }
     #[cfg(not(unix))]
-    let mode = {
+    {
         let _ = meta;
         0
-    };
-    eprintln!("adb: warning: skipping special file '{}' (mode = 0o{mode:o})", path.display());
-    stats.files_skipped += 1;
+    }
+}
+
+fn mtime_of(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `strerror`-style text of an I/O error (without Rust's ` (os error N)` suffix).
+fn io_msg(e: &std::io::Error) -> String {
+    let t = e.to_string();
+    t.split(" (os error").next().unwrap_or(&t).to_string()
+}
+
+#[cfg(test)]
+mod line_printer_tests {
+    use super::*;
+
+    #[test]
+    fn dumb_terminal_keeps_only_the_last_info_line() {
+        let mut lp = LinePrinter::with_terminal(false);
+        assert_eq!(lp.render_info("[ 10%] /sdcard/a", Some(80)), None);
+        assert_eq!(lp.render_info("a: 1 file pushed, 0 skipped.", Some(80)), None);
+        assert_eq!(lp.take_keep_info_line(), "a: 1 file pushed, 0 skipped.\n");
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn smart_terminal_overwrites_and_elides() {
+        let mut lp = LinePrinter::with_terminal(true);
+        assert_eq!(lp.render_info("[ 10%] x", Some(80)).unwrap(), "\r[ 10%] x\x1b[K");
+        assert_eq!(lp.render_info("0123456789", Some(9)).unwrap(), "\r012...789\x1b[K");
+        assert_eq!(lp.take_keep_info_line(), "\n");
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn quiet_drops_info_lines() {
+        let mut lp = LinePrinter::with_terminal(true);
+        lp.quiet = true;
+        assert_eq!(lp.render_info("x", Some(80)), None);
+        assert_eq!(lp.take_keep_info_line(), "");
+    }
+
+    #[test]
+    fn ledger_lines_match_aosp() {
+        let mut l = TransferLedger::default();
+        assert_eq!(l.summary_line("d/", TransferDirection::Push, 1.0), "d/: 0 files pushed, 0 skipped.");
+        l.files_transferred = 1;
+        l.bytes_transferred = 1024 * 1024;
+        assert_eq!(
+            l.summary_line("f", TransferDirection::Pull, 2.0),
+            "f: 1 file pulled, 0 skipped. 0.5 MB/s (1048576 bytes in 2.000s)"
+        );
+        l.bytes_expected = 4 * 1024 * 1024;
+        assert_eq!(l.progress_line("/sdcard/f", 10, 100), "[ 25%] /sdcard/f");
+        l.expect_multiple_files = true;
+        assert_eq!(l.progress_line("/sdcard/f", 10, 100), "[ 25%] /sdcard/f: 10%");
+        assert_eq!(l.progress_line("/proc/x", 10, 0), "[ 25%] /proc/x: 10/?");
+        l.bytes_expected = 0;
+        assert_eq!(l.progress_line("f", 1, 2), "[   ?] f: 50%");
+    }
 }
