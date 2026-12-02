@@ -358,82 +358,61 @@ impl ServiceHandler {
     pub async fn handle_framebuffer(stream: DeviceStream) {
         let (mut stream_r, stream_w) = stream.split();
 
-        // Stream `/system/bin/screencap` incrementally (avoids 33+ MiB RAM spike, cancels on peer
-        // CLSE, validates format/dataspace, and handles legacy 12B vs Android 10+ 16B headers).
+        // AOSP `framebuffer_service`: exec `screencap`, read `w, h, format, colorSpace`, map the
+        // format to an `fbinfo` v2 header (unknown format: close without output), then relay
+        // exactly `size` pixel bytes. Pre-Q `screencap` writes no colorSpace word.
         if std::path::Path::new("/system/bin/screencap").exists()
             && let Ok(mut child) = tokio::process::Command::new("/system/bin/screencap")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
         {
-            let mut stdout = child.stdout.take();
-            if let Some(ref mut out) = stdout {
-                let mut hdr_buf = [0u8; 16];
-                let mut filled = 0usize;
-                let mut peer_closed = false;
-                while filled < 16 {
-                    tokio::select! {
-                        r = out.read(&mut hdr_buf[filled..]) => match r {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => filled += n,
-                        },
-                        msg = stream_r.recv() => {
-                            if msg.is_none() {
-                                peer_closed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !peer_closed && filled >= 12 {
-                    let width = u32::from_le_bytes(hdr_buf[0..4].try_into().unwrap());
-                    let height = u32::from_le_bytes(hdr_buf[4..8].try_into().unwrap());
-                    let format = u32::from_le_bytes(hdr_buf[8..12].try_into().unwrap());
-                    let (bpp, color_space) = if filled == 16 {
-                        let ds = u32::from_le_bytes(hdr_buf[12..16].try_into().unwrap());
-                        (fb_format_bpp(format), fb_dataspace_to_colorspace(ds))
-                    } else {
-                        (fb_format_bpp(format), 0u32)
-                    };
-                    let bytes_per_pixel = (bpp / 8).max(2);
-                    let total_pixels = width
-                        .saturating_mul(height)
-                        .saturating_mul(bytes_per_pixel);
-                    let fb_hdr = encode_fb_v2_header_fmt(width, height, total_pixels, format, color_space);
+            let legacy = crate::android_os::get_android_property_sync("ro.build.version.sdk")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|sdk| sdk < 29);
+            let hdr_len = if legacy { 12 } else { 16 };
+            let mut peer_closed = false;
+            if let Some(mut out) = child.stdout.take() {
+                let mut hdr = [0u8; 16];
+                let read_hdr = async {
+                    out.read_exact(&mut hdr[..hdr_len]).await.is_ok()
+                };
+                let got = tokio::select! {
+                    ok = read_hdr => ok,
+                    _ = wait_peer_close(&mut stream_r) => { peer_closed = true; false }
+                };
+                let word = |i: usize| u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap());
+                if got
+                    && let Some(fb_hdr) =
+                        encode_fbinfo(word(0), word(1), word(2), if legacy { 0 } else { word(3) })
+                {
+                    let size = u32::from_le_bytes(fb_hdr[12..16].try_into().unwrap()) as u64;
                     if stream_w.send(Bytes::copy_from_slice(&fb_hdr)).await.is_ok() {
-                        // Legacy Android < 10 emits a 12-byte header (bytes 12..16 are pixels);
-                        // Android 10+ emits a 16-byte header (`width, height, format, dataspace`).
+                        let mut left = size;
                         let mut buf = vec![0u8; 64 * 1024];
-                        loop {
+                        while left > 0 {
+                            let want = (buf.len() as u64).min(left) as usize;
                             tokio::select! {
-                                r = out.read(&mut buf) => match r {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(n) => {
-                                        if stream_w.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                                            peer_closed = true;
-                                            break;
-                                        }
-                                    }
-                                },
-                                msg = stream_r.recv() => {
-                                    if msg.is_none() {
+                                r = out.read_exact(&mut buf[..want]) => {
+                                    if r.is_err() { break; }
+                                    if stream_w.send(Bytes::copy_from_slice(&buf[..want])).await.is_err() {
                                         peer_closed = true;
                                         break;
                                     }
+                                    left -= want as u64;
                                 }
+                                _ = wait_peer_close(&mut stream_r) => { peer_closed = true; break; }
                             }
                         }
                     }
                 }
-                if peer_closed {
-                    let _ = child.start_kill();
-                }
             }
-            drop(stdout);
-            let _ = child.wait().await;
+            if peer_closed {
+                let _ = child.start_kill();
+            }
             stream_w.close().await;
+            let _ = child.wait().await;
             return;
         }
 
@@ -505,25 +484,30 @@ impl ServiceHandler {
             Some(b) => std::ffi::OsStr::from_bytes(&b).to_os_string(),
             None => spec.command.clone().into(),
         };
-        if spec.use_pty {
-            match crate::pty::spawn_pty_shell(&cmd_os, spec.term.as_deref()) {
-                Ok((pty, child)) => {
-                    Self::pump_pty_shell(pty, child, spec.is_v2, stream).await;
-                    return;
-                }
-                Err(e) => {
-                    tracing::debug!("PTY allocation failed ({e}); falling back to pipe shell");
-                }
-            }
+        // AOSP: `TERM` is set only when non-empty (`exec:` → `None`, leave it alone).
+        let term = spec.term.as_deref().filter(|t| !t.is_empty());
+        // AOSP `StartSubprocess`: without the shell protocol every subprocess runs on a PTY
+        // (raw for non-interactive commands) so the child gets SIGHUP when the stream closes.
+        if !spec.is_v2 || spec.use_pty {
+            Self::run_pty_subprocess(&cmd_os, term, !spec.use_pty, spec.is_v2, stream).await;
+            return;
         }
-        Self::handle_pipe_shell(
-            &cmd_os,
-            spec.is_v2,
-            spec.is_exec,
-            spec.term.as_deref(),
-            stream,
-        )
-        .await;
+        Self::handle_pipe_shell(&cmd_os, spec.is_v2, spec.is_exec, term, stream).await;
+    }
+
+    /// AOSP `StartSubprocess(cmd, terminal_type, kRaw|kPty, protocol)` on a PTY (`raw` =
+    /// `make_pty_raw`). Spawn failures are reported like AOSP `ReportError`.
+    pub async fn run_pty_subprocess(
+        cmd: &std::ffi::OsStr,
+        term: Option<&str>,
+        raw: bool,
+        is_v2: bool,
+        stream: DeviceStream,
+    ) {
+        match crate::pty::spawn_pty_shell(cmd, term, raw) {
+            Ok((pty, child)) => Self::pump_pty_shell(pty, child, is_v2, stream).await,
+            Err(e) => report_subprocess_error(&spawn_error_message(&e), is_v2, stream).await,
+        }
     }
 
     async fn pump_pty_shell(
@@ -576,15 +560,9 @@ impl ServiceHandler {
                                         }
                                     }
                                     ShellPacketId::CloseStdin => {
-                                        // Only inject VEOF when the PTY is in canonical (ICANON)
-                                        // mode; in raw mode (e.g. editors) ^D is a normal keystroke.
-                                        if pty_in.is_canonical() {
-                                            let eof = pty_in.veof_char();
-                                            if pty_in.write_all(&[eof]).await.is_err() {
-                                                peer_closed = false;
-                                                break 'input;
-                                            }
-                                        }
+                                        // AOSP: "PTYs can't close just input, so rather than
+                                        // close the FD and risk losing subprocess output, leave
+                                        // it open."
                                     }
                                     _ => {}
                                 }
@@ -650,6 +628,15 @@ impl ServiceHandler {
         if aborted_by_peer {
             crate::pty::terminate_child_tree(&mut child, child_pid).await;
             out_task.abort();
+        } else if !is_v2 {
+            // AOSP (no protocol): the PTY master *is* the local socket; EIO on it closes the
+            // stream right away, and the subprocess thread reaps the child independently.
+            stream_w.close().await;
+            in_task.abort();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return;
         }
 
         // Race `child.wait()` against `peer_closed_rx` so a backgrounded child that closed the
@@ -713,10 +700,12 @@ impl ServiceHandler {
             .stdout(std::process::Stdio::piped())
             .stderr(stderr_cfg)
             .kill_on_drop(true);
+        crate::seclog::log_shell_command(cmd.as_encoded_bytes());
         #[cfg(unix)]
         unsafe {
             command.pre_exec(move || {
                 let _ = libc::setsid();
+                crate::pty::child_raise_oom_score_adj();
                 if merge_stderr && libc::dup2(1, 2) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -728,20 +717,8 @@ impl ServiceHandler {
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
-                let err_msg = format!("failed to spawn shell: {e}\n");
-                if is_v2 {
-                    let mut payload = Vec::with_capacity(err_msg.len() + 11);
-                    payload.extend_from_slice(&encode_shell_header(
-                        ShellPacketId::Stderr,
-                        err_msg.len() as u32,
-                    ));
-                    payload.extend_from_slice(err_msg.as_bytes());
-                    payload.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
-                    payload.push(1u8);
-                    let _ = stream_w.send(Bytes::from(payload)).await;
-                } else {
-                    let _ = stream_w.send(Bytes::from(err_msg)).await;
-                }
+                tracing::error!("failed to start subprocess: {}", spawn_error_message(&e));
+                report_error_on(&stream_w, &spawn_error_message(&e), is_v2).await;
                 stream_w.close().await;
                 return;
             }
@@ -1146,6 +1123,67 @@ impl ServiceHandler {
     }
 }
 
+/// On a device (`/system/bin/sh` + the service binary present) AOSP runs `remount:`,
+/// `backup:`, `restore:` and `*-verity:` as `sh -c <cmd>` on a raw PTY: returns that command.
+/// Off-device (or on legacy devices without the binary) the in-process fallbacks are used.
+pub fn aosp_subprocess_command(binary: &str, cmd: &str) -> Option<String> {
+    (crate::android_os::is_android()
+        && std::path::Path::new("/system/bin/sh").exists()
+        && std::path::Path::new(binary).exists())
+    .then(|| cmd.to_string())
+}
+
+/// AOSP `spin_service`: on debuggable builds make the event loop spin forever (testing aid).
+impl ServiceHandler {
+    pub fn handle_spin(debuggable: bool) -> String {
+        if !debuggable {
+            return "refusing to spin on non-debuggable build\n".to_string();
+        }
+        tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        "spinning\n".to_string()
+    }
+}
+
+/// AOSP `ForkAndExec` error text for a failed exec of the shell.
+pub(crate) fn spawn_error_message(e: &std::io::Error) -> String {
+    let msg = crate::pty::strerror(e);
+    if e.raw_os_error().is_some() {
+        format!("exec '/system/bin/sh' failed: {msg}")
+    } else {
+        msg
+    }
+}
+
+/// AOSP `ReportError(protocol, message)`: `error: <message>\n`, plus (shell protocol) as a
+/// stderr packet followed by exit code 126.
+pub(crate) fn encode_subprocess_error(message: &str, is_v2: bool) -> Vec<u8> {
+    let buf = format!("error: {message}\n");
+    if !is_v2 {
+        return buf.into_bytes();
+    }
+    let mut out = Vec::with_capacity(buf.len() + 11);
+    out.extend_from_slice(&encode_shell_header(ShellPacketId::Stderr, buf.len() as u32));
+    out.extend_from_slice(buf.as_bytes());
+    out.extend_from_slice(&encode_shell_header(ShellPacketId::Exit, 1));
+    out.push(126);
+    out
+}
+
+async fn report_error_on(w: &crate::stream::DeviceStreamWrite, message: &str, is_v2: bool) {
+    let _ = w.send(Bytes::from(encode_subprocess_error(message, is_v2))).await;
+}
+
+async fn report_subprocess_error(message: &str, is_v2: bool, stream: DeviceStream) {
+    tracing::error!("failed to start subprocess: {message}");
+    let (_r, w) = stream.split();
+    report_error_on(&w, message, is_v2).await;
+    w.close().await;
+}
+
 fn truncate_utf8(s: &mut String, max: usize) {
     if s.len() > max {
         let mut cut = max;
@@ -1253,68 +1291,37 @@ where
     stream_w.close().await;
 }
 
-/// Map Android `PixelFormat` to bits-per-pixel (`framebuffer_service.cpp`).
-fn fb_format_bpp(format: u32) -> u32 {
-    match format {
-        1 | 2 | 5 => 32, // RGBA_8888, RGBX_8888, BGRA_8888
-        3 => 24,         // RGB_888
-        4 => 16,         // RGB_565
-        _ => 32,
-    }
+/// Wait until the peer closes the stream (ignoring any data it sends).
+async fn wait_peer_close(r: &mut crate::stream::DeviceStreamRead) {
+    while r.recv().await.is_some() {}
 }
 
-/// Map Android HAL `Dataspace` to AOSP framebuffer v2 `color_space`.
-fn fb_dataspace_to_colorspace(dataspace: u32) -> u32 {
-    // HAL_DATASPACE_STANDARD_DCI_P3 = 10 << 16, SRGB = 1 << 16 (or v0 SRGB = 142671872).
-    if dataspace == 143_261_696 || ((dataspace >> 16) & 0x3f) == 10 {
-        2 // Display P3
-    } else if dataspace != 0 {
-        1 // sRGB
-    } else {
-        0 // unknown
-    }
-}
-
-/// Encode AOSP framebuffer v2 56-byte header (14 little-endian `u32` fields per `framebuffer_service.cpp`).
-fn encode_fb_v2_header(width: u32, height: u32, size: u32) -> [u8; 56] {
-    encode_fb_v2_header_fmt(width, height, size, 1, 0)
-}
-
-fn encode_fb_v2_header_fmt(
-    width: u32,
-    height: u32,
-    size: u32,
-    format: u32,
-    color_space: u32,
-) -> [u8; 56] {
-    let (bpp, r_off, r_len, g_off, g_len, b_off, b_len, a_off, a_len) = match format {
-        2 => (32, 0, 8, 8, 8, 16, 8, 24, 0),  // RGBX_8888
-        3 => (24, 0, 8, 8, 8, 16, 8, 0, 0),   // RGB_888
-        4 => (16, 11, 5, 5, 6, 0, 5, 0, 0),   // RGB_565
-        5 => (32, 16, 8, 8, 8, 0, 8, 24, 8),  // BGRA_8888
-        _ => (32, 0, 8, 8, 8, 16, 8, 24, 8),  // RGBA_8888
+/// AOSP `framebuffer_service` `fbinfo` (version 2, 14 little-endian u32) for a `screencap`
+/// header; `None` for formats AOSP rejects (`goto done`). `colorSpace` is passed through.
+fn encode_fbinfo(w: u32, h: u32, format: u32, color_space: u32) -> Option<[u8; 56]> {
+    // (bpp, bytes/pixel, r_off, r_len, g_off, g_len, b_off, b_len, a_off, a_len)
+    let (bpp, bypp, r_off, r_len, g_off, g_len, b_off, b_len, a_off, a_len) = match format {
+        1 => (32, 4, 0, 8, 8, 8, 16, 8, 24, 8),  // RGBA_8888
+        2 => (32, 4, 0, 8, 8, 8, 16, 8, 24, 0),  // RGBX_8888
+        3 => (24, 3, 0, 8, 8, 8, 16, 8, 24, 0),  // RGB_888
+        4 => (16, 2, 11, 5, 5, 6, 0, 5, 0, 0),   // RGB_565
+        5 => (32, 4, 16, 8, 8, 8, 0, 8, 24, 8),  // BGRA_8888
+        _ => return None,
     };
+    // C `unsigned int` arithmetic (wrapping), exactly like AOSP.
+    let size = w.wrapping_mul(h).wrapping_mul(bypp);
     let fields: [u32; 14] = [
-        2, // version = 2
-        bpp,
-        color_space,
-        size,
-        width,
-        height,
-        r_off,
-        r_len,
-        b_off,
-        b_len,
-        g_off,
-        g_len,
-        a_off,
-        a_len,
+        2, bpp, color_space, size, w, h, r_off, r_len, b_off, b_len, g_off, g_len, a_off, a_len,
     ];
     let mut out = [0u8; 56];
     for (i, v) in fields.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
-    out
+    Some(out)
+}
+
+fn encode_fb_v2_header(width: u32, height: u32, _size: u32) -> [u8; 56] {
+    encode_fbinfo(width, height, 1, 0).expect("RGBA_8888 is supported")
 }
 
 /// AOSP-compatible exit status: real exit code, or `128 + signal` for signal-terminated children.
@@ -1330,4 +1337,60 @@ pub(crate) fn exit_status_code(status: &std::process::ExitStatus) -> i32 {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(h: &[u8; 56]) -> Vec<u32> {
+        h.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn fbinfo_matches_aosp_table() {
+        // version, bpp, colorSpace, size, w, h, r_off, r_len, b_off, b_len, g_off, g_len, a_off, a_len
+        assert_eq!(
+            words(&encode_fbinfo(2, 3, 1, 2).unwrap()),
+            [2, 32, 2, 24, 2, 3, 0, 8, 16, 8, 8, 8, 24, 8]
+        );
+        assert_eq!(
+            words(&encode_fbinfo(2, 3, 2, 0).unwrap()),
+            [2, 32, 0, 24, 2, 3, 0, 8, 16, 8, 8, 8, 24, 0]
+        );
+        assert_eq!(
+            words(&encode_fbinfo(2, 3, 3, 1).unwrap()),
+            [2, 24, 1, 18, 2, 3, 0, 8, 16, 8, 8, 8, 24, 0]
+        );
+        assert_eq!(
+            words(&encode_fbinfo(2, 3, 4, 0).unwrap()),
+            [2, 16, 0, 12, 2, 3, 11, 5, 0, 5, 5, 6, 0, 0]
+        );
+        assert_eq!(
+            words(&encode_fbinfo(2, 3, 5, 7).unwrap()),
+            [2, 32, 7, 24, 2, 3, 16, 8, 0, 8, 8, 8, 24, 8]
+        );
+        assert!(encode_fbinfo(2, 3, 6, 0).is_none());
+        assert!(encode_fbinfo(2, 3, 0, 0).is_none());
+    }
+
+    #[test]
+    fn subprocess_errors_match_aosp_report_error() {
+        assert_eq!(encode_subprocess_error("boom", false), b"error: boom\n");
+        let v2 = encode_subprocess_error("boom", true);
+        assert_eq!(v2[0], ShellPacketId::Stderr as u8);
+        assert_eq!(&v2[1..5], &12u32.to_le_bytes());
+        assert_eq!(&v2[5..17], b"error: boom\n");
+        assert_eq!(&v2[17..], &[3, 1, 0, 0, 0, 126]);
+        let e = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(spawn_error_message(&e), "exec '/system/bin/sh' failed: No such file or directory");
+    }
+
+    #[test]
+    fn spin_refused_on_user_builds() {
+        assert_eq!(
+            ServiceHandler::handle_spin(false),
+            "refusing to spin on non-debuggable build\n"
+        );
+    }
 }

@@ -103,7 +103,10 @@ pub struct ShellServiceSpec {
 }
 
 impl ShellServiceSpec {
-    /// Parse an ADB `OPEN` destination if it targets `shell*` or `exec*`.
+    /// Parse an ADB `OPEN` destination if it targets `shell*` or `exec*` (device side).
+    ///
+    /// `term` is `None` for `exec:` (TERM is left alone), else the `TERM` value the child gets
+    /// (`Some("")` meaning "leave TERM unset").
     pub fn parse(dest: &str) -> Option<Self> {
         let (head, cmd) = dest.split_once(':')?;
 
@@ -117,23 +120,16 @@ impl ShellServiceSpec {
             });
         }
 
-        if head == "shell" {
-            // Legacy v1 `shell:`: interactive when command is empty (PTY), pipe otherwise.
-            return Some(Self {
-                is_v2: false,
-                use_pty: cmd.is_empty(),
-                is_exec: false,
-                term: None,
-                command: cmd.to_string(),
-            });
-        }
-
-        if let Some(opts_str) = head.strip_prefix("shell,") {
+        // AOSP `daemon_service_to_fd`: `ConsumePrefix("shell")`, then `ShellService` splits the
+        // remaining arguments (before the first ':') on ','. Defaults: PTY when the command is
+        // empty, raw otherwise; no protocol; `TERM=dumb` unless a `TERM=` argument overrides it
+        // (an empty `TERM=` leaves `TERM` unset in the child).
+        if let Some(opts_str) = head.strip_prefix("shell") {
             let mut is_v2 = false;
             let mut explicit_pty: Option<bool> = None;
-            let mut term: Option<String> = None;
+            let mut term = String::from("dumb");
 
-            for opt in opts_str.split(',').filter(|s| !s.is_empty()) {
+            for opt in opts_str.split(',') {
                 if opt == "v2" {
                     is_v2 = true;
                 } else if opt == "pty" {
@@ -141,21 +137,19 @@ impl ShellServiceSpec {
                 } else if opt == "raw" {
                     explicit_pty = Some(false);
                 } else if let Some(t) = opt.strip_prefix("TERM=") {
-                    // An empty `TERM=` (host had TERM unset/empty) is valid.
-                    term = (!t.is_empty()).then(|| t.to_string());
+                    term = t.to_string();
                 } else {
-                    // AOSP `ParseShellArgs`: unknown arguments are ignored ("not an error to allow
-                    // for future expansion").
+                    // AOSP: unknown arguments are ignored ("not an error to allow for future
+                    // expansion").
                 }
             }
 
-            // Upstream AOSP default: PTY if command is empty, raw if command is given, unless explicitly overridden.
             let use_pty = explicit_pty.unwrap_or(cmd.is_empty());
             return Some(Self {
                 is_v2,
                 use_pty,
                 is_exec: false,
-                term,
+                term: Some(term),
                 command: cmd.to_string(),
             });
         }
@@ -209,6 +203,26 @@ pub fn parse_window_size(payload: &[u8]) -> Option<(u16, u16, u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_matches_aosp_shell_service_defaults() {
+        let p = |s: &str| ShellServiceSpec::parse(s).unwrap();
+        let v1 = p("shell:ls");
+        assert!(!v1.is_v2 && !v1.use_pty && !v1.is_exec);
+        assert_eq!(v1.term.as_deref(), Some("dumb"));
+        let i = p("shell:");
+        assert!(i.use_pty);
+        assert_eq!(i.term.as_deref(), Some("dumb"));
+        let v2 = p("shell,v2,TERM=xterm-256color,pty:top");
+        assert!(v2.is_v2 && v2.use_pty);
+        assert_eq!(v2.term.as_deref(), Some("xterm-256color"));
+        assert_eq!(p("shell,v2,TERM=,raw:id").term.as_deref(), Some(""));
+        let e = p("exec:cat");
+        assert!(e.is_exec && !e.use_pty);
+        assert_eq!(e.term, None);
+        assert!(p("shell,v2,,unknown:x").is_v2);
+        assert!(ShellServiceSpec::parse("shell").is_none());
+    }
 
     #[test]
     fn encode_decode_roundtrip() {

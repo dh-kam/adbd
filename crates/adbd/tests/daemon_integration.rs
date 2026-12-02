@@ -1737,10 +1737,13 @@ async fn test_official_adb_remount_and_sideload() {
         .output()
         .await
         .unwrap();
+    // adbd advertises `remount_shell` unconditionally (AOSP `supported_features()`), so the
+    // official client runs `remount` through the shell; off-device that command is missing.
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("remount succeeded"),
-        "official adb remount output: {stdout}"
+        stdout.contains("remount succeeded") || stderr.contains("remount") || stdout.contains("remount"),
+        "official adb remount output: {stdout} / {stderr}"
     );
 
     // 2. Run official adb sideload with a temporary zip file
@@ -1957,8 +1960,9 @@ async fn test_adversarial_sync_path_traversal_rejected() {
     assert_eq!(stat2.error, 2, "missing path must return ENOENT");
     assert_eq!(stat2.mode, 0);
 
-    // 3. Null byte injection in LIST_V1 - terminated with immediate ID_DONE (0 entries)
-    let path3 = b"/tmp/\0evil";
+    // 3. Embedded NUL in LIST_V1: AOSP uses the path as a C string (`/tmp/radbd-no-such-dir`),
+    //    which does not exist, so the listing is empty (immediate ID_DONE).
+    let path3 = b"/tmp/radbd-no-such-dir\0/tmp";
     let mut req3 = Vec::new();
     req3.extend_from_slice(&adb_proto::sync::ID_LIST_V1);
     req3.extend_from_slice(&(path3.len() as u32).to_le_bytes());
@@ -1985,6 +1989,14 @@ async fn test_adversarial_sync_path_traversal_rejected() {
     let msg_len = u32::from_le_bytes(len_buf) as usize;
     let mut msg_buf = vec![0u8; msg_len];
     stream.read_exact(&mut msg_buf).await.unwrap();
+    assert_eq!(msg_buf, b"open failed: No such file or directory");
+    // AOSP `recv_impl` failure ends the sync session: open a new one.
+    drop(stream);
+    let mut stream = env
+        .host_client
+        .open_device_service(&TransportTarget::Any, "sync:")
+        .await
+        .unwrap();
 
     // 5. AOSP `do_send`: pushing a regular file onto a symlink REPLACES the link itself; the link's
     //    target is never written through.

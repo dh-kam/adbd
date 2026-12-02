@@ -11,8 +11,10 @@ pub mod logd;
 pub mod mdns;
 pub mod pairing;
 pub mod property;
+pub mod restorecon;
 pub mod pty;
 pub mod scheduler;
+pub mod seclog;
 pub mod server;
 pub mod service;
 pub mod sideload;
@@ -20,8 +22,10 @@ pub mod stream;
 pub mod sync;
 pub mod sysprop;
 pub mod track_app;
+pub mod tradeinmode;
 pub mod usb_ffs;
 pub mod usb_link;
+pub mod watchdog;
 
 pub use abb::{
     clear_last_abb_streamed_bytes, get_last_abb_streamed_bytes, get_last_unsigned_incremental_bytes,

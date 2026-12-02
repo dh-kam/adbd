@@ -30,7 +30,8 @@ const MAX_AUTH_SIG_BYTES: usize = 1024;
 /// Maximum concurrent open ADB streams per transport connection.
 const MAX_CONCURRENT_STREAMS: usize = 512;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const AUTH_USER_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// "Forever" for the framework connection wait (AOSP queues the prompt until it connects).
+const AUTH_FRAMEWORK_WAIT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -324,6 +325,67 @@ impl AdbDaemon {
         self.authorized_keys.clone()
     }
 
+    /// AOSP `register_adb_tcp_service(port)`: advertise `_adb._tcp`. With the Android 17 TLS
+    /// lifecycle (framework IPC present on API >= 37) the registration goes to the framework
+    /// (`RS`) every time it connects (`on_framework_connected`); otherwise adbd's own mDNS
+    /// responder advertises it (the mdnsd path of older releases).
+    pub fn spawn_adb_tcp_mdns(&self, port: u16) {
+        let auth = self.auth_server.clone();
+        let model = self.config.product_model.clone();
+        let sdk = crate::android_os::get_android_property_sync("ro.build.version.sdk")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        tokio::spawn(async move {
+            let instance = crate::mdns::read_device_guid_async().await;
+            match auth.filter(|_| sdk >= 37) {
+                Some(auth) => {
+                    let mut was_connected = false;
+                    loop {
+                        let connected = auth.is_framework_connected();
+                        if connected && !was_connected {
+                            info!("Registering TCP with framework '{instance}'");
+                            if let Err(e) = auth
+                                .register_service(&instance, crate::mdns::ADB_SERVICE_TCP, port)
+                                .await
+                            {
+                                warn!("unable to register TCP mDNS service with framework: {e}");
+                            }
+                        }
+                        was_connected = connected;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                None => {
+                    let adv = tokio::task::spawn_blocking(move || {
+                        let mut adv = crate::mdns::MdnsAdvertiser::new()?;
+                        let txt = crate::mdns::adb_txt_record(&model);
+                        let props: Vec<(&str, &str)> =
+                            txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                        adv.advertise(crate::mdns::MDNS_ADB_LEGACY, &instance, port, &props)?;
+                        Ok::<_, String>(adv)
+                    })
+                    .await;
+                    match adv {
+                        Ok(Ok(adv)) => {
+                            // Keep the registration for the daemon's lifetime.
+                            let _keep = adv;
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(Err(e)) => warn!("Could not register mDNS service _adb._tcp: {e}"),
+                        Err(e) => warn!("mDNS task failed: {e}"),
+                    }
+                }
+            }
+        });
+    }
+
+    /// Serve USB/background services only (TCP/vsock listeners are started separately with
+    /// [`Self::spawn_listen_spec`]); never returns.
+    pub async fn serve_background_only(&self) {
+        self.spawn_background_services();
+        std::future::pending::<()>().await
+    }
+
     /// Spawn HTTP proxy listener (opt-in), `@jdwp-control`, and the USB FunctionFS lifecycle.
     fn spawn_background_services(&self) {
         if let Some(ref bind) = self.config.http_proxy_bind {
@@ -422,6 +484,77 @@ impl AdbDaemon {
     pub async fn serve_vsock(&self, port: u32, allow_local: bool) -> Result<(), std::io::Error> {
         let listener = adb_transport::vsock::VsockListener::bind(port)?;
         info!(port, "adbd listening on vsock");
+        self.vsock_accept_loop(listener, allow_local).await
+    }
+
+    /// AOSP `init_transport_socket_server(addr)` / `server_socket_thread`: listen on one socket
+    /// spec (`tcp:<port>`, `tcp:localhost:<port>`, `tcp:[::1]:<port>`… or `vsock:<port>`),
+    /// retrying the bind every second until it succeeds (unrecoverable errors — no such address
+    /// family, invalid spec — stop that listener). Runs in its own task.
+    pub fn spawn_listen_spec(&self, spec: String, allow_local_vsock: bool) {
+        let me = self.clone_for_tasks();
+        tokio::spawn(async move {
+            me.serve_listen_spec(&spec, allow_local_vsock).await;
+        });
+    }
+
+    async fn serve_listen_spec(&self, spec: &str, allow_local_vsock: bool) {
+        let target = match parse_listen_spec(spec) {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("adbd cannot listen on '{spec}': {e}");
+                return;
+            }
+        };
+        let unrecoverable = |e: &std::io::Error| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::EINVAL | libc::EPROTONOSUPPORT)
+            )
+        };
+        match target {
+            ListenSpec::Vsock(port) => {
+                let listener = loop {
+                    match adb_transport::vsock::VsockListener::bind(port) {
+                        Ok(l) => break l,
+                        Err(e) if unrecoverable(&e) => {
+                            info!("vsock listener unavailable on '{spec}': {e}");
+                            return;
+                        }
+                        Err(e) => {
+                            debug!("server: cannot bind socket yet: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                };
+                info!(port, "adbd listening on vsock");
+                let _ = self.vsock_accept_loop(listener, allow_local_vsock).await;
+            }
+            ListenSpec::Tcp { port, loopback } => {
+                let listener = loop {
+                    match bind_tcp_listen_spec(port, loopback).await {
+                        Ok(l) => break l,
+                        Err(e) if unrecoverable(&e) => {
+                            warn!("unrecoverable error listening on '{spec}': {e}");
+                            return;
+                        }
+                        Err(e) => {
+                            debug!("server: cannot bind socket yet: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                };
+                info!(addr = ?listener.local_addr().ok(), "adbd listening on {spec}");
+                self.accept_loop(listener, self.tls_acceptor.clone(), None).await;
+            }
+        }
+    }
+
+    async fn vsock_accept_loop(
+        &self,
+        listener: adb_transport::vsock::VsockListener,
+        allow_local: bool,
+    ) -> Result<(), std::io::Error> {
         loop {
             match listener.accept().await {
                 Ok((stream, who)) => {
@@ -950,10 +1083,17 @@ async fn run_daemon_transport(
 
         let mut failed_sigs: Vec<([u8; adb_proto::AUTH_TOKEN_SIZE], Bytes)> = Vec::new();
         let mut attempts = 0usize;
+        // Once the user has been prompted, AOSP waits indefinitely (the transport just stays
+        // "unauthorized"); before that, a silent peer is dropped after the handshake timeout.
+        let mut prompted = false;
         loop {
-            let auth_resp = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
-                .await
-                .map_err(|_| "AUTH handshake timed out")??;
+            let auth_resp = if prompted {
+                reader.read_packet().await?
+            } else {
+                tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, reader.read_packet())
+                    .await
+                    .map_err(|_| "AUTH handshake timed out")??
+            };
             if auth_resp.header.command != Command::Auth {
                 return Err("expected AUTH packet from host during authentication".into());
             }
@@ -1036,15 +1176,17 @@ async fn run_daemon_transport(
                         warn!("rejecting unauthorized AUTH_RSAPUBLICKEY (no interactive approval)");
                         return Err("unauthorized host public key".into());
                     };
-                    // Wait for interactive user approval while still polling `reader` so a peer
-                    // disconnect immediately cancels the prompt instead of stalling for 120s.
+                    // Wait for interactive user approval (AOSP: no timeout; the request is queued
+                    // until the framework connects) while still polling `reader` so a peer
+                    // disconnect immediately cancels the prompt.
+                    prompted = true;
                     let prompt_res = tokio::select! {
-                        res = tokio::time::timeout(AUTH_USER_PROMPT_TIMEOUT, async {
-                            if !auth_srv.wait_for_framework(AUTH_USER_PROMPT_TIMEOUT).await {
+                        res = async {
+                            if !auth_srv.wait_for_framework(AUTH_FRAMEWORK_WAIT).await {
                                 return Err(std::io::Error::other("framework unavailable"));
                             }
                             auth_srv.prompt_user_approval(&canonical_line).await
-                        }) => res,
+                        } => res,
                         pkt_res = reader.read_packet() => {
                             match pkt_res {
                                 Ok(_) => return Err("unexpected packet while awaiting user approval".into()),
@@ -1053,7 +1195,7 @@ async fn run_daemon_transport(
                         }
                     };
                     match prompt_res {
-                        Ok(Ok(true)) => {
+                        Ok(true) => {
                             // Valid for THIS connection only ("Always allow" is persisted to
                             // adb_keys by system_server and picked up by the next auth).
                             info!("host public key approved via adbd_auth framework IPC");
@@ -1061,15 +1203,14 @@ async fn run_daemon_transport(
                             session_key = Some(offered);
                             break;
                         }
-                        Ok(Ok(false)) => {
+                        // AOSP has no "denied" callback: the transport simply stays
+                        // unauthorized, still processing further AUTH packets from the host.
+                        Ok(false) => {
                             warn!("host public key denied by user via adbd_auth IPC");
-                            return Err("host public key denied by user".into());
                         }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             warn!("adbd_auth IPC error: {e}");
-                            return Err("adbd_auth IPC failed".into());
                         }
-                        Err(_) => return Err("adbd_auth user prompt timed out".into()),
                     }
                 }
                 _ => return Err("unknown AUTH type".into()),
@@ -1078,27 +1219,10 @@ async fn run_daemon_transport(
     }
 
     // 2. Respond with device CNXN banner matching negotiated version
-    // AOSP `supported_features()` order. `remount_shell` only when `/system/bin/remount` exists
-    // (otherwise hosts must use the `remount:` service), `apex` only on APEX systems.
-    let mut feat_list = vec!["shell_v2", "cmd", "stat_v2", "ls_v2", "fixed_push_mkdir"];
-    if std::path::Path::new("/apex").is_dir() {
-        feat_list.push("apex");
-    }
-    feat_list.extend(["abb", "fixed_push_symlink_timestamp", "abb_exec"]);
-    if std::path::Path::new("/system/bin/remount").exists() {
-        feat_list.push("remount_shell");
-    }
-    feat_list.extend([
-        "track_app",
-        "sendrecv_v2",
-        "sendrecv_v2_brotli",
-        "sendrecv_v2_lz4",
-        "sendrecv_v2_zstd",
-        "sendrecv_v2_dry_run_send",
-        "openscreen_mdns",
-        "devraw",
-    ]);
-    if delayed_ack {
+    // AOSP `supported_features()` (device build), in AOSP order; adbd always appends
+    // `delayed_ack` (ours unless disabled with `--no-delayed-ack`).
+    let mut feat_list = DEVICE_FEATURES.to_vec();
+    if config.enable_delayed_ack {
         feat_list.push("delayed_ack");
     }
     let features = feat_list.join(",");
@@ -1113,6 +1237,8 @@ async fn run_daemon_transport(
     };
     let reply = Packet::cnxn(reply_version, max_payload, banner.into_bytes());
     writer.write_packet(&reply).await?;
+    // AOSP `handle_online`: an online transport stops the adbd watchdog until it goes offline.
+    let _online_guard = crate::watchdog::ConnectionGuard::new();
     writer.flush().await?;
 
     // 3. Setup unified 3-Tier FIFO Priority Scheduler & Writer Task
@@ -1252,6 +1378,21 @@ async fn run_daemon_transport(
                         break id;
                     }
                 };
+
+                // AOSP `daemon_service_to_fd`: in trade-in mode only `shell:tradeinmode …` (and
+                // `root:` on debuggable builds) are served; socket specs and the
+                // `daemon_service_to_socket` services are resolved before that check.
+                if crate::tradeinmode::is_in_tradeinmode()
+                    && !crate::endpoints::is_socket_endpoint(&dest)
+                    && !is_daemon_socket_service(&dest)
+                    && !crate::tradeinmode::allow_tradeinmode_command(
+                        pkt.payload.split(|&b| b == 0).next().unwrap_or(&[]),
+                        config.debuggable,
+                    )
+                {
+                    scheduler.push_control(Packet::clse(0, peer_id));
+                    continue;
+                }
 
                 if let Some(shell_spec) = adb_proto::ShellServiceSpec::parse(&dest) {
                     let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
@@ -1401,9 +1542,16 @@ async fn run_daemon_transport(
                         .unwrap_or("")
                         .to_string();
                     let root = config.is_root;
-                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
-                        ServiceHandler::handle_remount(&flags, root).await
-                    });
+                    if let Some(cmd) = crate::service::aosp_subprocess_command(
+                        "/system/bin/remount",
+                        &format!("/system/bin/remount {flags}"),
+                    ) {
+                        spawn_raw_subprocess(&ctx, local_id, peer_id, peer_ack, cmd);
+                    } else {
+                        spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                            ServiceHandler::handle_remount(&flags, root).await
+                        });
+                    }
                 } else if dest.starts_with("sideload-host:") || dest.starts_with("sideload:") {
                     // On real Android, OTA sideload is served strictly by recovery `minadbd`,
                     // never by normal-boot `adbd`.
@@ -1468,6 +1616,33 @@ async fn run_daemon_transport(
                     tokio::spawn(async move {
                         crate::logcat::handle_logcat_service(&args_str, false, dev_stream).await;
                     });
+                } else if let Some(args) = dest.strip_prefix("backup:")
+                    && let Some(cmd) = crate::service::aosp_subprocess_command(
+                        "/system/bin/bu",
+                        &format!("/system/bin/bu backup {args}"),
+                    )
+                {
+                    spawn_raw_subprocess(&ctx, local_id, peer_id, peer_ack, cmd);
+                } else if dest.starts_with("restore:")
+                    && let Some(cmd) = crate::service::aosp_subprocess_command(
+                        "/system/bin/bu",
+                        "/system/bin/bu restore",
+                    )
+                {
+                    spawn_raw_subprocess(&ctx, local_id, peer_id, peer_ack, cmd);
+                } else if let Some(cmd) = (dest.starts_with("disable-verity:")
+                    || dest.starts_with("enable-verity:"))
+                .then(|| {
+                    let bin = if dest.starts_with("enable") {
+                        "/system/bin/enable-verity"
+                    } else {
+                        "/system/bin/disable-verity"
+                    };
+                    crate::service::aosp_subprocess_command(bin, bin)
+                })
+                .flatten()
+                {
+                    spawn_raw_subprocess(&ctx, local_id, peer_id, peer_ack, cmd);
                 } else if let Some(args) = dest.strip_prefix("backup:") {
                     let dev_stream = accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
                     let args_str = args.to_string();
@@ -1519,6 +1694,11 @@ async fn run_daemon_transport(
                         .await;
                         dev_stream.close().await;
                         notify2.notify_one();
+                    });
+                } else if dest == "spin" {
+                    let dbg = config.debuggable;
+                    spawn_oneshot_reply(&ctx, local_id, peer_id, peer_ack, async move {
+                        ServiceHandler::handle_spin(dbg)
                     });
                 } else if let Some(sz_str) = dest.strip_prefix("sink:")
                     && let Ok(sz) = sz_str.parse::<u64>()
@@ -1755,6 +1935,177 @@ where
             std::process::exit(0);
         }
     });
+}
+
+/// Run an AOSP `StartSubprocess(cmd, nullptr, kRaw, kNone)` service (raw PTY, `sh -c`).
+fn spawn_raw_subprocess(
+    ctx: &Arc<DaemonConnCtx>,
+    local_id: u32,
+    peer_id: u32,
+    peer_ack: u32,
+    cmd: String,
+) {
+    let ctx2 = ctx.clone();
+    tokio::spawn(async move {
+        let dev_stream = accept_open_stream(&ctx2, local_id, peer_id, peer_ack).await;
+        ServiceHandler::run_pty_subprocess(cmd.as_ref(), None, true, false, dev_stream).await;
+    });
+}
+
+/// One `service.adb.listen_addrs` / `tcp.port` listener (AOSP `socket_spec_listen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenSpec {
+    /// `loopback`: `None` = any address (dual stack), `Some(false)` = `localhost` (IPv4
+    /// preferred), `Some(true)` = `::1`.
+    Tcp { port: u16, loopback: Option<bool> },
+    Vsock(u32),
+}
+
+/// Parse a listen socket spec like AOSP `socket_spec_listen` (daemon side).
+pub fn parse_listen_spec(spec: &str) -> Result<ListenSpec, String> {
+    if let Some(rest) = spec.strip_prefix("tcp:") {
+        if rest.is_empty() {
+            return Err("string after tcp specification is empty".into());
+        }
+        if let Ok(p) = rest.parse::<i64>() {
+            if !(0..=65535).contains(&p) {
+                return Err(format!("bad port number '{p}'"));
+            }
+            return Ok(ListenSpec::Tcp { port: p as u16, loopback: None });
+        }
+        // `android::base::ParseNetAddress`: `host:port`, `[v6]:port`.
+        let (host, port) = if let Some(r) = rest.strip_prefix('[') {
+            let (h, after) = r.split_once(']').ok_or("bad address")?;
+            (h, after.strip_prefix(':').ok_or("bad address")?)
+        } else {
+            rest.rsplit_once(':').ok_or("bad address")?
+        };
+        let port: u16 = port
+            .parse()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("bad port number '{port}'"))?;
+        return match host {
+            "" | "localhost" => Ok(ListenSpec::Tcp { port, loopback: Some(false) }),
+            "::1" => Ok(ListenSpec::Tcp { port, loopback: Some(true) }),
+            _ => Err("listening on specified hostname currently unsupported".into()),
+        };
+    }
+    if let Some(rest) = spec.strip_prefix("vsock:") {
+        if rest.contains(':') {
+            return Err("given vsock server socket string was invalid".into());
+        }
+        let port: i64 = rest.parse().map_err(|_| "could not parse vsock port".to_string())?;
+        if port < 0 || port > u32::MAX as i64 {
+            return Err("vsock port was negative.".into());
+        }
+        // VMADDR_PORT_ANY for port 0.
+        return Ok(ListenSpec::Vsock(if port == 0 { u32::MAX } else { port as u32 }));
+    }
+    Err(format!("unsupported listen spec '{spec}'"))
+}
+
+/// AOSP `get_host_socket_spec_port`: the port of a `tcp:`/`vsock:` spec.
+pub fn listen_spec_port(spec: &str) -> Option<u32> {
+    match parse_listen_spec(spec).ok()? {
+        ListenSpec::Tcp { port, .. } => Some(port as u32),
+        ListenSpec::Vsock(p) => Some(p),
+    }
+}
+
+async fn bind_tcp_listen_spec(port: u16, loopback: Option<bool>) -> std::io::Result<TcpListener> {
+    match loopback {
+        // libcutils `socket_inaddr_any_server`: IPv6 dual stack, else IPv4.
+        None => match TcpListener::bind(("::", port)).await {
+            Ok(l) => Ok(l),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)) => {
+                TcpListener::bind(("0.0.0.0", port)).await
+            }
+            Err(e) => Err(e),
+        },
+        // `network_loopback_server(prefer_ipv4=true)`: 127.0.0.1, else ::1.
+        Some(false) => match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => Ok(l),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)) => {
+                TcpListener::bind(("::1", port)).await
+            }
+            Err(e) => Err(e),
+        },
+        Some(true) => TcpListener::bind(("::1", port)).await,
+    }
+}
+
+/// AOSP `adbd_main` listener selection: `service.adb.listen_addrs` (comma separated, used
+/// verbatim), else `tcp:<port>` + `vsock:<port>` from `service.adb.tcp.port` /
+/// `persist.adb.tcp.port` (`sscanf("%d") > 0`), else `tcp:5555` + `vsock:5555` without USB.
+pub fn aosp_listen_addrs(
+    listen_addrs: Option<&str>,
+    tcp_port: Option<&str>,
+    persist_tcp_port: Option<&str>,
+    is_usb: bool,
+) -> Vec<String> {
+    if let Some(v) = listen_addrs.filter(|v| !v.is_empty()) {
+        return v.split(',').map(str::to_string).collect();
+    }
+    let prop_port = tcp_port
+        .filter(|v| !v.is_empty())
+        .or(persist_tcp_port)
+        .unwrap_or("");
+    let port = scanf_int(prop_port).filter(|&p| p > 0);
+    match port {
+        Some(p) => vec![format!("tcp:{p}"), format!("vsock:{p}")],
+        None if !is_usb => vec!["tcp:5555".into(), "vsock:5555".into()],
+        None => Vec::new(),
+    }
+}
+
+/// `sscanf(s, "%d", &v) == 1` (leading whitespace, optional sign, digits; trailing ignored).
+fn scanf_int(s: &str) -> Option<i64> {
+    let t = s.trim_start();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let end = digits.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+    if end == 0 {
+        return None;
+    }
+    let v: i64 = digits[..end].parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// AOSP device `supported_features()` minus `delayed_ack` (appended separately).
+pub const DEVICE_FEATURES: &[&str] = &[
+    "shell_v2",
+    "cmd",
+    "stat_v2",
+    "ls_v2",
+    "fixed_push_mkdir",
+    "apex",
+    "abb",
+    "fixed_push_symlink_timestamp",
+    "abb_exec",
+    "remount_shell",
+    "track_app",
+    "sendrecv_v2",
+    "sendrecv_v2_brotli",
+    "sendrecv_v2_lz4",
+    "sendrecv_v2_zstd",
+    "sendrecv_v2_dry_run_send",
+    "openscreen_mdns",
+    "devicetracker_proto_format",
+    "devraw",
+    "app_info",
+    "server_status",
+    "track_mdns",
+];
+
+/// Services AOSP resolves in `daemon_service_to_socket` (before the trade-in-mode filter).
+fn is_daemon_socket_service(dest: &str) -> bool {
+    matches!(dest, "jdwp" | "track-jdwp" | "track-app")
+        || dest.strip_prefix("sink:").is_some_and(|n| n.parse::<u64>().is_ok())
+        || dest.strip_prefix("source:").is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 fn is_exact_logcat_shell_cmd(cmd: &str) -> bool {
@@ -2034,5 +2385,56 @@ impl WifiDebugging {
         } else {
             Self::publish_port(auth, false, None).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_spec_tests {
+    use super::*;
+
+    #[test]
+    fn aosp_listener_selection() {
+        assert_eq!(
+            aosp_listen_addrs(Some("tcp:localhost:5555,vsock:5556"), Some("7777"), None, true),
+            vec!["tcp:localhost:5555", "vsock:5556"]
+        );
+        assert_eq!(
+            aosp_listen_addrs(None, Some("7777"), Some("1"), true),
+            vec!["tcp:7777", "vsock:7777"]
+        );
+        assert_eq!(
+            aosp_listen_addrs(Some(""), None, Some("6666"), true),
+            vec!["tcp:6666", "vsock:6666"]
+        );
+        assert_eq!(aosp_listen_addrs(None, Some("-1"), None, true), Vec::<String>::new());
+        assert_eq!(aosp_listen_addrs(None, Some("-1"), None, false), vec!["tcp:5555", "vsock:5555"]);
+        assert_eq!(aosp_listen_addrs(None, Some("123abc"), None, true), vec!["tcp:123", "vsock:123"]);
+    }
+
+    #[test]
+    fn listen_spec_parsing() {
+        assert_eq!(parse_listen_spec("tcp:5555"), Ok(ListenSpec::Tcp { port: 5555, loopback: None }));
+        assert_eq!(
+            parse_listen_spec("tcp:localhost:5037"),
+            Ok(ListenSpec::Tcp { port: 5037, loopback: Some(false) })
+        );
+        assert_eq!(
+            parse_listen_spec("tcp:[::1]:5037"),
+            Ok(ListenSpec::Tcp { port: 5037, loopback: Some(true) })
+        );
+        assert!(parse_listen_spec("tcp:10.0.0.1:5555").is_err());
+        assert!(parse_listen_spec("tcp:70000").is_err());
+        assert_eq!(parse_listen_spec("vsock:5555"), Ok(ListenSpec::Vsock(5555)));
+        assert!(parse_listen_spec("vsock:1:2").is_err());
+        assert_eq!(listen_spec_port("vsock:42"), Some(42));
+        assert_eq!(listen_spec_port("bogus"), None);
+    }
+
+    #[test]
+    fn device_features_match_aosp() {
+        for f in ["apex", "remount_shell", "devicetracker_proto_format", "app_info", "server_status", "track_mdns"] {
+            assert!(DEVICE_FEATURES.contains(&f), "{f}");
+        }
+        assert_eq!(DEVICE_FEATURES.len(), 22);
     }
 }
