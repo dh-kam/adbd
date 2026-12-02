@@ -456,6 +456,13 @@ impl HostClient {
         Ok(s)
     }
 
+    /// `reverse:list-forward` (AOSP `adb_query`): the device answers with only a protocol
+    /// string (the server already sent the OKAY for opening the service).
+    pub async fn reverse_list(&self, target: &TransportTarget) -> Result<String> {
+        let mut s = self.open_device_service(target, "reverse:list-forward").await?;
+        Ok(read_protocol_string(&mut s).await?)
+    }
+
     /// Execute a `reverse:*` command on a target device.
     pub async fn reverse_command(
         &self,

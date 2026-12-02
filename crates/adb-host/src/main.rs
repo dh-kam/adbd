@@ -107,53 +107,17 @@ enum Commands {
     Disconnect { addr: Option<String> },
 
     /// Forward socket connections (host -> device)
+    #[command(disable_help_flag = true)]
     Forward {
-        /// List all forward socket connections
-        #[arg(long)]
-        list: bool,
-
-        /// Fail if local socket is already forwarded
-        #[arg(long = "no-rebind")]
-        no_rebind: bool,
-
-        /// Remove a specific forward socket connection
-        #[arg(long)]
-        remove: Option<String>,
-
-        /// Remove all forward socket connections
-        #[arg(long = "remove-all")]
-        remove_all: bool,
-
-        /// Local spec (e.g. tcp:8080)
-        local: Option<String>,
-
-        /// Remote spec (e.g. tcp:8080)
-        remote: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// Reverse socket connections (device -> host)
+    #[command(disable_help_flag = true)]
     Reverse {
-        /// List all reverse socket connections from device
-        #[arg(long)]
-        list: bool,
-
-        /// Fail if remote socket is already reversed
-        #[arg(long = "no-rebind")]
-        no_rebind: bool,
-
-        /// Remove a specific reverse socket connection
-        #[arg(long)]
-        remove: Option<String>,
-
-        /// Remove all reverse socket connections
-        #[arg(long = "remove-all")]
-        remove_all: bool,
-
-        /// Remote spec on device (e.g. tcp:8080)
-        remote: Option<String>,
-
-        /// Local spec on host (e.g. tcp:8080)
-        local: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// shell [-e ESCAPE] [-n] [-Tt] [-x] [COMMAND...]: run remote shell command
@@ -1074,6 +1038,120 @@ async fn query_command(client: &HostClient, request: &str) -> i32 {
     }
 }
 
+/// AOSP `forward_targets_are_valid` (`adb_utils.cpp`).
+fn forward_targets_are_valid(source: &str, dest: &str) -> Result<(), String> {
+    let port = |s: &str| s.trim_start().parse::<i64>().ok().filter(|p| i32::try_from(*p).is_ok());
+    if let Some(p) = source.strip_prefix("tcp:")
+        && !port(p).is_some_and(|v| v >= 0)
+    {
+        return Err(format!("Invalid source port: '{p}'"));
+    }
+    if let Some(p) = dest.strip_prefix("tcp:")
+        && !port(p).is_some_and(|v| v > 0)
+    {
+        return Err(format!("Invalid destination port: '{p}'"));
+    }
+    Ok(())
+}
+
+/// AOSP `adb forward ...` / `adb reverse ...` argument handling (`commandline.cpp`).
+async fn forward_or_reverse(
+    client: &HostClient,
+    target: &TransportTarget,
+    reverse: bool,
+    args: &[String],
+) -> adb_host::Result<i32> {
+    let name = if reverse { "reverse" } else { "forward" };
+    let Some(first) = args.first() else {
+        usage_error(&format!("{name} requires an argument"));
+    };
+    let argc = args.len();
+    let featured = async |dest: &str| -> Result<(), String> {
+        if dest.starts_with("dev-raw:")
+            && !features_or_die(client, target).await.iter().any(|f| f == "dev-raw")
+        {
+            return Err("dev-raw is not supported by the device".into());
+        }
+        Ok(())
+    };
+    let cmd = match first.as_str() {
+        "--list" => {
+            if argc != 1 {
+                usage_error("--list doesn't take any arguments");
+            }
+            // AOSP `adb_query_command`: printf("%s\n", result).
+            let out = if reverse {
+                client.reverse_list(target).await?
+            } else {
+                // AOSP `list-forward` is a host request for ALL devices (no transport filter).
+                client.host_query("host:list-forward").await?
+            };
+            println!("{out}");
+            return Ok(0);
+        }
+        "--remove-all" => {
+            if argc != 1 {
+                usage_error("--remove-all doesn't take any arguments");
+            }
+            if reverse {
+                client.reverse_command(target, "reverse:killforward-all", false).await?;
+            } else {
+                // Transport switch first: several devices without a selector fail like AOSP.
+                client.forward_remove_all(target).await?;
+            }
+            return Ok(0);
+        }
+        "--remove" => {
+            if argc != 2 {
+                usage_error("--remove requires an argument");
+            }
+            format!("killforward:{}", args[1])
+        }
+        "--no-rebind" => {
+            if argc != 3 {
+                usage_error("--no-rebind takes two arguments");
+            }
+            if let Err(e) = async {
+                forward_targets_are_valid(&args[1], &args[2])?;
+                featured(&args[2]).await
+            }
+            .await
+            {
+                usage_error(&format!("error: {e}"));
+            }
+            format!("forward:norebind:{};{}", args[1], args[2])
+        }
+        _ => {
+            if argc != 2 {
+                usage_error("forward takes two arguments");
+            }
+            if let Err(e) = async {
+                forward_targets_are_valid(&args[0], &args[1])?;
+                featured(&args[1]).await
+            }
+            .await
+            {
+                usage_error(&format!("error: {e}"));
+            }
+            format!("forward:{};{}", args[0], args[1])
+        }
+    };
+    let bound = if reverse {
+        let source = cmd.strip_prefix("forward:").map(|r| r.strip_prefix("norebind:").unwrap_or(r));
+        let expect_port = source.is_some_and(|r| r.starts_with("tcp:0;"));
+        client.reverse_command(target, &format!("reverse:{cmd}"), expect_port).await?
+    } else {
+        let source = cmd.strip_prefix("forward:").map(|r| r.strip_prefix("norebind:").unwrap_or(r));
+        // AOSP prints the resolved local port for every `tcp:` forward.
+        let expect_port = source.is_some_and(|r| r.starts_with("tcp:"));
+        client.forward_command(&format!("{}{cmd}", host_prefix(target)), expect_port).await?
+    };
+    if let Some(port) = bound.filter(|p| !p.is_empty()) {
+        println!("{port}");
+    }
+    Ok(0)
+}
+
 /// AOSP `adb_get_feature_set_or_die`.
 async fn features_or_die(client: &HostClient, target: &TransportTarget) -> Vec<String> {
     match client.device_features(target).await {
@@ -1549,80 +1627,8 @@ async fn run(
             let req = format!("host:disconnect:{}", addr.unwrap_or_default());
             Ok(query_command(&client, &req).await)
         }
-        Commands::Forward {
-            list,
-            no_rebind,
-            remove,
-            remove_all,
-            local,
-            remote,
-        } => {
-            let prefix = host_prefix(&target);
-            if list {
-                // AOSP `list-forward` is a host request for ALL devices (no transport filter).
-                let out = client.host_query("host:list-forward").await?;
-                print!("{out}");
-            } else if remove_all {
-                // Transport switch first: several devices without a selector fail like AOSP.
-                client.forward_remove_all(&target).await?;
-            } else if let Some(loc) = remove {
-                client
-                    .forward_command(&format!("{prefix}killforward:{loc}"), false)
-                    .await?;
-            } else if let (Some(loc), Some(rem)) = (local, remote) {
-                let rebind_prefix = if no_rebind { "norebind:" } else { "" };
-                let req = format!("{prefix}forward:{rebind_prefix}{loc};{rem}");
-                // AOSP prints the resolved local port for every `tcp:` forward.
-                let expect_port = loc.starts_with("tcp:");
-                if let Some(bound_port) = client.forward_command(&req, expect_port).await? {
-                    println!("{bound_port}");
-                }
-            } else {
-                return Err(adb_host::HostError::Forward(
-                    "usage: radb forward [--list | --remove <local> | --remove-all | [--no-rebind] <local> <remote>]".into(),
-                ));
-            }
-            Ok(0)
-        }
-        Commands::Reverse {
-            list,
-            no_rebind,
-            remove,
-            remove_all,
-            remote,
-            local,
-        } => {
-            if list {
-                if let Some(out) = client
-                    .reverse_command(&target, "reverse:list-forward", true)
-                    .await?
-                {
-                    print!("{out}");
-                }
-            } else if remove_all {
-                client
-                    .reverse_command(&target, "reverse:killforward-all", false)
-                    .await?;
-            } else if let Some(rem) = remove {
-                client
-                    .reverse_command(&target, &format!("reverse:killforward:{rem}"), false)
-                    .await?;
-            } else if let (Some(rem), Some(loc)) = (remote, local) {
-                let rebind_prefix = if no_rebind { "norebind:" } else { "" };
-                let req = format!("reverse:forward:{rebind_prefix}{rem};{loc}");
-                let expect_port = rem == "tcp:0";
-                if let Some(bound_port) =
-                    client.reverse_command(&target, &req, expect_port).await?
-                {
-                    println!("{bound_port}");
-                }
-            } else {
-                return Err(adb_host::HostError::Forward(
-                    "usage: radb reverse [--list | --remove <remote> | --remove-all | [--no-rebind] <remote> <local>]".into(),
-                ));
-            }
-            Ok(0)
-        }
+        Commands::Forward { args } => forward_or_reverse(&client, &target, false, &args).await,
+        Commands::Reverse { args } => forward_or_reverse(&client, &target, true, &args).await,
         Commands::Shell { args } => adb_shell(&client, &target, &args, false).await,
         Commands::ExecIn { args } | Commands::ExecOut { args } if args.is_empty() => {
             let name = std::env::args()

@@ -195,6 +195,18 @@ fn device_commands_match_aosp() {
     assert_eq!(text(&o.stderr), "adb: error: more than one device/emulator\n");
     assert_eq!(run(port, &["-s", &s1, "forward", "--remove-all"]).status.code(), Some(0));
 
+    // reverse: the device answers list-forward with only a protocol string.
+    let o = run(port, &["-s", &s1, "reverse", "--list"]);
+    assert_eq!((o.status.code(), text(&o.stdout)), (Some(0), "\n".to_string()), "{}", text(&o.stderr));
+    let o = run(port, &["-s", &s1, "reverse", "tcp:0", "tcp:7002"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let bound = text(&o.stdout).trim().to_string();
+    assert!(bound.parse::<u16>().is_ok(), "{bound}");
+    let o = run(port, &["-s", &s1, "reverse", "--list"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(text(&o.stdout).ends_with(&format!(" tcp:{bound} tcp:7002\n\n")), "{}", text(&o.stdout));
+    assert_eq!(run(port, &["-s", &s1, "reverse", "--remove-all"]).status.code(), Some(0));
+
     // transport-id
     let o = run(port, &["-s", &s1, "transport-id"]);
     assert_eq!(o.status.code(), Some(0));
@@ -341,6 +353,65 @@ fn pair_failure_after_okay_exits_nonzero() {
     let o = run(port, &["pair", "127.0.0.1:1", "123456"]);
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(text(&o.stdout), "Successfully paired to x [guid=g]\n");
+}
+
+#[test]
+fn reverse_list_reads_one_status_like_aosp_server() {
+    use std::io::{Read, Write};
+    // Official adb server: OKAY (transport), OKAY (service opened), then the device's string.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            loop {
+                let mut len = [0u8; 4];
+                if s.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                let mut req = vec![0u8; n];
+                let _ = s.read_exact(&mut req);
+                let reply: &[u8] = match &req[..] {
+                    b"host:version" => b"OKAY00040029",
+                    b"reverse:list-forward" => b"OKAY0019host-9 tcp:1234 tcp:5678\n",
+                    r if r.starts_with(b"host:transport") => b"OKAY",
+                    _ => b"FAIL0003bad",
+                };
+                let _ = s.write_all(reply);
+                if !req.starts_with(b"host:transport") {
+                    break;
+                }
+            }
+        }
+    });
+    let o = run(port, &["reverse", "--list"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "host-9 tcp:1234 tcp:5678\n\n");
+}
+
+#[test]
+fn forward_reverse_arity_errors_match_aosp() {
+    let port = fake_server(b"FAIL0004nope");
+    for (args, msg) in [
+        (&["forward"][..], "forward requires an argument"),
+        (&["reverse"][..], "reverse requires an argument"),
+        (&["forward", "--list", "x"][..], "--list doesn't take any arguments"),
+        (&["reverse", "--list", "x"][..], "--list doesn't take any arguments"),
+        (&["forward", "--remove-all", "x"][..], "--remove-all doesn't take any arguments"),
+        (&["reverse", "--remove-all", "x"][..], "--remove-all doesn't take any arguments"),
+        (&["forward", "--remove"][..], "--remove requires an argument"),
+        (&["reverse", "--remove", "a", "b"][..], "--remove requires an argument"),
+        (&["forward", "--no-rebind", "a"][..], "--no-rebind takes two arguments"),
+        (&["forward", "a"][..], "forward takes two arguments"),
+        (&["reverse", "a", "b", "c"][..], "forward takes two arguments"),
+        (&["forward", "tcp:x", "tcp:1"][..], "error: Invalid source port: 'x'"),
+        (&["forward", "tcp:1", "tcp:0"][..], "error: Invalid destination port: '0'"),
+    ] {
+        let o = run(port, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(text(&o.stderr), format!("adb: {msg}\n"), "{args:?}");
+    }
 }
 
 #[test]
