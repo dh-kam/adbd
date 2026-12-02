@@ -654,9 +654,12 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
 /// In-memory `incfs` Incremental Install v4 verification harness (for Linux/test environments
 /// where `/system/bin/abb` + kernel `incfs` are unavailable).
 ///
-/// Parses `<name>:<size>:<file_id>:<base64_v4_sig>` descriptors from `install-incremental` args,
-/// requests all 4 KiB blocks via the AOSP `INCR` protocol, decompresses LZ4 blocks, verifies the
-/// reconstructed APK SHA-256 Merkle root hash against the `.idsig` root hash, and returns `Success\n`.
+/// Behaves like the real Package Manager data loader
+/// (`PackageManagerShellCommandDataLoader.cpp`): parses `<name>:<size>:<file_id>:<base64_v4_sig>`
+/// descriptors, reads unsigned files from stdin, expects the host's `OKAY` handshake, sends
+/// `PREFETCH` + `BLOCK_MISSING` for every file, collects blocks until the host's `file_id = -1`
+/// "done" marker, answers it with `EXIT` (`SERVING_COMPLETE`), then verifies the reconstructed
+/// APK SHA-256 Merkle root against the `.idsig` root hash and returns `Success\n`.
 async fn handle_incfs_verification_harness(
     raw_args: &[&str],
     stream_r: &mut crate::stream::DeviceStreamRead,
@@ -666,8 +669,10 @@ async fn handle_incfs_verification_harness(
 
     const INCFS_BLOCK: usize = 4096;
     const INCR_MAGIC: u32 = 0x494E_4352;
+    // Data loader request types (`EXIT` is the server's `SERVING_COMPLETE`).
     const REQ_SERVING_COMPLETE: u16 = 0;
     const REQ_BLOCK_MISSING: u16 = 1;
+    const REQ_PREFETCH: u16 = 2;
     const COMP_LZ4: u8 = 1;
 
     // Parse file specs like the Package Manager: `<name>:<size>:<file_id>:<base64_sig>[:<ver>]`
@@ -715,52 +720,63 @@ async fn handle_incfs_verification_harness(
     rx_buf.drain(..unsigned_bytes);
     *LAST_UNSIGNED_INCREMENTAL_BYTES.lock().await = unsigned_bytes;
 
-    // incfs-like model: the host may stream data + tree blocks proactively in ANY order; we only
-    // request the lowest missing data block when no request is outstanding.
-    let num_blocks: Vec<usize> = specs
-        .iter()
-        .map(|(_, sz, _)| sz.div_ceil(INCFS_BLOCK).max(1))
-        .collect();
-    let mut blocks: Vec<Vec<Option<Vec<u8>>>> =
-        num_blocks.iter().map(|&n| vec![None; n]).collect();
-    let mut remaining: usize = num_blocks.iter().sum();
-    let mut outstanding: Option<(usize, usize)> = None;
+    if specs.is_empty() {
+        // Nothing to stream (no V4-signed files).
+        *LAST_ABB_STREAMED_BYTES.lock().await = 0;
+        return "Success\n".to_string();
+    }
 
-    let next_missing = |blocks: &Vec<Vec<Option<Vec<u8>>>>| -> Option<(usize, usize)> {
-        for (fi, file_blocks) in blocks.iter().enumerate() {
-            if let Some(bi) = file_blocks.iter().position(|b| b.is_none()) {
-                return Some((fi, bi));
-            }
+    // Like the real data loader (`initStreaming`): the host must answer with exactly `OKAY`.
+    while rx_buf.len() < 4 {
+        match stream_r.recv().await {
+            Some(c) => rx_buf.extend_from_slice(&c),
+            None => return "Failure [INCREMENTAL_HANDSHAKE_EOF]\n".to_string(),
         }
-        None
+    }
+    if &rx_buf[..4] != b"OKAY" {
+        return format!(
+            "Failure [INCREMENTAL_HANDSHAKE: received '{}', expecting 'OKAY']\n",
+            String::from_utf8_lossy(&rx_buf[..4])
+        );
+    }
+    rx_buf.drain(..4);
+
+    let request = |kind: u16, file_id: i16, block_idx: i32| {
+        let mut req = [0u8; 12];
+        req[0..4].copy_from_slice(&INCR_MAGIC.to_be_bytes());
+        req[4..6].copy_from_slice(&kind.to_be_bytes());
+        req[6..8].copy_from_slice(&file_id.to_be_bytes());
+        req[8..12].copy_from_slice(&block_idx.to_be_bytes());
+        Bytes::copy_from_slice(&req)
     };
 
-    while remaining > 0 {
-        if outstanding.is_none()
-            && let Some((fi, bi)) = next_missing(&blocks)
+    // First page miss on every file (`onPendingReadsWithUid`): PREFETCH once per file, then
+    // BLOCK_MISSING for the page.
+    for (fid, _, _) in &specs {
+        if stream_w.send(request(REQ_PREFETCH, *fid, 0)).await.is_err()
+            || stream_w.send(request(REQ_BLOCK_MISSING, *fid, 0)).await.is_err()
         {
-            let file_id = specs[fi].0;
-            let mut req = [0u8; 12];
-            req[0..4].copy_from_slice(&INCR_MAGIC.to_be_bytes());
-            req[4..6].copy_from_slice(&REQ_BLOCK_MISSING.to_be_bytes());
-            req[6..8].copy_from_slice(&file_id.to_be_bytes());
-            req[8..12].copy_from_slice(&(bi as i32).to_be_bytes());
-            if stream_w.send(Bytes::copy_from_slice(&req)).await.is_err() {
-                return "Failure [STREAM_CLOSED]\n".to_string();
-            }
-            outstanding = Some((fi, bi));
+            return "Failure [STREAM_CLOSED]\n".to_string();
         }
+    }
 
+    let num_blocks: Vec<usize> = specs.iter().map(|(_, sz, _)| sz.div_ceil(INCFS_BLOCK)).collect();
+    let mut blocks: Vec<Vec<Option<Vec<u8>>>> =
+        num_blocks.iter().map(|&n| vec![None; n]).collect();
+
+    // `receiver()`: read length-prefixed chunks until the `file_id == -1` "done" marker.
+    'receive: loop {
         while rx_buf.len() < 4 {
             match stream_r.recv().await {
                 Some(c) => rx_buf.extend_from_slice(&c),
                 None => return "Failure [UNEXPECTED_EOF]\n".to_string(),
             }
         }
-        let payload_len = u32::from_be_bytes(rx_buf[0..4].try_into().unwrap()) as usize;
-        if !(10..=256 * 1024).contains(&payload_len) {
+        let size = i32::from_be_bytes(rx_buf[0..4].try_into().unwrap());
+        if size <= 0 || size > 256 * 1024 {
             return "Failure [BAD_BLOCK_FRAME]\n".to_string();
         }
+        let payload_len = size as usize;
         while rx_buf.len() < 4 + payload_len {
             match stream_r.recv().await {
                 Some(c) => rx_buf.extend_from_slice(&c),
@@ -770,28 +786,41 @@ async fn handle_incfs_verification_harness(
         let frame = rx_buf[4..4 + payload_len].to_vec();
         rx_buf.drain(..4 + payload_len);
 
-        // A single length-prefixed AOSP incremental chunk may batch multiple block responses.
         let mut pos = 0usize;
         while pos < frame.len() {
             if pos + 10 > frame.len() {
                 return "Failure [TRUNCATED_BLOCK]\n".to_string();
             }
             let frame_file_id = i16::from_be_bytes(frame[pos..pos + 2].try_into().unwrap());
-            let block_type = frame[pos + 2];
-            let comp_type = frame[pos + 3];
+            let block_type = frame[pos + 2] as i8;
+            let comp_type = frame[pos + 3] as i8;
             let block_idx = i32::from_be_bytes(frame[pos + 4..pos + 8].try_into().unwrap());
-            // `block_size` is an unsigned 16-bit length (never sign-extend into a huge usize!).
-            let block_len = u16::from_be_bytes(frame[pos + 8..pos + 10].try_into().unwrap()) as usize;
-            let Some(end) = (pos + 10).checked_add(block_len).filter(|&e| e <= frame.len()) else {
+            let block_size = i16::from_be_bytes(frame[pos + 8..pos + 10].try_into().unwrap());
+            pos += 10;
+            if frame_file_id == -1
+                && block_type == 0
+                && comp_type == 0
+                && block_idx == 0
+                && block_size == 0
+            {
+                // Stop command received: send EXIT to the server and stop receiving.
+                let _ = stream_w.send(request(REQ_SERVING_COMPLETE, -1, -1)).await;
+                break 'receive;
+            }
+            if frame_file_id < 0 || block_size <= 0 || block_type < 0 || comp_type < 0 || block_idx < 0
+            {
+                return "Failure [INVALID_BLOCK_HEADER]\n".to_string();
+            }
+            let Some(end) = pos.checked_add(block_size as usize).filter(|&e| e <= frame.len()) else {
                 return "Failure [TRUNCATED_BLOCK]\n".to_string();
             };
-            let block_data = &frame[pos + 10..end];
+            let block_data = &frame[pos..end];
             pos = end;
 
-            if frame_file_id == -1 {
-                // `SendDone` termination sentinel.
-                break;
-            }
+            let Some(fi) = specs.iter().position(|(fid, _, _)| *fid == frame_file_id) else {
+                // "Unknown data destination for file ID %d. Ignore."
+                continue;
+            };
             if block_type != 0 {
                 // Kernel IncFS (`incfs_process_new_hash_block`) rejects compressed Merkle tree blocks.
                 if comp_type != 0 {
@@ -799,16 +828,11 @@ async fn handle_incfs_verification_harness(
                 }
                 continue;
             }
-            let Some(fi) = specs.iter().position(|(fid, _, _)| *fid == frame_file_id) else {
-                return "Failure [UNKNOWN_FILE_ID]\n".to_string();
-            };
-            let Ok(bi) = usize::try_from(block_idx) else {
-                return "Failure [NEGATIVE_BLOCK_INDEX]\n".to_string();
-            };
+            let bi = block_idx as usize;
             if bi >= num_blocks[fi] {
                 return "Failure [BLOCK_OUT_OF_RANGE]\n".to_string();
             }
-            let raw_block = if comp_type == COMP_LZ4 {
+            let raw_block = if comp_type as u8 == COMP_LZ4 {
                 match adb_proto::compress::decompress_lz4_raw_block(block_data, INCFS_BLOCK) {
                     Ok(v) => v,
                     Err(e) => return format!("Failure [LZ4_DECODE: {e}]\n"),
@@ -816,14 +840,11 @@ async fn handle_incfs_verification_harness(
             } else {
                 block_data.to_vec()
             };
-            if blocks[fi][bi].is_none() {
-                blocks[fi][bi] = Some(raw_block);
-                remaining -= 1;
-            }
-            if outstanding == Some((fi, bi)) {
-                outstanding = None;
-            }
+            blocks[fi][bi].get_or_insert(raw_block);
         }
+    }
+    if blocks.iter().flatten().any(|b| b.is_none()) {
+        return "Failure [INCOMPLETE_STREAM]\n".to_string();
     }
 
     let mut total_verified_bytes = 0usize;
@@ -845,12 +866,6 @@ async fn handle_incfs_verification_harness(
     }
 
     *LAST_ABB_STREAMED_BYTES.lock().await = total_verified_bytes;
-
-    // Send SERVING_COMPLETE so host IncrementalServer cleanly exits its loop
-    let mut done_req = [0u8; 12];
-    done_req[0..4].copy_from_slice(&INCR_MAGIC.to_be_bytes());
-    done_req[4..6].copy_from_slice(&REQ_SERVING_COMPLETE.to_be_bytes());
-    let _ = stream_w.send(Bytes::copy_from_slice(&done_req)).await;
 
     "Success\n".to_string()
 }

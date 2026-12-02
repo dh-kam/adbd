@@ -21,18 +21,27 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn run(port: u16, args: &[&str]) -> Output {
-    Command::new(radb())
-        .arg("-P")
-        .arg(port.to_string())
-        .args(args)
-        .env_remove("ANDROID_SERIAL")
+/// A `radb` command isolated from the machine: no inherited server/serial selection, and no
+/// emulator-port scan or mDNS discovery in any server it starts (a local container listening
+/// on 127.0.0.1:5555 must not show up as an extra device).
+fn radb_cmd() -> Command {
+    let mut c = Command::new(radb());
+    c.env_remove("ANDROID_SERIAL")
         .env_remove("ADB_SERVER_SOCKET")
         .env_remove("ANDROID_ADB_SERVER_PORT")
         .env_remove("ANDROID_ADB_SERVER_ADDRESS")
         .env_remove("ADB_COMPRESSION")
         .env_remove("ANDROID_PRODUCT_OUT")
-        .env("ADB_MDNS", "0")
+        .env("ADB_EMU", "0")
+        .env("ADB_MDNS", "0");
+    c
+}
+
+fn run(port: u16, args: &[&str]) -> Output {
+    radb_cmd()
+        .arg("-P")
+        .arg(port.to_string())
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -76,18 +85,18 @@ fn start_adbd(bin: &Path) -> (Daemon, u16) {
 
 #[test]
 fn no_arguments_prints_help_and_fails() {
-    let o = Command::new(radb()).output().unwrap();
+    let o = radb_cmd().output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stdout).contains("Usage"), "{}", text(&o.stdout));
 }
 
 #[test]
 fn server_address_errors_match_aosp() {
-    let o = Command::new(radb()).args(["-L", "tcp:1", "-P", "2", "devices"]).output().unwrap();
+    let o = radb_cmd().args(["-L", "tcp:1", "-P", "2", "devices"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(text(&o.stderr), "adb: -L is incompatible with -H or -P\n");
 
-    let o = Command::new(radb())
+    let o = radb_cmd()
         .args(["devices"])
         .env("ANDROID_ADB_SERVER_PORT", "x")
         .output()
@@ -98,10 +107,10 @@ fn server_address_errors_match_aosp() {
         "adb: $ANDROID_ADB_SERVER_PORT must be a positive number less than 65535: got \"x\"\n"
     );
 
-    let o = Command::new(radb()).args(["--one-device", "x", "devices"]).output().unwrap();
+    let o = radb_cmd().args(["--one-device", "x", "devices"]).output().unwrap();
     assert_eq!(text(&o.stderr), "adb: --one-device is only allowed when starting a server.\n");
 
-    let o = Command::new(radb()).args(["fork-server", "server"]).output().unwrap();
+    let o = radb_cmd().args(["fork-server", "server"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         text(&o.stderr),
@@ -169,7 +178,7 @@ fn device_commands_match_aosp() {
         format!("* daemon not running; starting now at tcp:{port}\n* daemon started successfully\n")
     );
     // No device yet: logcat waits for one.
-    let mut logcat = Command::new(radb())
+    let mut logcat = radb_cmd()
         .args(["-P", &port.to_string(), "lolcat"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -192,6 +201,18 @@ fn device_commands_match_aosp() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(text(&o.stderr), "adb: error: more than one device/emulator\n");
     assert_eq!(run(port, &["-s", &s1, "forward", "--remove-all"]).status.code(), Some(0));
+
+    // reverse: the device answers list-forward with only a protocol string.
+    let o = run(port, &["-s", &s1, "reverse", "--list"]);
+    assert_eq!((o.status.code(), text(&o.stdout)), (Some(0), "\n".to_string()), "{}", text(&o.stderr));
+    let o = run(port, &["-s", &s1, "reverse", "tcp:0", "tcp:7002"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let bound = text(&o.stdout).trim().to_string();
+    assert!(bound.parse::<u16>().is_ok(), "{bound}");
+    let o = run(port, &["-s", &s1, "reverse", "--list"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(text(&o.stdout).ends_with(&format!(" tcp:{bound} tcp:7002\n\n")), "{}", text(&o.stdout));
+    assert_eq!(run(port, &["-s", &s1, "reverse", "--remove-all"]).status.code(), Some(0));
 
     // transport-id
     let o = run(port, &["-s", &s1, "transport-id"]);
@@ -253,6 +274,37 @@ fn device_commands_match_aosp() {
     let o = run(port, &["-s", &s1, "pull", &format!("{remote}/d"), out.to_str().unwrap()]);
     assert!(text(&o.stderr).starts_with(&format!("{remote}/d/: 2 files pulled, 0 skipped. ")));
     assert_eq!(std::fs::read(out.join("sub/b")).unwrap(), b"bb\n");
+
+    // AOSP do_sync_push / do_sync_pull destination checks and per-source failures.
+    let fs = f.to_str().unwrap();
+    let missing_remote = format!("{remote}/missing_dir");
+    let o = run(port, &["-s", &s1, "push", fs, fs, &missing_remote]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr), format!("adb: error: target '{missing_remote}' is not a directory\n"));
+    let nope = dir.join("nope");
+    let o = run(port, &["-s", &s1, "push", nope.to_str().unwrap(), fs, &format!("{remote}/")]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(
+        err.starts_with(&format!("adb: error: cannot stat '{}': No such file or directory\n", nope.display())),
+        "{err}"
+    );
+    assert!(err.contains(&format!("{fs}: 1 file pushed")), "{err}");
+    let o = run(port, &["-s", &s1, "pull", &format!("{remote}/f.txt"), dir.join("no/such").to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr),
+        format!("adb: error: cannot create file/directory '{}': No such file or directory\n", dir.join("no/such").display())
+    );
+    assert!(!dir.join("no").exists());
+    let o = run(port, &["-s", &s1, "pull", &format!("{remote}/nope"), &format!("{remote}/f.txt"), out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(
+        err.starts_with(&format!("adb: error: failed to stat remote object '{remote}/nope': No such file or directory\n")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(out.join("f.txt")).unwrap(), b"hello\n");
     let o = run(port, &["-s", &s1, "ls", &remote]);
     let ls = text(&o.stdout);
     let f_line = ls.lines().find(|l| l.ends_with(" f.txt")).unwrap();
@@ -265,7 +317,7 @@ fn device_commands_match_aosp() {
     let po = dir.join("po");
     std::fs::create_dir_all(po.join("system/bin")).unwrap();
     std::fs::write(po.join("system/bin/x"), b"x").unwrap();
-    let o = Command::new(radb())
+    let o = radb_cmd()
         .args(["-P", &port.to_string(), "-s", &s1, "sync", "-n", "system"])
         .env("ANDROID_PRODUCT_OUT", &po)
         .output()
@@ -342,6 +394,65 @@ fn pair_failure_after_okay_exits_nonzero() {
 }
 
 #[test]
+fn reverse_list_reads_one_status_like_aosp_server() {
+    use std::io::{Read, Write};
+    // Official adb server: OKAY (transport), OKAY (service opened), then the device's string.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            loop {
+                let mut len = [0u8; 4];
+                if s.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                let mut req = vec![0u8; n];
+                let _ = s.read_exact(&mut req);
+                let reply: &[u8] = match &req[..] {
+                    b"host:version" => b"OKAY00040029",
+                    b"reverse:list-forward" => b"OKAY0019host-9 tcp:1234 tcp:5678\n",
+                    r if r.starts_with(b"host:transport") => b"OKAY",
+                    _ => b"FAIL0003bad",
+                };
+                let _ = s.write_all(reply);
+                if !req.starts_with(b"host:transport") {
+                    break;
+                }
+            }
+        }
+    });
+    let o = run(port, &["reverse", "--list"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "host-9 tcp:1234 tcp:5678\n\n");
+}
+
+#[test]
+fn forward_reverse_arity_errors_match_aosp() {
+    let port = fake_server(b"FAIL0004nope");
+    for (args, msg) in [
+        (&["forward"][..], "forward requires an argument"),
+        (&["reverse"][..], "reverse requires an argument"),
+        (&["forward", "--list", "x"][..], "--list doesn't take any arguments"),
+        (&["reverse", "--list", "x"][..], "--list doesn't take any arguments"),
+        (&["forward", "--remove-all", "x"][..], "--remove-all doesn't take any arguments"),
+        (&["reverse", "--remove-all", "x"][..], "--remove-all doesn't take any arguments"),
+        (&["forward", "--remove"][..], "--remove requires an argument"),
+        (&["reverse", "--remove", "a", "b"][..], "--remove requires an argument"),
+        (&["forward", "--no-rebind", "a"][..], "--no-rebind takes two arguments"),
+        (&["forward", "a"][..], "forward takes two arguments"),
+        (&["reverse", "a", "b", "c"][..], "forward takes two arguments"),
+        (&["forward", "tcp:x", "tcp:1"][..], "error: Invalid source port: 'x'"),
+        (&["forward", "tcp:1", "tcp:0"][..], "error: Invalid destination port: '0'"),
+    ] {
+        let o = run(port, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(text(&o.stderr), format!("adb: {msg}\n"), "{args:?}");
+    }
+}
+
+#[test]
 fn mismatched_server_version_is_reported() {
     use std::io::{Read, Write};
     // A server answering an older version gets killed (host:kill) and restarted; here the
@@ -372,4 +483,207 @@ fn mismatched_server_version_is_reported() {
         "{err}"
     );
     assert_eq!(o.status.code(), Some(1));
+}
+
+/// Fake adb server whose device `sync:` service is scripted by `sync` (request id, path) ->
+/// reply bytes. Every received sync path is recorded in the returned log.
+fn fake_sync_server(
+    sync: fn(&[u8; 4], &[u8]) -> Vec<u8>,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    use std::io::{Read, Write};
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let log = log2.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).is_err() {
+                        return;
+                    }
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut req = vec![0u8; n];
+                    let _ = s.read_exact(&mut req);
+                    let feats = b"shell_v2,cmd,stat_v2,ls_v2,sendrecv_v2";
+                    if req == b"host:version" {
+                        let _ = s.write_all(b"OKAY00040029");
+                        return;
+                    } else if req.ends_with(b"features") {
+                        let _ = s.write_all(format!("OKAY{:04x}", feats.len()).as_bytes());
+                        let _ = s.write_all(feats);
+                        return;
+                    } else if req.starts_with(b"host:transport") {
+                        let _ = s.write_all(b"OKAY");
+                    } else if req == b"sync:" {
+                        let _ = s.write_all(b"OKAY");
+                        break;
+                    } else {
+                        let _ = s.write_all(b"FAIL0003bad");
+                        return;
+                    }
+                }
+                loop {
+                    let mut hdr = [0u8; 8];
+                    if s.read_exact(&mut hdr).is_err() {
+                        return;
+                    }
+                    let id: [u8; 4] = hdr[..4].try_into().unwrap();
+                    if &id == b"QUIT" {
+                        return;
+                    }
+                    let n = u32::from_le_bytes(hdr[4..].try_into().unwrap()) as usize;
+                    let mut path = vec![0u8; n];
+                    let _ = s.read_exact(&mut path);
+                    if &id == b"RCV2" || &id == b"SND2" {
+                        let mut setup = [0u8; 8];
+                        let _ = s.read_exact(&mut setup);
+                    }
+                    log.lock().unwrap().push(path.clone());
+                    let _ = s.write_all(&sync(&id, &path));
+                }
+            });
+        }
+    });
+    (port, log)
+}
+
+fn sta2(mode: u32, size: u64) -> Vec<u8> {
+    let mut v = b"STA2".to_vec();
+    v.extend_from_slice(&0u32.to_le_bytes()); // error
+    v.extend_from_slice(&[0u8; 16]); // dev, ino
+    v.extend_from_slice(&mode.to_le_bytes());
+    v.extend_from_slice(&[0u8; 12]); // nlink, uid, gid
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&[0u8; 24]); // atime, mtime, ctime
+    v
+}
+
+fn dnt2(name: &[u8], mode: u32, size: u64) -> Vec<u8> {
+    let mut v = sta2(mode, size);
+    v[..4].copy_from_slice(b"DNT2");
+    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    v.extend_from_slice(name);
+    v
+}
+
+fn sync_msg(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut v = id.to_vec();
+    v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v.extend_from_slice(body);
+    v
+}
+
+fn list_done() -> Vec<u8> {
+    let mut v = b"DONE".to_vec();
+    v.extend_from_slice(&[0u8; 72]);
+    v
+}
+
+fn scratch_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("radb_cli_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn pull_failure_unlinks_the_local_file() {
+    let (port, _) = fake_sync_server(|id, _| match id {
+        b"STA2" | b"LST2" => sta2(0o100644, 100),
+        _ => [sync_msg(b"DATA", b"PARTI"), sync_msg(b"FAIL", b"device exploded")].concat(),
+    });
+    let dir = scratch_dir("unlink");
+    let out = dir.join("out");
+    std::fs::write(&out, b"old").unwrap();
+    let o = run(port, &["pull", "/x", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr),
+        format!("adb: error: failed to copy '/x' to '{}': remote device exploded\n", out.display())
+    );
+    assert!(!out.exists(), "partial file must be unlinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pull_keeps_non_utf8_remote_names() {
+    let (port, log) = fake_sync_server(|id, path| match (id, path) {
+        (b"STA2" | b"LST2", b"/d") => sta2(0o040755, 0),
+        (b"LIS2", b"/d") => [dnt2(b"f\xff", 0o100644, 3), list_done()].concat(),
+        (b"RECV" | b"RCV2", b"/d/f\xff") => [sync_msg(b"DATA", b"abc"), sync_msg(b"DONE", b"")].concat(),
+        _ => sync_msg(b"FAIL", b"unexpected"),
+    });
+    let dir = scratch_dir("nonutf8");
+    let o = run(port, &["pull", "/d", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    use std::os::unix::ffi::OsStrExt;
+    let pulled = dir.join("d").join(std::ffi::OsStr::from_bytes(b"f\xff"));
+    assert_eq!(std::fs::read(&pulled).unwrap(), b"abc");
+    assert!(log.lock().unwrap().iter().any(|p| p == b"/d/f\xff"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pull_with_huge_device_sizes_does_not_overflow() {
+    let (port, _) = fake_sync_server(|id, path| match (id, path) {
+        (b"STA2" | b"LST2", b"/d") => sta2(0o040755, 0),
+        (b"LIS2", _) => {
+            [dnt2(b"f1", 0o100644, 1 << 63), dnt2(b"f2", 0o100644, 1 << 63), list_done()].concat()
+        }
+        (b"RECV" | b"RCV2", _) => [sync_msg(b"DATA", b"ab"), sync_msg(b"DONE", b"")].concat(),
+        _ => sync_msg(b"FAIL", b"unexpected"),
+    });
+    let dir = scratch_dir("sumover");
+    let o = run(port, &["pull", "/d", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(dir.join("d/f2")).unwrap(), b"ab");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_arity_errors_match_aosp() {
+    let port = fake_server(b"FAIL0004nope");
+    for (args, msg) in [
+        (&["keygen"][..], "keygen requires an argument"),
+        (&["keygen", "a", "b"][..], "keygen requires an argument"),
+        (&["pubkey"][..], "pubkey requires an argument"),
+        (&["connect"][..], "usage: adb connect HOST[:PORT]"),
+        (&["connect", "a", "b"][..], "usage: adb connect HOST[:PORT]"),
+        (&["disconnect", "a", "b"][..], "usage: adb disconnect [HOST[:PORT]]"),
+        (&["pair"][..], "usage: adb pair HOST[:PORT] [PAIRING CODE]"),
+        (&["pair", "a", "b", "c"][..], "usage: adb pair HOST[:PORT] [PAIRING CODE]"),
+        (&["mdns"][..], "mdns requires an argument"),
+        (&["devices", "-x"][..], "adb devices [-l]"),
+        (&["devices", "-l", "x"][..], "adb devices [-l]"),
+        (&["ls"][..], "ls requires an argument"),
+        (&["ls", "a", "b"][..], "ls requires an argument"),
+        (&["track-devices", "x"][..], "usage: adb track-devices [-l][--proto-text][--proto-binary]"),
+    ] {
+        let o = run(port, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(text(&o.stderr).ends_with(&format!("adb: {msg}\n")), "{args:?}: {}", text(&o.stderr));
+    }
+}
+
+#[test]
+fn server_log_is_not_opened_through_a_symlink() {
+    let dir = scratch_dir("log");
+    let target = dir.join("victim");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.join("adb.log");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let port = free_port();
+    let o = radb_cmd()
+        .args(["-P", &port.to_string(), "start-server", "extra-arg-ignored"])
+        .env("ANDROID_ADB_LOG_PATH", &link)
+        .output()
+        .unwrap();
+    let _server = Server(port);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(&target).unwrap(), b"", "log written through a symlink");
+    let _ = std::fs::remove_dir_all(&dir);
 }

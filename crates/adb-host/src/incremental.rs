@@ -18,8 +18,9 @@ pub const INCFS_BLOCK_SIZE: usize = 4096;
 /// AOSP `kCompressedSizeMax = (kBlockSize * 95) / 100` (3891 bytes): blocks that do not compress
 /// to at most this threshold are sent uncompressed (`COMP_NONE`).
 pub const INCFS_COMPRESSED_SIZE_MAX: usize = (INCFS_BLOCK_SIZE * 95) / 100;
-/// Maximum payload bytes packed into a single length-prefixed response chunk (~64 KiB).
-pub const INCFS_MAX_CHUNK_BYTES: usize = 60 * 1024;
+/// AOSP `kChunkFlushSize` (`31 * kBlockSize`): pending block responses are flushed as one
+/// length-prefixed chunk once they exceed this size.
+pub const INCFS_MAX_CHUNK_BYTES: usize = 31 * INCFS_BLOCK_SIZE;
 pub const INCR_REQUEST_MAGIC: u32 = 0x494E_4352; // "INCR"
 pub const IDSIG_VERSION_2: u32 = 2;
 
@@ -352,8 +353,8 @@ pub struct IncrementalServeStats {
 /// Enforces Android kernel IncFS ABI:
 /// - `BLOCK_TYPE_TREE` Merkle hash blocks ALWAYS use `COMP_NONE` (kernel rejects compressed hash
 ///   blocks with `-EINVAL`).
-/// - `BLOCK_TYPE_DATA` blocks use `COMP_LZ4` only when `enable_lz4` is set AND the compressed
-///   size is strictly smaller than `raw_block.len()` and `<= INCFS_COMPRESSED_SIZE_MAX` (3891 B).
+/// - `BLOCK_TYPE_DATA` blocks use `COMP_LZ4` when `enable_lz4` is set and the compressed size
+///   is strictly smaller than `INCFS_COMPRESSED_SIZE_MAX` (3891 B), like AOSP `SendDataBlock`.
 pub fn encode_block_entry(
     file_id: i16,
     block_type: u8,
@@ -361,10 +362,11 @@ pub fn encode_block_entry(
     raw_block: &[u8],
     enable_lz4: bool,
 ) -> (Vec<u8>, bool) {
-    let allow_lz4 = enable_lz4 && block_type == BLOCK_TYPE_DATA && raw_block.len() >= 64;
+    let allow_lz4 = enable_lz4 && block_type == BLOCK_TYPE_DATA;
     let (comp_type, payload): (u8, Vec<u8>) = if allow_lz4 {
         let compressed = lz4_flex::block::compress(raw_block);
-        if compressed.len() < raw_block.len() && compressed.len() <= INCFS_COMPRESSED_SIZE_MAX {
+        // AOSP: `compressedSize > 0 && compressedSize < kCompressedSizeMax`.
+        if !compressed.is_empty() && compressed.len() < INCFS_COMPRESSED_SIZE_MAX {
             (COMP_LZ4, compressed)
         } else {
             (COMP_NONE, raw_block.to_vec())
@@ -406,62 +408,13 @@ pub fn encode_send_done() -> [u8; 14] {
     frame
 }
 
-/// Open-handle block reader that keeps APK file descriptors open across thousands of requests.
-struct OpenFiles {
-    handles: Vec<Option<tokio::fs::File>>,
-}
+/// AOSP `kPollTimeoutMillis`: how long a blocking wait for a device request lasts.
+const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// AOSP `kPrefetchBlocksPerIteration`.
+const PREFETCH_BLOCKS_PER_ITERATION: usize = 128;
 
-impl OpenFiles {
-    async fn read_data_block(
-        &mut self,
-        files: &[IncrementalFile],
-        file_idx: usize,
-        block_idx: usize,
-    ) -> Result<Vec<u8>> {
-        use tokio::io::AsyncSeekExt;
-        let file = &files[file_idx];
-        let offset = (block_idx as u64)
-            .checked_mul(INCFS_BLOCK_SIZE as u64)
-            .ok_or_else(|| HostError::Other("incfs block offset overflow".into()))?;
-        if offset >= file.size {
-            return Err(HostError::Other(format!(
-                "incfs data block {block_idx} out of range (size={})",
-                file.size
-            )));
-        }
-        if self.handles[file_idx].is_none() {
-            self.handles[file_idx] = Some(tokio::fs::File::open(&file.path).await?);
-        }
-        let f = self.handles[file_idx].as_mut().unwrap();
-        f.seek(std::io::SeekFrom::Start(offset)).await?;
-        let to_read = ((file.size - offset) as usize).min(INCFS_BLOCK_SIZE);
-        let mut buf = vec![0u8; to_read];
-        f.read_exact(&mut buf).await?;
-        Ok(buf)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum PendingBlock {
-    Tree { file: usize, idx: usize },
-    Data { file: usize, idx: usize },
-}
-
-enum ReaderMsg {
-    BlockMissing { file: usize, idx: usize },
-    Prefetch { file: usize, idx: usize },
-    ServingComplete,
-    Stop,
-}
-
-/// Run the host-side Incremental Install v4 block server over a bidirectional `abb_exec` stream,
-/// matching AOSP `incremental_server.cpp` semantics with true full-duplex split read/write halves:
-/// - Concurrently reads `INCR` requests & device text while writing batched block chunks (up to
-///   ~60 KiB per chunk), eliminating single-task `select!` deadlocks on large APKs.
-/// - Forces `COMP_NONE` for all `BLOCK_TYPE_TREE` Merkle hash blocks and applies AOSP's 3891 B
-///   LZ4 cutoff for `BLOCK_TYPE_DATA`.
-/// - Emits and flushes AOSP's `SendDone` (`file_id = -1`) termination frame upon `REQ_SERVING_COMPLETE`.
-/// - Drains the read half on write errors so PM `Failure [...]` is surfaced instead of `BrokenPipe`.
+/// Run the host-side Incremental Install v4 block server over a bidirectional `abb_exec` stream
+/// (see [`serve_incremental_blocks_with_text_sink`]).
 pub async fn serve_incremental_blocks<S>(
     stream: &mut S,
     files: &[IncrementalFile],
@@ -495,410 +448,438 @@ where
 /// Receiver of the device's non-request text (see [`serve_incremental_blocks_with_text_sink`]).
 pub type TextSink = Box<dyn FnMut(&[u8]) + Send>;
 
+/// A decoded device request (AOSP `RequestCommand`, without the magic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Request {
+    kind: i16,
+    file_id: i16,
+    block_idx: i32,
+}
+
+/// AOSP `IncrementalServer::PrefetchState`.
+struct Prefetch {
+    file: usize,
+    overall_index: usize,
+    overall_end: usize,
+}
+
+enum SendResult {
+    Sent,
+    Skipped,
+    Error,
+}
+
+/// Per-file serving state (AOSP `File`).
+struct ServedFile<'a> {
+    file: &'a IncrementalFile,
+    fd: Option<std::fs::File>,
+    sent_blocks: Vec<bool>,
+    sent_blocks_count: usize,
+    sent_tree_blocks: Vec<bool>,
+}
+
+/// Port of AOSP `IncrementalServer` (`client/incremental_server.cpp`).
+struct Server<'a, 'w, W> {
+    writer: &'w mut W,
+    files: Vec<ServedFile<'a>>,
+    enable_lz4: bool,
+    /// Device bytes not consumed yet (AOSP `buffer_`).
+    buffer: Vec<u8>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    rx_closed: bool,
+    text_sink: Option<TextSink>,
+    prefetches: VecDeque<Prefetch>,
+    pending: Vec<u8>,
+    serving_complete: bool,
+    stats: IncrementalServeStats,
+}
+
+impl<W: AsyncWrite + Unpin> Server<'_, '_, W> {
+    fn output(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.stats.device_text.push_str(&String::from_utf8_lossy(bytes));
+        if let Some(sink) = self.text_sink.as_mut() {
+            sink(bytes);
+        }
+    }
+
+    /// AOSP `SkipToRequest` + `ReadRequest`: `None` means no request is available yet; device
+    /// text in front of the `INCR` magic is copied to the output. EOF/read failure (and a blocking
+    /// timeout after `SERVING_COMPLETE`) yield `DESTROY`.
+    async fn read_request(&mut self, blocking: bool) -> Option<Request> {
+        let magic = INCR_REQUEST_MAGIC.to_be_bytes();
+        loop {
+            let len = self.buffer.len();
+            let found = (0..len.saturating_sub(4)).find(|&p| self.buffer[p..p + 4] == magic);
+            let skip = found.unwrap_or(len.saturating_sub(4));
+            if skip > 0 {
+                let head: Vec<u8> = self.buffer.drain(..skip).collect();
+                self.output(&head);
+            }
+            if found.is_some() && self.buffer.len() >= 12 {
+                let b: Vec<u8> = self.buffer.drain(..12).collect();
+                return Some(Request {
+                    kind: i16::from_be_bytes([b[4], b[5]]),
+                    file_id: i16::from_be_bytes([b[6], b[7]]),
+                    block_idx: i32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+                });
+            }
+
+            enum Next {
+                Data(Vec<u8>),
+                Closed,
+                Nothing,
+            }
+            let next = if self.rx_closed {
+                Next::Closed
+            } else if blocking {
+                match tokio::time::timeout(POLL_TIMEOUT, self.rx.recv()).await {
+                    Ok(Some(Some(d))) => Next::Data(d),
+                    Ok(_) => Next::Closed,
+                    Err(_) => Next::Nothing,
+                }
+            } else {
+                match self.rx.try_recv() {
+                    Ok(Some(d)) => Next::Data(d),
+                    Ok(None) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        Next::Closed
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Next::Nothing,
+                }
+            };
+            match next {
+                Next::Data(data) => self.buffer.extend_from_slice(&data),
+                Next::Closed => {
+                    // Disconnected (EOF or read error): flush what is left and stop.
+                    self.rx_closed = true;
+                    let rest = std::mem::take(&mut self.buffer);
+                    self.output(&rest);
+                    return Some(Request { kind: REQ_DESTROY as i16, file_id: 0, block_idx: 0 });
+                }
+                Next::Nothing => {
+                    if blocking {
+                        eprintln!("Timed out waiting for data from device.");
+                        if self.serving_complete {
+                            return Some(Request {
+                                kind: REQ_DESTROY as i16,
+                                file_id: 0,
+                                block_idx: 0,
+                            });
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    async fn send(&mut self, entry: &[u8], flush: bool) {
+        self.pending.extend_from_slice(entry);
+        if flush || self.pending.len() > INCFS_MAX_CHUNK_BYTES {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut frame = Vec::with_capacity(4 + self.pending.len());
+        frame.extend_from_slice(&(self.pending.len() as u32).to_be_bytes());
+        frame.append(&mut self.pending);
+        let res = async {
+            self.writer.write_all(&frame).await?;
+            self.writer.flush().await
+        }
+        .await;
+        if res.is_err() {
+            eprintln!("Failed to write {} bytes", frame.len());
+        }
+    }
+
+    fn read_data_block(&mut self, fi: usize, idx: usize) -> std::io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let f = &mut self.files[fi];
+        if f.fd.is_none() {
+            f.fd = Some(std::fs::File::open(&f.file.path)?);
+        }
+        let offset = idx as u64 * INCFS_BLOCK_SIZE as u64;
+        let want = (f.file.size.saturating_sub(offset) as usize).min(INCFS_BLOCK_SIZE);
+        let mut buf = vec![0u8; want];
+        f.fd.as_ref().unwrap().read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+
+    /// AOSP `SendTreeBlocksForDataBlock`: the leaf covering `idx` and, once, every upper level.
+    async fn send_tree_blocks_for_data_block(&mut self, fi: usize, idx: usize) -> bool {
+        let total = self.files[fi].sent_tree_blocks.len();
+        if total == 0 {
+            return true;
+        }
+        let hashes_per_block = INCFS_BLOCK_SIZE / 32;
+        let leaf_count = self.files[fi].sent_blocks.len().div_ceil(hashes_per_block);
+        let leaf_offset = total.saturating_sub(leaf_count);
+        let leaf_idx = leaf_offset + idx / hashes_per_block;
+        if leaf_idx >= total {
+            return false;
+        }
+        if self.files[fi].sent_tree_blocks[leaf_idx] {
+            return true;
+        }
+        if !self.send_tree_block(fi, leaf_idx).await {
+            return false;
+        }
+        self.files[fi].sent_tree_blocks[leaf_idx] = true;
+        if leaf_offset == 0 || self.files[fi].sent_tree_blocks[0] {
+            return true;
+        }
+        for i in 0..leaf_offset {
+            if !self.send_tree_block(fi, i).await {
+                return false;
+            }
+            self.files[fi].sent_tree_blocks[i] = true;
+        }
+        true
+    }
+
+    async fn send_tree_block(&mut self, fi: usize, idx: usize) -> bool {
+        let file = self.files[fi].file;
+        let Ok(data) = file.read_tree_block(idx) else {
+            eprintln!("Failed to get data for {}.idsig at blockIdx={idx}.", file.path.display());
+            return false;
+        };
+        let (entry, _) = encode_block_entry(fi as i16, BLOCK_TYPE_TREE, idx as i32, data, false);
+        self.stats.tree_blocks_served += 1;
+        self.send(&entry, false).await;
+        true
+    }
+
+    /// AOSP `SendDataBlock`.
+    async fn send_data_block(&mut self, fi: usize, idx: usize, flush: bool) -> SendResult {
+        if idx >= self.files[fi].sent_blocks.len() || self.files[fi].sent_blocks[idx] {
+            return SendResult::Skipped;
+        }
+        if !self.send_tree_blocks_for_data_block(fi, idx).await {
+            return SendResult::Error;
+        }
+        let data = match self.read_data_block(fi, idx) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "Failed to get data for {} at blockIdx={idx} ({}).",
+                    self.files[fi].file.path.display(),
+                    e.raw_os_error().unwrap_or(0)
+                );
+                return SendResult::Error;
+            }
+        };
+        let (entry, lz4) =
+            encode_block_entry(fi as i16, BLOCK_TYPE_DATA, idx as i32, &data, self.enable_lz4);
+        if lz4 {
+            self.stats.lz4_blocks_served += 1;
+        } else {
+            self.stats.raw_blocks_served += 1;
+        }
+        self.stats.data_blocks_served += 1;
+        self.files[fi].sent_blocks[idx] = true;
+        self.files[fi].sent_blocks_count += 1;
+        self.send(&entry, flush).await;
+        SendResult::Sent
+    }
+
+    /// AOSP `RunPrefetching`.
+    async fn run_prefetching(&mut self) {
+        let mut blocks_to_send = PREFETCH_BLOCKS_PER_ITERATION;
+        while blocks_to_send > 0 {
+            let Some(p) = self.prefetches.front_mut() else { break };
+            let (fi, mut i, end) = (p.file, p.overall_index, p.overall_end);
+            while blocks_to_send > 0 && i < end {
+                match self.send_data_block(fi, i, false).await {
+                    SendResult::Sent => blocks_to_send -= 1,
+                    SendResult::Error => eprintln!("Failed to send block {i}"),
+                    SendResult::Skipped => {}
+                }
+                i += 1;
+            }
+            let p = self.prefetches.front_mut().expect("prefetch entry");
+            p.overall_index = i;
+            if i >= end {
+                self.prefetches.pop_front();
+            }
+        }
+    }
+
+    /// AOSP `IncrementalServer::Serve`.
+    async fn serve(&mut self) -> Result<()> {
+        // Initial handshake to verify the connection is still alive.
+        let okay = async {
+            self.writer.write_all(b"OKAY").await?;
+            self.writer.flush().await
+        }
+        .await;
+        if okay.is_err() {
+            return Err(HostError::Other("Connection is dead. Abort.".into()));
+        }
+
+        let mut prefetched_files: HashSet<i16> = HashSet::new();
+        let mut done_sent = false;
+        loop {
+            if !done_sent
+                && self.prefetches.is_empty()
+                && self.files.iter().all(|f| f.sent_blocks_count == f.sent_blocks.len())
+            {
+                eprintln!("All files should be loaded. Notifying the device.");
+                self.send(&encode_send_done()[4..], true).await;
+                done_sent = true;
+            }
+
+            let blocking = self.prefetches.is_empty();
+            if blocking {
+                self.flush().await;
+            }
+            if let Some(req) = self.read_request(blocking).await {
+                let (file_id, block_idx) = (req.file_id, req.block_idx);
+                match req.kind as u16 {
+                    REQ_DESTROY => {
+                        self.flush().await;
+                        return Ok(());
+                    }
+                    // Not stopping the server here.
+                    REQ_SERVING_COMPLETE => {
+                        self.serving_complete = true;
+                        self.stats.completed = true;
+                    }
+                    REQ_BLOCK_MISSING => {
+                        let valid = usize::try_from(file_id)
+                            .ok()
+                            .filter(|&f| f < self.files.len())
+                            .and_then(|f| {
+                                usize::try_from(block_idx)
+                                    .ok()
+                                    .filter(|&b| b < self.files[f].sent_blocks.len())
+                                    .map(|b| (f, b))
+                            });
+                        match valid {
+                            None => eprintln!(
+                                "Received invalid data request for file_id {file_id} block_idx {block_idx}."
+                            ),
+                            Some((fi, bi)) => match self.send_data_block(fi, bi, true).await {
+                                SendResult::Error => {
+                                    eprintln!("Failed to send block {block_idx}.")
+                                }
+                                SendResult::Sent => {
+                                    // Send more pages from this place onward, in case the OS
+                                    // is reading a bigger block.
+                                    let end = (bi + 1 + 7).min(self.files[fi].sent_blocks.len());
+                                    self.prefetches.push_front(Prefetch {
+                                        file: fi,
+                                        overall_index: bi + 1,
+                                        overall_end: end,
+                                    });
+                                }
+                                SendResult::Skipped => {}
+                            },
+                        }
+                    }
+                    REQ_PREFETCH => {
+                        let fi = usize::try_from(file_id).ok().filter(|&f| f < self.files.len());
+                        match fi {
+                            None => eprintln!(
+                                "Received invalid prefetch request for file_id {file_id}"
+                            ),
+                            Some(_) if !prefetched_files.insert(file_id) => eprintln!(
+                                "Received duplicate prefetch request for file_id {file_id}"
+                            ),
+                            Some(fi) => self.prefetches.push_back(Prefetch {
+                                file: fi,
+                                overall_index: 0,
+                                overall_end: self.files[fi].sent_blocks.len(),
+                            }),
+                        }
+                    }
+                    _ => eprintln!("Invalid request {},{file_id},{block_idx}.", req.kind),
+                }
+            }
+            self.run_prefetching().await;
+        }
+    }
+}
+
 /// Like [`serve_incremental_blocks_split_with_prefix`], additionally forwarding every chunk of
 /// non-request device text (the Package Manager's `Success` / `Failure [...]` output) to
 /// `text_sink` as soon as it arrives (AOSP `inc-server` writes it to its output fd).
+///
+/// This is a port of AOSP `IncrementalServer::Serve()`: it first writes `OKAY` (the device data
+/// loader's `initStreaming` handshake), then serves blocks on `PREFETCH`/`BLOCK_MISSING`
+/// requests (each data block preceded by the Merkle tree blocks it needs), sends the
+/// `file_id = -1` "done" marker by itself once every block was sent, keeps serving after
+/// `SERVING_COMPLETE`, and returns on `DESTROY`, EOF, or a blocking timeout after
+/// `SERVING_COMPLETE`. Invalid or unknown requests are logged and ignored.
 pub async fn serve_incremental_blocks_with_text_sink<R, W>(
     reader: &mut R,
     writer: &mut W,
     initial_rx: Vec<u8>,
     files: &[IncrementalFile],
     enable_lz4: bool,
-    mut text_sink: Option<TextSink>,
+    text_sink: Option<TextSink>,
 ) -> Result<IncrementalServeStats>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<ReaderMsg>();
-    let (abort_write_tx, mut abort_write_rx) = tokio::sync::watch::channel(false);
-
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let read_fut = async move {
-        let mut rx = initial_rx;
-        let mut read_buf = vec![0u8; 16 * 1024];
-        let magic_bytes = INCR_REQUEST_MAGIC.to_be_bytes();
-        let mut device_text = String::new();
-        let mut completed = false;
-        let mut destroyed = false;
-        let mut proto_err: Option<String> = None;
-        let mut read_io_err: Option<std::io::Error> = None;
-
-        'read: loop {
-            loop {
-                if let Some(pos) = rx.windows(4).position(|w| w == magic_bytes) {
-                    if pos > 0 {
-                        device_text.push_str(&String::from_utf8_lossy(&rx[..pos]));
-                        if let Some(sink) = text_sink.as_mut() {
-                            sink(&rx[..pos]);
-                        }
-                        rx.drain(..pos);
-                    }
-                    if rx.len() < 12 {
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|&s| s) => break,
+                r = reader.read(&mut buf) => {
+                    let msg = match r {
+                        Ok(0) | Err(_) => None,
+                        Ok(n) => Some(buf[..n].to_vec()),
+                    };
+                    let eof = msg.is_none();
+                    if tx.send(msg).is_err() || eof {
                         break;
                     }
-                    let req_type = u16::from_be_bytes(rx[4..6].try_into().unwrap());
-                    let file_id = i16::from_be_bytes(rx[6..8].try_into().unwrap());
-                    let block_idx = i32::from_be_bytes(rx[8..12].try_into().unwrap());
-                    rx.drain(..12);
-                    match req_type {
-                        REQ_SERVING_COMPLETE => {
-                            completed = true;
-                            let _ = msg_tx.send(ReaderMsg::ServingComplete);
-                            break 'read;
-                        }
-                        REQ_DESTROY => {
-                            destroyed = true;
-                            let _ = abort_write_tx.send(true);
-                            let _ = msg_tx.send(ReaderMsg::Stop);
-                            break 'read;
-                        }
-                        REQ_BLOCK_MISSING | REQ_PREFETCH => {
-                            let fi = usize::try_from(file_id).ok().filter(|&i| i < files.len());
-                            let Some(fi) = fi else {
-                                proto_err = Some(format!(
-                                    "device requested invalid incremental file_id {file_id}"
-                                ));
-                                let _ = abort_write_tx.send(true);
-                                let _ = msg_tx.send(ReaderMsg::Stop);
-                                break 'read;
-                            };
-                            let Ok(idx) = usize::try_from(block_idx) else {
-                                proto_err = Some(format!(
-                                    "device requested invalid negative block index {block_idx}"
-                                ));
-                                let _ = abort_write_tx.send(true);
-                                let _ = msg_tx.send(ReaderMsg::Stop);
-                                break 'read;
-                            };
-                            if idx >= files[fi].num_data_blocks() {
-                                proto_err = Some(format!(
-                                    "device requested out-of-range block {idx} for file {fi}"
-                                ));
-                                let _ = abort_write_tx.send(true);
-                                let _ = msg_tx.send(ReaderMsg::Stop);
-                                break 'read;
-                            }
-                            let msg = if req_type == REQ_BLOCK_MISSING {
-                                ReaderMsg::BlockMissing { file: fi, idx }
-                            } else {
-                                ReaderMsg::Prefetch { file: fi, idx }
-                            };
-                            let _ = msg_tx.send(msg);
-                        }
-                        other => {
-                            proto_err = Some(format!("unknown incremental request type: {other}"));
-                            let _ = abort_write_tx.send(true);
-                            let _ = msg_tx.send(ReaderMsg::Stop);
-                            break 'read;
-                        }
-                    }
-                } else {
-                    // Only hold back a suffix that could start a split `INCR` magic.
-                    let hold = (1..=3usize.min(rx.len()))
-                        .rev()
-                        .find(|&k| rx[rx.len() - k..] == magic_bytes[..k])
-                        .unwrap_or(0);
-                    if rx.len() > hold {
-                        let keep_from = rx.len() - hold;
-                        device_text.push_str(&String::from_utf8_lossy(&rx[..keep_from]));
-                        if let Some(sink) = text_sink.as_mut() {
-                            sink(&rx[..keep_from]);
-                        }
-                        rx.drain(..keep_from);
-                    }
-                    break;
-                }
-            }
-
-            match reader.read(&mut read_buf).await {
-                Ok(0) => {
-                    let _ = abort_write_tx.send(true);
-                    let _ = msg_tx.send(ReaderMsg::Stop);
-                    break 'read;
-                }
-                Ok(n) => rx.extend_from_slice(&read_buf[..n]),
-                Err(e) => {
-                    read_io_err = Some(e);
-                    let _ = abort_write_tx.send(true);
-                    let _ = msg_tx.send(ReaderMsg::Stop);
-                    break 'read;
                 }
             }
         }
-
-        if !rx.is_empty() {
-            device_text.push_str(&String::from_utf8_lossy(&rx));
-            if let Some(sink) = text_sink.as_mut() {
-                sink(&rx);
-            }
-        }
-
-        (device_text, completed, destroyed, proto_err, read_io_err)
     };
-
-    let write_fut = async move {
-        let mut open = OpenFiles {
-            handles: (0..files.len()).map(|_| None).collect(),
-        };
-        let mut sent: HashSet<PendingBlock> = HashSet::new();
-        let mut priority: VecDeque<PendingBlock> = VecDeque::new();
-        let mut proactive: VecDeque<PendingBlock> = VecDeque::new();
-        for (fi, f) in files.iter().enumerate() {
-            for t in 0..f.idsig.num_tree_blocks() {
-                proactive.push_back(PendingBlock::Tree { file: fi, idx: t });
-            }
-        }
-        for (fi, f) in files.iter().enumerate() {
-            for d in 0..f.num_data_blocks() {
-                proactive.push_back(PendingBlock::Data { file: fi, idx: d });
-            }
-        }
-
-        let mut data_blocks_served = 0u64;
-        let mut tree_blocks_served = 0u64;
-        let mut lz4_blocks_served = 0u64;
-        let mut raw_blocks_served = 0u64;
-        let mut write_err: Option<HostError> = None;
-        let mut send_done_needed = false;
-
-        'write: loop {
-            // Drain all pending inbound requests from the reader without blocking.
-            loop {
-                match msg_rx.try_recv() {
-                    Ok(ReaderMsg::BlockMissing { file, idx }) => {
-                        priority.push_front(PendingBlock::Data { file, idx });
-                    }
-                    Ok(ReaderMsg::Prefetch { file, idx }) => {
-                        priority.push_back(PendingBlock::Data { file, idx });
-                    }
-                    Ok(ReaderMsg::ServingComplete) => {
-                        send_done_needed = true;
-                        break 'write;
-                    }
-                    Ok(ReaderMsg::Stop) => break 'write,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break 'write,
-                }
-            }
-
-            // Pick next unsent block: priority requests first, then proactive stream.
-            let next_block = |priority: &mut VecDeque<PendingBlock>,
-                              proactive: &mut VecDeque<PendingBlock>,
-                              sent: &HashSet<PendingBlock>|
-             -> Option<(PendingBlock, bool)> {
-                while let Some(b) = priority.pop_front() {
-                    if !sent.contains(&b) {
-                        return Some((b, true));
-                    }
-                }
-                while let Some(b) = proactive.pop_front() {
-                    if !sent.contains(&b) {
-                        return Some((b, false));
-                    }
-                }
-                None
-            };
-
-            let Some((first_blk, first_is_prio)) =
-                next_block(&mut priority, &mut proactive, &sent)
-            else {
-                // All proactive blocks sent; wait for completion, STOP, or any further requests.
-                match msg_rx.recv().await {
-                    Some(ReaderMsg::BlockMissing { file, idx }) => {
-                        priority.push_front(PendingBlock::Data { file, idx });
-                        continue 'write;
-                    }
-                    Some(ReaderMsg::Prefetch { file, idx }) => {
-                        priority.push_back(PendingBlock::Data { file, idx });
-                        continue 'write;
-                    }
-                    Some(ReaderMsg::ServingComplete) => {
-                        send_done_needed = true;
-                        break 'write;
-                    }
-                    Some(ReaderMsg::Stop) | None => break 'write,
-                }
-            };
-
-            // Pack one or more block responses into a single length-prefixed chunk (up to ~60 KiB).
-            let mut chunk_body = Vec::with_capacity(INCFS_MAX_CHUNK_BYTES.min(64 * 1024));
-            let mut current = Some((first_blk, first_is_prio));
-            while let Some((blk, is_prio)) = current.take() {
-                let encoded = match blk {
-                    PendingBlock::Tree { file, idx } => match files[file].read_tree_block(idx) {
-                        Ok(data) => {
-                            // Kernel IncFS strictly mandates COMP_NONE for Merkle hash blocks.
-                            let (entry, used_lz4) = encode_block_entry(
-                                file as i16,
-                                BLOCK_TYPE_TREE,
-                                idx as i32,
-                                data,
-                                false,
-                            );
-                            Ok((entry, used_lz4, true))
-                        }
-                        Err(e) => Err(e),
-                    },
-                    PendingBlock::Data { file, idx } => {
-                        match open.read_data_block(files, file, idx).await {
-                            Ok(data) => {
-                                let (entry, used_lz4) = encode_block_entry(
-                                    file as i16,
-                                    BLOCK_TYPE_DATA,
-                                    idx as i32,
-                                    &data,
-                                    enable_lz4,
-                                );
-                                Ok((entry, used_lz4, false))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                };
-                let (entry, used_lz4, is_tree) = match encoded {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_err = Some(e);
-                        break 'write;
-                    }
-                };
-
-                if !chunk_body.is_empty() && chunk_body.len() + entry.len() > INCFS_MAX_CHUNK_BYTES {
-                    // Put this block back for the next chunk and flush the current batch now.
-                    if is_prio {
-                        priority.push_front(blk);
-                    } else {
-                        proactive.push_front(blk);
-                    }
-                    break;
-                }
-
-                chunk_body.extend_from_slice(&entry);
-                sent.insert(blk);
-                if is_tree {
-                    tree_blocks_served += 1;
-                } else {
-                    data_blocks_served += 1;
-                }
-                if used_lz4 {
-                    lz4_blocks_served += 1;
-                } else {
-                    raw_blocks_served += 1;
-                }
-
-                // Check for urgent inbound control messages before packing another block.
-                let mut stop_packing = false;
-                loop {
-                    match msg_rx.try_recv() {
-                        Ok(ReaderMsg::BlockMissing { file, idx }) => {
-                            priority.push_front(PendingBlock::Data { file, idx });
-                        }
-                        Ok(ReaderMsg::Prefetch { file, idx }) => {
-                            priority.push_back(PendingBlock::Data { file, idx });
-                        }
-                        Ok(ReaderMsg::ServingComplete) => {
-                            send_done_needed = true;
-                            stop_packing = true;
-                            break;
-                        }
-                        Ok(ReaderMsg::Stop) => {
-                            break 'write;
-                        }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break 'write,
-                    }
-                }
-                if stop_packing {
-                    break;
-                }
-                if chunk_body.len() < INCFS_MAX_CHUNK_BYTES {
-                    current = next_block(&mut priority, &mut proactive, &sent);
-                }
-            }
-
-            if !chunk_body.is_empty() {
-                let mut frame = Vec::with_capacity(4 + chunk_body.len());
-                frame.extend_from_slice(&(chunk_body.len() as u32).to_be_bytes());
-                frame.extend_from_slice(&chunk_body);
-                let wr_res = tokio::select! {
-                    biased;
-                    _ = abort_write_rx.wait_for(|&a| a) => break 'write,
-                    res = async {
-                        writer.write_all(&frame).await?;
-                        writer.flush().await
-                    } => res,
-                };
-                if let Err(e) = wr_res {
-                    write_err = Some(e.into());
-                    break 'write;
-                }
-            }
-
-            if send_done_needed {
-                break 'write;
-            }
-        }
-
-        if send_done_needed {
-            let done_frame = encode_send_done();
-            let wr_res = tokio::select! {
-                biased;
-                _ = abort_write_rx.wait_for(|&a| a) => Ok(()),
-                res = async {
-                    writer.write_all(&done_frame).await?;
-                    writer.flush().await
-                } => res,
-            };
-            if let Err(e) = wr_res {
-                write_err = Some(e.into());
-            }
-        }
-
-        (
-            data_blocks_served,
-            tree_blocks_served,
-            lz4_blocks_served,
-            raw_blocks_served,
-            write_err,
-        )
+    let mut server = Server {
+        writer,
+        files: files
+            .iter()
+            .map(|f| ServedFile {
+                file: f,
+                fd: None,
+                sent_blocks: vec![false; f.num_data_blocks()],
+                sent_blocks_count: 0,
+                sent_tree_blocks: vec![false; f.idsig.num_tree_blocks()],
+            })
+            .collect(),
+        enable_lz4,
+        buffer: initial_rx,
+        rx,
+        rx_closed: false,
+        text_sink,
+        prefetches: VecDeque::new(),
+        pending: Vec::with_capacity(INCFS_MAX_CHUNK_BYTES + 2 * INCFS_BLOCK_SIZE),
+        serving_complete: false,
+        stats: IncrementalServeStats::default(),
     };
-
-    let (
-        (device_text, completed, destroyed, proto_err, read_io_err),
-        (data_blocks_served, tree_blocks_served, lz4_blocks_served, raw_blocks_served, write_err),
-    ) = tokio::join!(read_fut, write_fut);
-
-    let stats = IncrementalServeStats {
-        data_blocks_served,
-        tree_blocks_served,
-        lz4_blocks_served,
-        raw_blocks_served,
-        completed,
-        device_text,
+    let serve_fut = async {
+        let r = server.serve().await;
+        let _ = stop_tx.send(true);
+        r
     };
-
-    if destroyed {
-        return Err(HostError::Other(format!(
-            "device aborted incremental installation (DESTROY){}",
-            if stats.device_text.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stats.device_text.trim())
-            }
-        )));
-    }
-    if let Some(pe) = proto_err {
-        return Err(HostError::Other(pe));
-    }
-    if !stats.completed && stats.device_text.trim().is_empty() {
-        if let Some(err) = write_err {
-            return Err(err);
-        }
-        if let Some(err) = read_io_err {
-            return Err(err.into());
-        }
-    }
-    Ok(stats)
+    let ((), res) = tokio::join!(read_fut, serve_fut);
+    res?;
+    Ok(server.stats)
 }
 
 #[cfg(test)]
@@ -957,5 +938,90 @@ mod tests {
         assert_eq!(u32::from_be_bytes(frame[0..4].try_into().unwrap()), 10);
         assert_eq!(i16::from_be_bytes(frame[4..6].try_into().unwrap()), -1);
         assert_eq!(&frame[6..14], &[0u8; 8]);
+    }
+
+    fn req(kind: u16, file_id: i16, block_idx: i32) -> Vec<u8> {
+        let mut r = INCR_REQUEST_MAGIC.to_be_bytes().to_vec();
+        r.extend_from_slice(&kind.to_be_bytes());
+        r.extend_from_slice(&file_id.to_be_bytes());
+        r.extend_from_slice(&block_idx.to_be_bytes());
+        r
+    }
+
+    /// Wire behaviour of AOSP `IncrementalServer::Serve()` as seen by the device data loader.
+    #[tokio::test]
+    async fn serve_matches_aosp_data_loader_protocol() {
+        let dir = std::env::temp_dir().join(format!("radb_inc_proto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk_path = dir.join("a.apk");
+        let apk: Vec<u8> = (0..(3 * INCFS_BLOCK_SIZE + 100) as u32).map(|i| (i % 7) as u8).collect();
+        std::fs::write(&apk_path, &apk).unwrap();
+        std::fs::write(dir.join("a.apk.idsig"), IdsigV4::build_for_apk(&apk).encode()).unwrap();
+        let file = IncrementalFile::load(&apk_path).await.unwrap();
+
+        let (host, mut dev) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(host);
+            serve_incremental_blocks_split_with_prefix(&mut rd, &mut wr, Vec::new(), &[file], true)
+                .await
+        });
+
+        // 1. The handshake comes first.
+        let mut okay = [0u8; 4];
+        dev.read_exact(&mut okay).await.unwrap();
+        assert_eq!(&okay, b"OKAY");
+
+        // 2. Invalid / unknown requests are ignored; text is passed through; then PREFETCH.
+        let mut out = b"note ".to_vec();
+        out.extend(req(REQ_BLOCK_MISSING, 9, 0));
+        out.extend(req(REQ_BLOCK_MISSING, 0, 99));
+        out.extend(req(REQ_PREFETCH, -1, 0));
+        out.extend(req(7, 0, 0));
+        out.extend(req(REQ_PREFETCH, 0, 0));
+        dev.write_all(&out).await.unwrap();
+
+        // 3. Every data block arrives, then the done marker on its own (no SERVING_COMPLETE yet).
+        let mut data_blocks = HashSet::new();
+        let mut tree_blocks = 0;
+        'chunks: loop {
+            let mut len = [0u8; 4];
+            dev.read_exact(&mut len).await.unwrap();
+            let mut chunk = vec![0u8; u32::from_be_bytes(len) as usize];
+            dev.read_exact(&mut chunk).await.unwrap();
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let fid = i16::from_be_bytes([chunk[pos], chunk[pos + 1]]);
+                let idx = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+                let size = u16::from_be_bytes([chunk[pos + 8], chunk[pos + 9]]) as usize;
+                if fid == -1 {
+                    assert_eq!(&chunk[pos..], &[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    break 'chunks;
+                }
+                if chunk[pos + 2] == BLOCK_TYPE_TREE {
+                    tree_blocks += 1;
+                } else {
+                    data_blocks.insert(idx);
+                }
+                pos += 10 + size;
+            }
+        }
+        assert_eq!(data_blocks.len(), 4);
+        assert_eq!(tree_blocks, 1);
+
+        // 4. SERVING_COMPLETE does not stop the server; it keeps copying device text.
+        dev.write_all(&req(REQ_SERVING_COMPLETE, -1, -1)).await.unwrap();
+        dev.write_all(b"Success\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!server.is_finished(), "server must keep serving after SERVING_COMPLETE");
+
+        // 5. EOF ends it.
+        drop(dev);
+        let stats = server.await.unwrap().unwrap();
+        assert!(stats.completed);
+        assert_eq!(stats.data_blocks_served, 4);
+        assert!(stats.device_text.starts_with("note "), "{:?}", stats.device_text);
+        assert!(stats.device_text.ends_with("Success\n"), "{:?}", stats.device_text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

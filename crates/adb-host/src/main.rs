@@ -107,53 +107,17 @@ enum Commands {
     Disconnect { addr: Option<String> },
 
     /// Forward socket connections (host -> device)
+    #[command(disable_help_flag = true)]
     Forward {
-        /// List all forward socket connections
-        #[arg(long)]
-        list: bool,
-
-        /// Fail if local socket is already forwarded
-        #[arg(long = "no-rebind")]
-        no_rebind: bool,
-
-        /// Remove a specific forward socket connection
-        #[arg(long)]
-        remove: Option<String>,
-
-        /// Remove all forward socket connections
-        #[arg(long = "remove-all")]
-        remove_all: bool,
-
-        /// Local spec (e.g. tcp:8080)
-        local: Option<String>,
-
-        /// Remote spec (e.g. tcp:8080)
-        remote: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// Reverse socket connections (device -> host)
+    #[command(disable_help_flag = true)]
     Reverse {
-        /// List all reverse socket connections from device
-        #[arg(long)]
-        list: bool,
-
-        /// Fail if remote socket is already reversed
-        #[arg(long = "no-rebind")]
-        no_rebind: bool,
-
-        /// Remove a specific reverse socket connection
-        #[arg(long)]
-        remove: Option<String>,
-
-        /// Remove all reverse socket connections
-        #[arg(long = "remove-all")]
-        remove_all: bool,
-
-        /// Remote spec on device (e.g. tcp:8080)
-        remote: Option<String>,
-
-        /// Local spec on host (e.g. tcp:8080)
-        local: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// shell [-e ESCAPE] [-n] [-Tt] [-x] [COMMAND...]: run remote shell command
@@ -807,6 +771,39 @@ async fn main() {
     std::process::exit(code);
 }
 
+/// AOSP `adb_commandline` argument-count handling for commands whose clap definition would
+/// otherwise reject or word the error differently: the exact AOSP usage errors (exit 1), and
+/// extra arguments silently ignored where AOSP ignores them.
+fn aosp_arity(rest: &mut Vec<String>) {
+    let argc = rest.len();
+    let arg = |i: usize| rest.get(i).map(String::as_str);
+    match rest[0].as_str() {
+        "devices" if !(argc < 2 || (argc == 2 && arg(1) == Some("-l"))) => {
+            usage_error("adb devices [-l]")
+        }
+        "connect" if argc != 2 => usage_error("usage: adb connect HOST[:PORT]"),
+        "disconnect" if argc > 2 => usage_error("usage: adb disconnect [HOST[:PORT]]"),
+        "pair" if !(2..=3).contains(&argc) => {
+            usage_error("usage: adb pair HOST[:PORT] [PAIRING CODE]")
+        }
+        "ls" if argc != 2 => usage_error("ls requires an argument"),
+        "keygen" if argc != 2 => usage_error("keygen requires an argument"),
+        "pubkey" if argc != 2 => usage_error("pubkey requires an argument"),
+        "mdns" if argc < 2 => usage_error("mdns requires an argument"),
+        "track-devices"
+            if argc >= 2 && !matches!(arg(1), Some("-l" | "--proto-text" | "--proto-binary")) =>
+        {
+            usage_error("usage: adb track-devices [-l][--proto-text][--proto-binary]")
+        }
+        // AOSP ignores anything after these commands.
+        "start-server" | "kill-server" | "jdwp" | "track-jdwp" | "get-state" | "get-serialno"
+        | "get-devpath" | "features" | "host-features" | "root" | "unroot"
+        | "transport-id" | "server-status" | "attach" | "detach" => rest.truncate(1),
+        "track-devices" | "devices" => rest.truncate(2),
+        _ => {}
+    }
+}
+
 /// Everything after the global options (AOSP `adb_commandline` after the prologue).
 async fn dispatch(g: &Globals, client: &HostClient, target: &TransportTarget, mut rest: Vec<String>) -> i32 {
     // `wait-for-*` prefix, optionally followed by another command (`adb wait-for-device shell`).
@@ -846,6 +843,7 @@ async fn dispatch(g: &Globals, client: &HostClient, target: &TransportTarget, mu
         c if c.starts_with('-') => usage_error(&format!("unknown command {c}")),
         _ => {}
     }
+    aosp_arity(&mut rest);
     let cli = match Cli::try_parse_from(std::iter::once("radb".to_string()).chain(rest)) {
         Ok(c) => c,
         Err(e) => {
@@ -950,7 +948,8 @@ fn getopt(
         let mut j = 0;
         while j < chars.len() {
             let c = chars[j];
-            let Some(pos) = spec.find(c) else {
+            // ':' (argument marker) and '+' (mode prefix) are never option letters.
+            let Some(pos) = spec.find(c).filter(|_| c != ':' && c != '+') else {
                 return Err(format!("{prog}: invalid option -- '{c}'"));
             };
             if spec[pos + c.len_utf8()..].starts_with(':') {
@@ -1072,6 +1071,120 @@ async fn query_command(client: &HostClient, request: &str) -> i32 {
             1
         }
     }
+}
+
+/// AOSP `forward_targets_are_valid` (`adb_utils.cpp`).
+fn forward_targets_are_valid(source: &str, dest: &str) -> Result<(), String> {
+    let port = |s: &str| s.trim_start().parse::<i64>().ok().filter(|p| i32::try_from(*p).is_ok());
+    if let Some(p) = source.strip_prefix("tcp:")
+        && !port(p).is_some_and(|v| v >= 0)
+    {
+        return Err(format!("Invalid source port: '{p}'"));
+    }
+    if let Some(p) = dest.strip_prefix("tcp:")
+        && !port(p).is_some_and(|v| v > 0)
+    {
+        return Err(format!("Invalid destination port: '{p}'"));
+    }
+    Ok(())
+}
+
+/// AOSP `adb forward ...` / `adb reverse ...` argument handling (`commandline.cpp`).
+async fn forward_or_reverse(
+    client: &HostClient,
+    target: &TransportTarget,
+    reverse: bool,
+    args: &[String],
+) -> adb_host::Result<i32> {
+    let name = if reverse { "reverse" } else { "forward" };
+    let Some(first) = args.first() else {
+        usage_error(&format!("{name} requires an argument"));
+    };
+    let argc = args.len();
+    let featured = async |dest: &str| -> Result<(), String> {
+        if dest.starts_with("dev-raw:")
+            && !features_or_die(client, target).await.iter().any(|f| f == "dev-raw")
+        {
+            return Err("dev-raw is not supported by the device".into());
+        }
+        Ok(())
+    };
+    let cmd = match first.as_str() {
+        "--list" => {
+            if argc != 1 {
+                usage_error("--list doesn't take any arguments");
+            }
+            // AOSP `adb_query_command`: printf("%s\n", result).
+            let out = if reverse {
+                client.reverse_list(target).await?
+            } else {
+                // AOSP `list-forward` is a host request for ALL devices (no transport filter).
+                client.host_query("host:list-forward").await?
+            };
+            println!("{out}");
+            return Ok(0);
+        }
+        "--remove-all" => {
+            if argc != 1 {
+                usage_error("--remove-all doesn't take any arguments");
+            }
+            if reverse {
+                client.reverse_command(target, "reverse:killforward-all", false).await?;
+            } else {
+                // Transport switch first: several devices without a selector fail like AOSP.
+                client.forward_remove_all(target).await?;
+            }
+            return Ok(0);
+        }
+        "--remove" => {
+            if argc != 2 {
+                usage_error("--remove requires an argument");
+            }
+            format!("killforward:{}", args[1])
+        }
+        "--no-rebind" => {
+            if argc != 3 {
+                usage_error("--no-rebind takes two arguments");
+            }
+            if let Err(e) = async {
+                forward_targets_are_valid(&args[1], &args[2])?;
+                featured(&args[2]).await
+            }
+            .await
+            {
+                usage_error(&format!("error: {e}"));
+            }
+            format!("forward:norebind:{};{}", args[1], args[2])
+        }
+        _ => {
+            if argc != 2 {
+                usage_error("forward takes two arguments");
+            }
+            if let Err(e) = async {
+                forward_targets_are_valid(&args[0], &args[1])?;
+                featured(&args[1]).await
+            }
+            .await
+            {
+                usage_error(&format!("error: {e}"));
+            }
+            format!("forward:{};{}", args[0], args[1])
+        }
+    };
+    let bound = if reverse {
+        let source = cmd.strip_prefix("forward:").map(|r| r.strip_prefix("norebind:").unwrap_or(r));
+        let expect_port = source.is_some_and(|r| r.starts_with("tcp:0;"));
+        client.reverse_command(target, &format!("reverse:{cmd}"), expect_port).await?
+    } else {
+        let source = cmd.strip_prefix("forward:").map(|r| r.strip_prefix("norebind:").unwrap_or(r));
+        // AOSP prints the resolved local port for every `tcp:` forward.
+        let expect_port = source.is_some_and(|r| r.starts_with("tcp:"));
+        client.forward_command(&format!("{}{cmd}", host_prefix(target)), expect_port).await?
+    };
+    if let Some(port) = bound.filter(|p| !p.is_empty()) {
+        println!("{port}");
+    }
+    Ok(0)
 }
 
 /// AOSP `adb_get_feature_set_or_die`.
@@ -1549,80 +1662,8 @@ async fn run(
             let req = format!("host:disconnect:{}", addr.unwrap_or_default());
             Ok(query_command(&client, &req).await)
         }
-        Commands::Forward {
-            list,
-            no_rebind,
-            remove,
-            remove_all,
-            local,
-            remote,
-        } => {
-            let prefix = host_prefix(&target);
-            if list {
-                // AOSP `list-forward` is a host request for ALL devices (no transport filter).
-                let out = client.host_query("host:list-forward").await?;
-                print!("{out}");
-            } else if remove_all {
-                // Transport switch first: several devices without a selector fail like AOSP.
-                client.forward_remove_all(&target).await?;
-            } else if let Some(loc) = remove {
-                client
-                    .forward_command(&format!("{prefix}killforward:{loc}"), false)
-                    .await?;
-            } else if let (Some(loc), Some(rem)) = (local, remote) {
-                let rebind_prefix = if no_rebind { "norebind:" } else { "" };
-                let req = format!("{prefix}forward:{rebind_prefix}{loc};{rem}");
-                // AOSP prints the resolved local port for every `tcp:` forward.
-                let expect_port = loc.starts_with("tcp:");
-                if let Some(bound_port) = client.forward_command(&req, expect_port).await? {
-                    println!("{bound_port}");
-                }
-            } else {
-                return Err(adb_host::HostError::Forward(
-                    "usage: radb forward [--list | --remove <local> | --remove-all | [--no-rebind] <local> <remote>]".into(),
-                ));
-            }
-            Ok(0)
-        }
-        Commands::Reverse {
-            list,
-            no_rebind,
-            remove,
-            remove_all,
-            remote,
-            local,
-        } => {
-            if list {
-                if let Some(out) = client
-                    .reverse_command(&target, "reverse:list-forward", true)
-                    .await?
-                {
-                    print!("{out}");
-                }
-            } else if remove_all {
-                client
-                    .reverse_command(&target, "reverse:killforward-all", false)
-                    .await?;
-            } else if let Some(rem) = remove {
-                client
-                    .reverse_command(&target, &format!("reverse:killforward:{rem}"), false)
-                    .await?;
-            } else if let (Some(rem), Some(loc)) = (remote, local) {
-                let rebind_prefix = if no_rebind { "norebind:" } else { "" };
-                let req = format!("reverse:forward:{rebind_prefix}{rem};{loc}");
-                let expect_port = rem == "tcp:0";
-                if let Some(bound_port) =
-                    client.reverse_command(&target, &req, expect_port).await?
-                {
-                    println!("{bound_port}");
-                }
-            } else {
-                return Err(adb_host::HostError::Forward(
-                    "usage: radb reverse [--list | --remove <remote> | --remove-all | [--no-rebind] <remote> <local>]".into(),
-                ));
-            }
-            Ok(0)
-        }
+        Commands::Forward { args } => forward_or_reverse(&client, &target, false, &args).await,
+        Commands::Reverse { args } => forward_or_reverse(&client, &target, true, &args).await,
         Commands::Shell { args } => adb_shell(&client, &target, &args, false).await,
         Commands::ExecIn { args } | Commands::ExecOut { args } if args.is_empty() => {
             let name = std::env::args()
@@ -2015,9 +2056,9 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             sync.enable_reporting(a.quiet);
-            sync.push_paths(&sources, &dst, &opts).await?;
+            let st = sync.push_paths(&sources, &dst, &opts).await?;
             sync.finish().await?;
-            Ok(0)
+            Ok(if st.failed { 1 } else { 0 })
         }
         Commands::Pull { args } => {
             let a = parse_push_pull_args(&args, Some(SyncCompression::None), false, false)
@@ -2036,9 +2077,9 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             sync.enable_reporting(a.quiet);
-            sync.pull_paths(&a.srcs, &local_dst, &opts).await?;
+            let st = sync.pull_paths(&a.srcs, &local_dst, &opts).await?;
             sync.finish().await?;
-            Ok(0)
+            Ok(if st.failed { 1 } else { 0 })
         }
         Commands::Sync { args } => {
             let usage = "usage: adb sync [-l] [-n] [-z ALGORITHM] [-Z] [-q] [PARTITION]";
@@ -2090,8 +2131,12 @@ async fn run(
                     // AOSP `do_sync_sync`: one sync connection (and summary) per partition.
                     let mut sync = SyncClient::connect(&client, &target).await?;
                     sync.enable_reporting(quiet);
-                    sync.push_dir_contents(&src_dir, &format!("/{partition}"), &opts).await?;
+                    let st =
+                        sync.push_dir_contents(&src_dir, &format!("/{partition}"), &opts).await?;
                     sync.finish().await?;
+                    if st.failed {
+                        return Ok(1);
+                    }
                 }
             }
             if !found {
@@ -2142,30 +2187,33 @@ async fn run(
             };
             let mut sync = SyncClient::connect(&client, &target).await?;
             // (mode, size, mtime, name, uid, gid)
-            let entries: Vec<(u32, u64, u64, String, u32, u32)> = if v1 || !sync.supports_ls_v2 {
+            let entries: Vec<(u32, u64, u64, Vec<u8>, u32, u32)> = if v1 || !sync.supports_ls_v2 {
                 sync.list_v1(&remote)
                     .await?
                     .into_iter()
-                    .map(|e| (e.mode, e.size as u64, e.mtime as u64, e.name, 0, 0))
+                    .map(|e| (e.mode, e.size as u64, e.mtime as u64, e.raw_name, 0, 0))
                     .collect()
             } else {
                 sync.list_v2(&remote)
                     .await?
                     .into_iter()
-                    .map(|e| (e.mode, e.size, e.mtime as u64, e.name, e.uid, e.gid))
+                    .map(|e| (e.mode, e.size, e.mtime as u64, e.raw_name, e.uid, e.gid))
                     .collect()
             };
             sync.finish().await?;
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
             for (mode, size, mtime, name, uid, gid) in entries {
-                if long {
-                    println!(
-                        "{} {uid:>8} {gid:>8} {size:>10} {mtime:>10} {name}",
-                        format_mode(mode)
-                    );
+                // Names are printed as the raw bytes the device sent (like AOSP's `%s`).
+                let prefix = if long {
+                    format!("{} {uid:>8} {gid:>8} {size:>10} {mtime:>10} ", format_mode(mode))
                 } else {
                     // AOSP `do_sync_ls`: `%08x %08x %08x %s` (mode, size, mtime) for LIST and LIS2.
-                    println!("{}", ls_line(mode, size, mtime, &name));
-                }
+                    ls_line(mode, size, mtime, "")
+                };
+                let _ = out.write_all(prefix.as_bytes());
+                let _ = out.write_all(&name);
+                let _ = out.write_all(b"\n");
             }
             Ok(0)
         }
@@ -2302,15 +2350,28 @@ fn setup_daemon_logging() {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let path = adb_host::server::server_log_path();
+    // Hardening beyond AOSP: never follow a symlink planted at the (predictable, /tmp-based)
+    // log path, and refuse a file that belongs to someone else.
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
     else {
         eprintln!("cannot open {path}");
         return;
     };
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ours = file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.uid() == unsafe { libc::geteuid() });
+        if !ours {
+            eprintln!("cannot open {path}: not a regular file owned by the current user");
+            return;
+        }
+    }
     unsafe {
         libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO);
         libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
@@ -2480,6 +2541,14 @@ mod tests {
         assert_eq!(
             getopt("adb shell", &v(&["-y"]), "e:ntTx", false).unwrap_err(),
             "adb shell: invalid option -- 'y'"
+        );
+        assert_eq!(
+            getopt("adb shell", &v(&["-:"]), "e:ntTx", false).unwrap_err(),
+            "adb shell: invalid option -- ':'"
+        );
+        assert_eq!(
+            getopt("adb sync", &v(&["-:"]), "lnz:Zq", true).unwrap_err(),
+            "adb sync: invalid option -- ':'"
         );
     }
 
