@@ -18,7 +18,9 @@ cd /
 MODE=$(sed -n 's/.*mode=\([a-z]*\).*/\1/p' /proc/cmdline)
 if [ "$MODE" = sideload ]; then
   mkdir -p /sideload
-  NO_COLOR=1 RUST_LOG=info minadbd --sideload --usb-ffs /dev/usb-ffs/adb > /tmp/adbd.log 2>&1 &
+  # minadbd needs recovery's --socket_fd; recovery_stub plays recovery (COMD/STAT IPC).
+  NO_COLOR=1 RUST_LOG=info recovery_stub /tmp/pkg.zip /sideload -- \
+    minadbd --sideload --usb-ffs /dev/usb-ffs/adb > /tmp/adbd.log 2>&1 &
 else
   NO_COLOR=1 RUST_LOG=info adbd --usb-ffs /dev/usb-ffs/adb -p 5599 > /tmp/adbd.log 2>&1 &
 fi
@@ -83,7 +85,7 @@ if [ "$MODE" = sideload ]; then
   for i in $(seq 1 60); do [ -e /sideload/package.zip ] && break; sleep 1; done
   ls -l /sideload
   cmp /tmp/pkg.zip /sideload/package.zip && echo "FUSE PACKAGE OK" || echo "FUSE PACKAGE FAIL"
-  stat /sideload/exit >/dev/null 2>&1
+  touch /tmp/recovery-go   # let the recovery stub verify the package and end FUSE
   for i in $(seq 1 30); do grep -q "sideload rc=" /tmp/sideload.out && break; sleep 1; done
   tr '\r' '\n' < /tmp/sideload.out | grep -v '^$' | tail -3
   echo "minadbd alive: $(ps | grep -c '[m]inadbd')"

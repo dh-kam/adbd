@@ -17,6 +17,7 @@ CLIENTS=("${@:-adb radb}"); read -r -a CLIENTS <<<"${CLIENTS[*]}"
 W=$(mktemp -d "${TMPDIR:-/tmp}/radb-usb-e2e.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 cargo build --release --target aarch64-unknown-linux-musl -p adbd -p adb-host >/dev/null
+cargo build --release --target aarch64-unknown-linux-musl -p adbd --example recovery_stub >/dev/null
 
 (cd "$W" && apt-get download "linux-image-unsigned-$KVER-generic" "linux-modules-$KVER-generic" \
    "linux-modules-extra-$KVER-generic" \
@@ -35,7 +36,7 @@ R="$W/rootfs"
 mkdir -p "$R"/{bin,usr/bin,proc,sys,dev,tmp,root,mods,sideload}
 cp /usr/bin/busybox "$R/bin/"
 for a in sh mount umount mkdir ln echo cat sleep insmod head cmp ls ps grep wc poweroff sync rm \
-         seq stat kill dmesg tr date sed ip timeout cp; do ln -sf busybox "$R/bin/$a"; done
+         seq stat kill dmesg tr date sed ip timeout cp touch; do ln -sf busybox "$R/bin/$a"; done
 M="$W/x/lib/modules/$KVER-generic/kernel/drivers/usb/gadget"
 for m in udc/udc-core libcomposite function/usb_f_fs; do
   zstd -qdc "$M/$m.ko.zst" > "$R/mods/$(basename "$m").ko"
@@ -46,6 +47,8 @@ for m in vsock vmw_vsock_virtio_transport_common vsock_loopback; do
 done
 cp "$W/dummy/dummy_hcd.ko" "$R/mods/"
 for b in adbd minadbd radb; do cp "target/aarch64-unknown-linux-musl/release/$b" "$R/bin/"; done
+# Stand-in for AOSP recovery (owns the minadbd --socket_fd IPC channel).
+cp target/aarch64-unknown-linux-musl/release/examples/recovery_stub "$R/bin/"
 # Official adb (glibc) with its shared libraries, if installed.
 ADB=$(readlink -f "$(command -v adb || true)" || true)
 if [ -n "$ADB" ] && [ -x "$ADB" ]; then
