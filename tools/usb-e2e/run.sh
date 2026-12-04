@@ -8,12 +8,26 @@
 # (mode=net, radb) vsock transport, emulator port scan/retry and mDNS pairing + auto-connect.
 #
 # Requires (aarch64 host): qemu-system-aarch64 (qemu-system-arm), busybox-static, gcc, make, zstd,
-# cpio, apt-get download access. Usage: tools/usb-e2e/run.sh [adb|radb ...]   (default: adb radb)
+# cpio, apt-get download access.
+# Usage: tools/usb-e2e/run.sh [--logfile FILE] [adb|radb ...]   (default: adb radb)
+#   --logfile FILE  also save every VM run's full console log (passing runs too) to FILE,
+#                   one "======== <client> <mode>: PASS|FAIL" section per run.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 KVER=${KVER:-6.8.0-151}
 KREL=${KVER%-*}; KREL=${KREL%.0}
-CLIENTS=("${@:-adb radb}"); read -r -a CLIENTS <<<"${CLIENTS[*]}"
+LOGFILE=
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --logfile) [ $# -ge 2 ] || { echo "--logfile needs a path" >&2; exit 2; }; LOGFILE=$2; shift 2 ;;
+    --logfile=*) LOGFILE=${1#--logfile=}; shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+[ -z "$LOGFILE" ] || { [ "${LOGFILE#/}" != "$LOGFILE" ] || LOGFILE="$PWD/$LOGFILE"; }
+cd "$(dirname "$0")/../.."
+if [ -n "$LOGFILE" ]; then mkdir -p "$(dirname "$LOGFILE")"; : > "$LOGFILE"; fi
+CLIENTS=("${ARGS[@]:-adb radb}"); read -r -a CLIENTS <<<"${CLIENTS[*]}"
 W=$(mktemp -d "${TMPDIR:-/tmp}/radb-usb-e2e.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 cargo build --release --target aarch64-unknown-linux-musl -p adbd -p adb-host >/dev/null
@@ -81,7 +95,9 @@ for c in "${CLIENTS[@]}"; do
       fails=$((fails + $(grep -cE "^NET FAIL " <<<"$out" || true)))
       want=8
     fi
-    if [ "$fails" -eq 0 ] && [ "$ok" -ge "$want" ]; then
+    if [ "$fails" -eq 0 ] && [ "$ok" -ge "$want" ]; then result=PASS; else result=FAIL; fi
+    [ -z "$LOGFILE" ] || { echo "======== $c $mode: $result"; printf '%s\n' "$out"; } >> "$LOGFILE"
+    if [ "$result" = PASS ]; then
       echo "PASS  $c $mode"
     else
       echo "FAIL  $c $mode"; rc=1
