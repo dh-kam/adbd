@@ -197,11 +197,6 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
             None
         }
     };
-    let bool_prop = |name: &str, default: bool| -> bool {
-        prop(name)
-            .and_then(|v| adbd::android_os::parse_bool_property(&v))
-            .unwrap_or(default)
-    };
 
     // AOSP adbd runs with umask 0 (init hands services 077): pushed files / shells match stock.
     if android_init {
@@ -217,7 +212,8 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
     }
 
     // --- privileges (Bionic setuid/setgid/setcon are per-thread: do it BEFORE any thread exists)
-    let ro_debuggable = bool_prop("ro.debuggable", false);
+    // liblog `__android_log_is_debuggable()`: exactly "1" (not `GetBoolProperty` spellings).
+    let ro_debuggable = adbd::android_os::is_debuggable_value(prop("ro.debuggable").as_deref());
     // On a device the build decides (also for a manually started daemon); off-device: allowed.
     let debuggable =
         cli.debuggable.unwrap_or(if android_init || on_android { ro_debuggable } else { true });

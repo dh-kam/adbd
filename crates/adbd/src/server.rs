@@ -329,8 +329,9 @@ impl AdbDaemon {
 
     /// AOSP `register_adb_tcp_service(port)`: advertise `_adb._tcp`. With the Android 17 TLS
     /// lifecycle (framework IPC present on API >= 37) the registration goes to the framework
-    /// (`RS`) every time it connects (`on_framework_connected`); otherwise adbd's own mDNS
-    /// responder advertises it (the mdnsd path of older releases).
+    /// (`RS`) every time it connects (`on_framework_connected`); otherwise it is registered with
+    /// the platform mdnsd (Android 11-16 path), falling back to adbd's own mDNS responder where
+    /// mdnsd is unavailable (see [`crate::mdns::LocalServiceRegistration`]).
     pub fn spawn_adb_tcp_mdns(&self, port: u16) {
         let auth = self.auth_server.clone();
         let model = self.config.product_model.clone();
@@ -358,19 +359,20 @@ impl AdbDaemon {
                     }
                 }
                 None => {
-                    let adv = tokio::task::spawn_blocking(move || {
-                        let mut adv = crate::mdns::MdnsAdvertiser::new()?;
-                        let txt = crate::mdns::adb_txt_record(&model);
-                        let props: Vec<(&str, &str)> =
-                            txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                        adv.advertise(crate::mdns::MDNS_ADB_LEGACY, &instance, port, &props)?;
-                        Ok::<_, String>(adv)
+                    let reg = tokio::task::spawn_blocking(move || {
+                        crate::mdns::register_local_service(
+                            crate::mdns::ADB_SERVICE_TCP,
+                            &instance,
+                            port,
+                            &model,
+                        )
                     })
                     .await;
-                    match adv {
-                        Ok(Ok(adv)) => {
+                    match reg {
+                        Ok(Ok(reg)) => {
+                            info!(backend = reg.backend(), port, "registered _adb._tcp");
                             // Keep the registration for the daemon's lifetime.
-                            let _keep = adv;
+                            let _keep = reg;
                             std::future::pending::<()>().await;
                         }
                         Ok(Err(e)) => warn!("Could not register mDNS service _adb._tcp: {e}"),
@@ -2566,7 +2568,7 @@ struct WifiServer {
     /// The request came over `adbd_auth` (`W1`): port/mDNS go through the framework.
     via_framework: bool,
     instance: String,
-    mdns: Option<crate::mdns::MdnsAdvertiser>,
+    mdns: Option<crate::mdns::LocalServiceRegistration>,
 }
 
 #[derive(Default)]
@@ -2658,22 +2660,22 @@ impl WifiDebugging {
         } else {
             let model = daemon.config.product_model.clone();
             let inst_clone = instance.clone();
+            // AOSP fallback path of `register_adb_tls_service`: register with mdnsd.
             match tokio::task::spawn_blocking(move || {
-                let mut adv = crate::mdns::MdnsAdvertiser::new()?;
-                let txt = crate::mdns::adb_txt_record(&model);
-                let props: Vec<(&str, &str)> =
-                    txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                if let Err(e) =
-                    adv.advertise(crate::mdns::MDNS_ADB_TLS_CONNECT, &inst_clone, port, &props)
-                {
-                    warn!("TLS mDNS advertise failed: {e}");
-                }
-                Ok::<_, String>(adv)
+                crate::mdns::register_local_service(
+                    crate::mdns::ADB_SERVICE_TLS,
+                    &inst_clone,
+                    port,
+                    &model,
+                )
             })
             .await
             {
-                Ok(Ok(adv)) => mdns = Some(adv),
-                Ok(Err(e)) => warn!("mDNS advertising unavailable: {e}"),
+                Ok(Ok(reg)) => {
+                    info!(backend = reg.backend(), port, "registered _adb-tls-connect._tcp");
+                    mdns = Some(reg);
+                }
+                Ok(Err(e)) => warn!("Could not register mDNS service _adb-tls-connect._tcp: {e}"),
                 Err(e) => warn!("mDNS advertising task failed: {e}"),
             }
         }
