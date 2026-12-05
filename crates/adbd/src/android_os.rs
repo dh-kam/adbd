@@ -231,13 +231,23 @@ pub async fn get_android_property(name: &str) -> Option<String> {
 pub fn should_drop_privileges_sync() -> bool {
     let ro_secure = get_bool_property_sync("ro.secure", true);
     let ro_debuggable = get_bool_property_sync("ro.debuggable", false);
-    let root_prop =
-        get_android_property_sync("service.adb.root").and_then(|v| parse_bool_property(&v));
+    drop_privileges_policy(
+        ro_secure,
+        ro_debuggable,
+        get_android_property_sync("service.adb.root").as_deref(),
+    )
+}
+
+/// Upstream reads `service.adb.root` with plain `GetProperty` and compares against exactly `"1"`
+/// (`adb root`) and `"0"` (`adb unroot`); `ParseBool` spellings like `true`/`yes` are ignored.
+fn drop_privileges_policy(ro_secure: bool, ro_debuggable: bool, root_prop: Option<&str>) -> bool {
+    let adb_root = root_prop == Some("1");
+    let adb_unroot = root_prop == Some("0");
     let mut drop = ro_secure;
-    if ro_debuggable && root_prop == Some(true) {
+    if ro_debuggable && adb_root {
         drop = false;
     }
-    if root_prop == Some(false) {
+    if adb_unroot {
         drop = true;
     }
     drop
@@ -245,11 +255,28 @@ pub fn should_drop_privileges_sync() -> bool {
 
 /// AOSP `adbd_main` auth policy: authentication is required, except that on debuggable builds or
 /// unlocked devices (`ro.boot.verifiedbootstate=orange`) `ro.adb.secure` (default false) decides.
-pub fn android_auth_required_sync() -> bool {
-    let unlocked =
-        get_android_property_sync("ro.boot.verifiedbootstate").as_deref() == Some("orange");
-    if get_bool_property_sync("ro.debuggable", false) || unlocked {
-        get_bool_property_sync("ro.adb.secure", false)
+/// The recovery adbd (`__ANDROID_RECOVERY__`, b/188703874) skips authentication entirely in that
+/// branch so fastbootd/rescue never needs manual intervention; a locked user build in recovery
+/// still requires it. Our single binary learns it is the recovery adbd from recovery init's
+/// `--device_banner=recovery`.
+pub fn android_auth_required_sync(in_recovery: bool) -> bool {
+    auth_required_policy(
+        in_recovery,
+        get_bool_property_sync("ro.debuggable", false),
+        get_android_property_sync("ro.boot.verifiedbootstate").as_deref(),
+        || get_bool_property_sync("ro.adb.secure", false),
+    )
+}
+
+fn auth_required_policy(
+    in_recovery: bool,
+    debuggable: bool,
+    verifiedbootstate: Option<&str>,
+    ro_adb_secure: impl FnOnce() -> bool,
+) -> bool {
+    let unlocked = verifiedbootstate == Some("orange");
+    if debuggable || unlocked {
+        if in_recovery { false } else { ro_adb_secure() }
     } else {
         true
     }
@@ -402,6 +429,29 @@ pub fn drop_privileges_to_shell(debuggable: bool) -> io::Result<()> {
         }
     }
     info!(uid = AID_SHELL, gid = AID_SHELL, debuggable, "dropped adbd privileges to AID_SHELL");
+    Ok(())
+}
+
+/// AOSP `drop_privileges()` root path: the minijail is configured with the same supplementary
+/// groups as the shell path (`minijail_set_supplementary_gids(ADBD_SHELL_GROUPS)`) and entered
+/// even when adbd keeps root, so root adbd (and its `adb shell` children) carry exactly those
+/// groups instead of whatever init handed it. MUST be called while single-threaded.
+///
+/// Safe no-op if not running as root.
+pub fn set_root_supplementary_groups() -> io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        debug!("adbd not running as root; leaving supplementary groups unchanged");
+        return Ok(());
+    }
+    let gids: Vec<libc::gid_t> = ADBD_SHELL_GROUPS
+        .iter()
+        .map(|&g| g as libc::gid_t)
+        .collect();
+    // SAFETY: valid pointer/length pair.
+    if unsafe { libc::setgroups(gids.len() as _, gids.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -632,6 +682,44 @@ mod root_seclabel_tests {
             libc::close(fd0);
             libc::close(fd1);
         }
+    }
+
+    #[test]
+    fn recovery_bypasses_auth_only_when_debuggable_or_unlocked() {
+        // Recovery adbd on a debuggable or unlocked device: never authenticate (b/188703874),
+        // regardless of ro.adb.secure.
+        assert!(!auth_required_policy(true, true, None, || true));
+        assert!(!auth_required_policy(true, false, Some("orange"), || true));
+        // Locked user build: recovery still authenticates.
+        assert!(auth_required_policy(true, false, Some("green"), || false));
+        assert!(auth_required_policy(true, false, None, || false));
+        // Normal adbd: ro.adb.secure decides on debuggable/unlocked devices.
+        assert!(auth_required_policy(false, true, None, || true));
+        assert!(!auth_required_policy(false, true, None, || false));
+        assert!(!auth_required_policy(false, false, Some("orange"), || false));
+        assert!(auth_required_policy(false, false, Some("green"), || false));
+    }
+
+    #[test]
+    fn service_adb_root_accepts_exactly_1_and_0() {
+        assert!(!drop_privileges_policy(true, true, Some("1")));
+        assert!(drop_privileges_policy(true, true, Some("true")));
+        assert!(drop_privileges_policy(true, true, Some("yes")));
+        assert!(drop_privileges_policy(true, false, Some("1")));
+        assert!(drop_privileges_policy(false, true, Some("0")));
+        assert!(!drop_privileges_policy(false, true, Some("false")));
+        assert!(!drop_privileges_policy(false, false, None));
+        assert!(drop_privileges_policy(true, true, None));
+    }
+
+    #[test]
+    fn root_supplementary_groups_is_noop_when_not_root() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // would really change the test process's groups
+        }
+        let before = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        set_root_supplementary_groups().unwrap();
+        assert_eq!(unsafe { libc::getgroups(0, std::ptr::null_mut()) }, before);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod http_proxy;
 pub mod jdwp;
 pub mod logcat;
 pub mod logd;
+pub mod logging;
 pub mod mdns;
 pub mod pairing;
 pub mod property;

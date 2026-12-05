@@ -549,6 +549,94 @@ impl AdbDaemon {
                 info!(addr = ?listener.local_addr().ok(), "adbd listening on {spec}");
                 self.accept_loop(listener, self.tls_acceptor.clone(), None).await;
             }
+            ListenSpec::Local { name, namespace } => {
+                let listener = loop {
+                    match bind_local_listen_spec(&name, namespace) {
+                        Ok(l) => break l,
+                        Err(e) if unrecoverable(&e) => {
+                            warn!("unrecoverable error listening on '{spec}': {e}");
+                            return;
+                        }
+                        Err(e) => {
+                            debug!("server: cannot bind socket yet: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                };
+                info!("adbd listening on {spec}");
+                self.unix_accept_loop(listener).await;
+            }
+            ListenSpec::AcceptFd(fd) => {
+                let owned = match claim_accept_fd(fd) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        warn!("adbd cannot listen on '{spec}': {e}");
+                        return;
+                    }
+                };
+                info!("adbd listening on {spec}");
+                match socket_family(&owned) {
+                    Ok(libc::AF_INET | libc::AF_INET6) => {
+                        let std_listener = std::net::TcpListener::from(owned);
+                        let listener = std_listener
+                            .set_nonblocking(true)
+                            .and_then(|()| TcpListener::from_std(std_listener));
+                        match listener {
+                            Ok(l) => self.accept_loop(l, self.tls_acceptor.clone(), None).await,
+                            Err(e) => warn!("adbd cannot listen on '{spec}': {e}"),
+                        }
+                    }
+                    Ok(libc::AF_UNIX) => {
+                        let std_listener = std::os::unix::net::UnixListener::from(owned);
+                        let listener = std_listener
+                            .set_nonblocking(true)
+                            .and_then(|()| tokio::net::UnixListener::from_std(std_listener));
+                        match listener {
+                            Ok(l) => self.unix_accept_loop(l).await,
+                            Err(e) => warn!("adbd cannot listen on '{spec}': {e}"),
+                        }
+                    }
+                    Ok(adb_transport::vsock::AF_VSOCK) => {
+                        // Upstream only applies the local-CID restriction to `vsock:` specs.
+                        match adb_transport::vsock::VsockListener::from_listening_fd(owned) {
+                            Ok(l) => {
+                                let _ = self.vsock_accept_loop(l, true).await;
+                            }
+                            Err(e) => warn!("adbd cannot listen on '{spec}': {e}"),
+                        }
+                    }
+                    Ok(family) => warn!("adbd cannot listen on '{spec}': address family {family}"),
+                    Err(e) => warn!("adbd cannot listen on '{spec}': {e}"),
+                }
+            }
+        }
+    }
+
+    async fn unix_accept_loop(&self, listener: tokio::net::UnixListener) {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    use std::os::fd::AsRawFd;
+                    let serial = format!("host-{}", stream.as_raw_fd());
+                    let c = Arc::new(self.config.clone());
+                    let reg = self.jdwp_registry.clone();
+                    let areg = self.app_registry.clone();
+                    let keys = self.authorized_keys.clone();
+                    let srv = self.auth_server.clone();
+                    tokio::spawn(async move {
+                        let (r, w) = adb_transport::unix::from_unix_stream(stream);
+                        if let Err(e) =
+                            run_daemon_transport(serial, r, w, c, reg, areg, keys, None, srv).await
+                        {
+                            debug!("daemon local-socket connection ended: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("adbd local-socket accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
     }
 
@@ -741,10 +829,18 @@ impl AdbDaemon {
     }
 }
 
-/// Persistent USB FunctionFS lifecycle (AOSP `usb_ffs_open_thread` + `UsbFfsConnection`):
-/// mount wait -> descriptors (+ `sys.usb.ffs.ready=1`) -> ep0 event loop. Between ENABLE and
-/// DISABLE/UNBIND a single [`usb_link`] owns the bulk endpoints for the whole time; ADB sessions
-/// are multiplexed on top of it, so a session that ends (auth failure, revocation, host restart)
+/// USB FunctionFS lifecycle, mirroring AOSP `usb_ffs_open_thread` + `UsbFfsConnection`:
+///
+/// 1. `open_functionfs`: open `ep0`, write descriptors + strings (`sys.usb.ffs.ready=1`), open
+///    `ep1`/`ep2`; any failure closes everything and retries after 1s.
+/// 2. While `sys.usb.adb.disabled` is true, pause (descriptors stay written).
+/// 3. Monitor `ep0`: wait at most 1s for `FUNCTIONFS_BIND` (else "timed out while waiting for
+///    FUNCTIONFS_BIND, trying again"), start the bulk worker on `ENABLE`, and on `DISABLE`,
+///    `UNBIND`, an out-of-order event, EOF or error tear the connection down.
+/// 4. Close `ep0`/`ep1`/`ep2` and start over at 1 right away.
+///
+/// Between ENABLE and the teardown a single [`usb_link`] owns the bulk endpoints; ADB sessions are
+/// multiplexed on top of it, so a session that ends (auth failure, revocation, host restart)
 /// never takes the USB transport down, and SUSPEND/RESUME leave it untouched.
 async fn run_usb_ffs_lifecycle(
     ffs_path: std::path::PathBuf,
@@ -754,7 +850,8 @@ async fn run_usb_ffs_lifecycle(
     keys: Arc<RwLock<Vec<AdbPublicKey>>>,
     auth_server: Option<crate::android_auth::AdbdAuthServer>,
 ) {
-    use crate::usb_ffs::{UsbFfsConfig, UsbFfsEventType, UsbFfsManager};
+    use crate::usb_ffs::{FfsMonitorAction, FfsMonitorState, UsbFfsConfig, UsbFfsManager};
+    const USB_DISABLED_PROP: &str = "sys.usb.adb.disabled";
     let mgr = Arc::new(UsbFfsManager::new(UsbFfsConfig {
         base_path: ffs_path,
     }));
@@ -764,6 +861,12 @@ async fn run_usb_ffs_lifecycle(
         apps,
         keys,
         auth_server,
+    };
+    let usb_disabled = || async {
+        crate::android_os::get_android_property(USB_DISABLED_PROP)
+            .await
+            .and_then(|v| crate::android_os::parse_bool_property(&v))
+            .unwrap_or(false)
     };
     loop {
         if !mgr.is_available() {
@@ -778,50 +881,70 @@ async fn run_usb_ffs_lifecycle(
                 continue;
             }
         };
+        let mut bulk = match mgr.open_bulk_files() {
+            Ok(files) => Some(files),
+            Err(e) => {
+                warn!("cannot open FunctionFS bulk endpoints: {e}; retrying");
+                drop(ep0_reader);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        // AOSP pauses here (PropertyMonitor) until the property is no longer true; setting it
+        // while an interface is already bound does nothing.
+        if usb_disabled().await {
+            debug!("pausing USB due to {USB_DISABLED_PROP}");
+            while usb_disabled().await {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            debug!("resuming USB");
+        }
+
+        let mut state = FfsMonitorState::default();
         let mut link: Option<UsbLinkHandle> = None;
         loop {
-            let ev = match ep0_reader.next_event().await {
+            let next = ep0_reader.next_event();
+            let ev = match state.poll_timeout() {
+                Some(t) => match tokio::time::timeout(t, next).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        warn!("timed out while waiting for FUNCTIONFS_BIND, trying again");
+                        break;
+                    }
+                },
+                None => next.await,
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(e) => {
-                    debug!("USB FunctionFS ep0 closed: {e}");
+                    warn!("USB FunctionFS ep0 closed: {e}");
                     break;
                 }
             };
             debug!(event = ?ev.event_type, "USB FunctionFS ep0 event");
-            match ev.event_type {
-                UsbFfsEventType::Enable => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                    match mgr.open_bulk_transport() {
+            match state.on_event(ev.event_type) {
+                FfsMonitorAction::Continue => {}
+                FfsMonitorAction::Restart => break,
+                FfsMonitorAction::StartWorker => {
+                    let Some((ep1, ep2)) = bulk.take() else {
+                        break;
+                    };
+                    match adb_transport::try_from_ffs_endpoints(ep1, ep2) {
                         Ok((r, w)) => link = Some(UsbLinkHandle::spawn(r, w, deps.clone())),
-                        Err(e) => warn!("failed to open FunctionFS bulk endpoints: {e}"),
+                        Err(e) => {
+                            warn!("failed to start FunctionFS bulk I/O: {e}");
+                            break;
+                        }
                     }
                 }
-                UsbFfsEventType::Disable => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                }
-                UsbFfsEventType::Unbind => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                    break;
-                }
-                // `Ep0EventReader` already acks SETUP requests directly on the ep0 thread.
-                UsbFfsEventType::Setup
-                | UsbFfsEventType::Bind
-                | UsbFfsEventType::Suspend
-                | UsbFfsEventType::Resume => {}
             }
         }
         if let Some(l) = link.take() {
             l.stop().await;
         }
+        drop(bulk);
         drop(ep0_reader);
-        // Re-open ep0 promptly: init (re)binds the UDC as soon as descriptors are written.
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -999,6 +1122,14 @@ async fn run_daemon_transport(
         cnxn.verify_checksum()?;
     }
 
+    if crate::logging::is_logging_enabled(crate::logging::LogType::Connection).await {
+        info!(
+            "received CNXN: version={}, maxdata = {}, banner = '{}'",
+            cnxn.header.arg0,
+            cnxn.header.arg1,
+            String::from_utf8_lossy(&cnxn.payload)
+        );
+    }
     let host_banner = adb_proto::DeviceBanner::parse(&cnxn.payload);
     let host_wants_dack = host_banner.supports_delayed_ack();
     let delayed_ack = config.enable_delayed_ack && host_wants_dack;
@@ -1371,6 +1502,9 @@ async fn run_daemon_transport(
                     continue;
                 }
                 let dest = pkt.open_destination();
+                if crate::logging::is_logging_enabled(crate::logging::LogType::Service).await {
+                    info!("transport {} opening service {dest}", ctx.transport_serial);
+                }
                 if crate::android_os::is_android() {
                     // Android 17 adbd logs every service request (`daemon_service_to_fd`).
                     info!("adbd service requested '{dest}'");
@@ -1981,12 +2115,25 @@ fn spawn_raw_subprocess(
 }
 
 /// One `service.adb.listen_addrs` / `tcp.port` listener (AOSP `socket_spec_listen`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenSpec {
     /// `loopback`: `None` = any address (dual stack), `Some(false)` = `localhost` (IPv4
     /// preferred), `Some(true)` = `::1`.
     Tcp { port: u16, loopback: Option<bool> },
     Vsock(u32),
+    /// `acceptfd:<fd>`: an already bound + listening socket inherited from a launcher.
+    AcceptFd(libc::c_int),
+    /// `local:`/`localreserved:` (`/dev/socket/<name>`), `localfilesystem:<path>` or
+    /// `localabstract:<name>` (libcutils `socket_local_server`).
+    Local { name: String, namespace: LocalNamespace },
+}
+
+/// libcutils `ANDROID_SOCKET_NAMESPACE_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalNamespace {
+    Abstract,
+    Reserved,
+    Filesystem,
 }
 
 /// Parse a listen socket spec like AOSP `socket_spec_listen` (daemon side).
@@ -2030,7 +2177,155 @@ pub fn parse_listen_spec(spec: &str) -> Result<ListenSpec, String> {
         // VMADDR_PORT_ANY for port 0.
         return Ok(ListenSpec::Vsock(if port == 0 { u32::MAX } else { port as u32 }));
     }
-    Err(format!("unsupported listen spec '{spec}'"))
+    if let Some(rest) = spec.strip_prefix("acceptfd:") {
+        // `ParseUint` + `<= INT_MAX`.
+        return rest
+            .parse::<u32>()
+            .ok()
+            .filter(|&fd| !rest.starts_with('+') && fd <= i32::MAX as u32)
+            .map(|fd| ListenSpec::AcceptFd(fd as libc::c_int))
+            .ok_or_else(|| "invalid fd".to_string());
+    }
+    // Daemon-side `kLocalSocketTypes`: `local` is the reserved namespace on the device.
+    for (prefix, namespace) in [
+        ("local:", LocalNamespace::Reserved),
+        ("localreserved:", LocalNamespace::Reserved),
+        ("localabstract:", LocalNamespace::Abstract),
+        ("localfilesystem:", LocalNamespace::Filesystem),
+    ] {
+        if let Some(name) = spec.strip_prefix(prefix) {
+            return Ok(ListenSpec::Local { name: name.to_string(), namespace });
+        }
+    }
+    Err(format!("unknown socket specification:{spec}"))
+}
+
+/// Descriptors already claimed through `acceptfd:` (they are marked close-on-exec once adopted,
+/// so a repeated listen on the same spec must not fail the "inherited" check).
+static CLAIMED_ACCEPT_FDS: std::sync::Mutex<Vec<libc::c_int>> = std::sync::Mutex::new(Vec::new());
+
+/// AOSP `socket_spec_listen("acceptfd:<fd>")`: the descriptor must have been inherited (not
+/// close-on-exec) and be a socket; a `F_DUPFD_CLOEXEC` copy is returned so the listen contract
+/// can succeed more than once. Unlike upstream we additionally require a listening socket (an
+/// unlistened one would make `accept()` fail forever) and mark the inherited descriptor
+/// close-on-exec so it does not leak into `adb shell` children. Errors carry `EINVAL`/`EBADF`
+/// and are never retried.
+fn claim_accept_fd(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let err = |errno: i32, msg: String| {
+        std::io::Error::new(std::io::Error::from_raw_os_error(errno).kind(), msg)
+    };
+    let mut claimed = CLAIMED_ACCEPT_FDS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: fcntl/getsockopt on an arbitrary integer only fail with EBADF/ENOTSOCK.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(err(libc::EBADF, format!("could not get flags of inherited fd {fd}: '{e}'")));
+    }
+    if flags & libc::FD_CLOEXEC != 0 && !claimed.contains(&fd) {
+        return Err(err(libc::EINVAL, format!("fd {fd} was not inherited from parent")));
+    }
+    let sockopt = |opt: libc::c_int| -> Option<libc::c_int> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: valid out-pointers.
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&mut val as *mut libc::c_int).cast(), &mut len)
+        };
+        (rc == 0).then_some(val)
+    };
+    if sockopt(libc::SO_TYPE).is_none() {
+        return Err(err(libc::EINVAL, format!("fd {fd} does not refer to a socket")));
+    }
+    if sockopt(libc::SO_ACCEPTCONN) != Some(1) {
+        return Err(err(libc::EINVAL, format!("fd {fd} is not a listening socket")));
+    }
+    // SAFETY: fd validated above.
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(err(libc::EBADF, format!("could not dup inherited fd {fd}: '{e}'")));
+    }
+    if !claimed.contains(&fd) {
+        // SAFETY: fd is open (F_GETFD succeeded).
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        claimed.push(fd);
+    }
+    // SAFETY: freshly duplicated descriptor we exclusively own.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new_fd) })
+}
+
+/// libcutils `socket_local_server(name, namespace, SOCK_STREAM)`: unlink stale filesystem
+/// sockets, `SO_REUSEADDR`, bind, `listen(fd, 4)`.
+fn bind_local_listen_spec(
+    name: &str,
+    namespace: LocalNamespace,
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let path: Vec<u8> = match namespace {
+        LocalNamespace::Abstract => {
+            let mut p = vec![0u8];
+            p.extend_from_slice(name.as_bytes());
+            p
+        }
+        LocalNamespace::Reserved => format!("/dev/socket/{name}").into_bytes(),
+        LocalNamespace::Filesystem => name.as_bytes().to_vec(),
+    };
+    // SAFETY: sockaddr_un is plain data.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.is_empty() || path.len() >= addr.sun_path.len() || path[1..].contains(&0) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &b) in addr.sun_path.iter_mut().zip(path.iter()) {
+        *dst = b as libc::c_char;
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len()) as libc::socklen_t;
+    // SAFETY: plain socket syscalls on a descriptor we own.
+    unsafe {
+        let raw = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = OwnedFd::from_raw_fd(raw);
+        if namespace != LocalNamespace::Abstract {
+            let c = std::ffi::CString::new(path.clone())
+                .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            libc::unlink(c.as_ptr());
+        }
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), addr_len) != 0
+            || libc::listen(fd.as_raw_fd(), 4) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let std_listener = std::os::unix::net::UnixListener::from(fd);
+        std_listener.set_nonblocking(true)?;
+        tokio::net::UnixListener::from_std(std_listener)
+    }
+}
+
+/// Address family of a socket descriptor (`getsockname`).
+fn socket_family(fd: &std::os::fd::OwnedFd) -> std::io::Result<libc::c_int> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: sockaddr_storage is plain data; getsockname writes at most `len` bytes.
+    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockname(fd.as_raw_fd(), (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len)
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(ss.ss_family as libc::c_int)
 }
 
 /// AOSP `get_host_socket_spec_port`: the port of a `tcp:`/`vsock:` spec.
@@ -2038,6 +2333,7 @@ pub fn listen_spec_port(spec: &str) -> Option<u32> {
     match parse_listen_spec(spec).ok()? {
         ListenSpec::Tcp { port, .. } => Some(port as u32),
         ListenSpec::Vsock(p) => Some(p),
+        ListenSpec::AcceptFd(_) | ListenSpec::Local { .. } => None,
     }
 }
 
@@ -2454,8 +2750,75 @@ mod listen_spec_tests {
         assert!(parse_listen_spec("tcp:70000").is_err());
         assert_eq!(parse_listen_spec("vsock:5555"), Ok(ListenSpec::Vsock(5555)));
         assert!(parse_listen_spec("vsock:1:2").is_err());
+        assert_eq!(parse_listen_spec("acceptfd:3"), Ok(ListenSpec::AcceptFd(3)));
+        assert!(parse_listen_spec("acceptfd:-1").is_err());
+        assert!(parse_listen_spec("acceptfd:x").is_err());
+        assert!(parse_listen_spec("acceptfd:4294967295").is_err());
+        assert_eq!(
+            parse_listen_spec("localabstract:adbd"),
+            Ok(ListenSpec::Local { name: "adbd".into(), namespace: LocalNamespace::Abstract })
+        );
+        assert_eq!(
+            parse_listen_spec("local:adbd"),
+            Ok(ListenSpec::Local { name: "adbd".into(), namespace: LocalNamespace::Reserved })
+        );
+        assert_eq!(
+            parse_listen_spec("localfilesystem:/tmp/x"),
+            Ok(ListenSpec::Local { name: "/tmp/x".into(), namespace: LocalNamespace::Filesystem })
+        );
+        assert!(parse_listen_spec("bogus:1").is_err());
+        assert_eq!(listen_spec_port("acceptfd:3"), None);
         assert_eq!(listen_spec_port("vsock:42"), Some(42));
         assert_eq!(listen_spec_port("bogus"), None);
+    }
+
+    #[test]
+    fn acceptfd_requires_inherited_listening_socket() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let clear_cloexec = |fd: libc::c_int| unsafe {
+            libc::fcntl(fd, libc::F_SETFD, 0);
+        };
+        // std sockets are close-on-exec: "not inherited from parent".
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(claim_accept_fd(l.as_raw_fd()).is_err());
+        clear_cloexec(l.as_raw_fd());
+        let dup = claim_accept_fd(l.as_raw_fd()).unwrap();
+        assert_eq!(socket_family(&dup).unwrap(), libc::AF_INET);
+        let fd_flags = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC;
+        assert_ne!(fd_flags(dup.as_raw_fd()), 0);
+        // The inherited descriptor is now close-on-exec, but may be claimed again.
+        assert_ne!(fd_flags(l.as_raw_fd()), 0);
+        assert!(claim_accept_fd(l.as_raw_fd()).is_ok());
+        // Not a listening socket.
+        let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        clear_cloexec(u.as_raw_fd());
+        assert!(claim_accept_fd(u.as_raw_fd()).is_err());
+        // Not a socket.
+        let f = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        clear_cloexec(f);
+        assert!(claim_accept_fd(f).is_err());
+        unsafe { libc::close(f) };
+        // Closed descriptor.
+        assert!(claim_accept_fd(i32::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_listen_spec_binds_filesystem_and_abstract() {
+        let dir = std::env::temp_dir().join(format!("adbd-local-spec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sock");
+        // A stale socket file is unlinked first.
+        std::fs::write(&path, b"").unwrap();
+        let l = bind_local_listen_spec(path.to_str().unwrap(), LocalNamespace::Filesystem).unwrap();
+        let (c, a) = tokio::join!(tokio::net::UnixStream::connect(&path), l.accept());
+        c.unwrap();
+        a.unwrap();
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = format!("adbd-test-{}", std::process::id());
+        let l = bind_local_listen_spec(&name, LocalNamespace::Abstract).unwrap();
+        assert!(bind_local_listen_spec(&name, LocalNamespace::Abstract).is_err());
+        drop(l);
     }
 
     #[test]
