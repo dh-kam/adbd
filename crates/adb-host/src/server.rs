@@ -6,20 +6,61 @@ use adb_proto::{
     write_fail, write_okay, write_protocol_string,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{debug, info, trace, warn};
 
-use crate::device::pump_tcp_and_adb;
+use crate::device::{pump_io_and_adb, pump_tcp_and_adb};
+use crate::forward::Listener;
+use crate::socket_spec::ServerStream;
 use crate::error::Result;
 use crate::manager::{DeviceManager, ManagedDevice};
 
-/// Handle to a running ADB host server (TCP 5037 smartsocket protocol).
+/// The server's bound smart-socket listener (AOSP `install_listener(socket_spec, "*smartsocket*")`).
+pub struct SmartListener {
+    listener: Listener,
+    /// `local:`/`localfilesystem:` socket file, unlinked when the server stops.
+    unix_path: Option<String>,
+}
+
+impl From<TcpListener> for SmartListener {
+    fn from(l: TcpListener) -> Self {
+        Self { listener: Listener::Tcp(l, None), unix_path: None }
+    }
+}
+
+impl Drop for SmartListener {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.unix_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl SmartListener {
+    /// AOSP `socket_spec_listen` for the server socket: `tcp:`, `local:`, `localfilesystem:`,
+    /// `localabstract:`, `vsock:<port>`, `acceptfd:<fd>` (`listen_all` = `adb -a`).
+    pub async fn bind(spec: &str, listen_all: bool) -> Result<Self> {
+        let parsed = ForwardSpec::parse(spec).map_err(|_| {
+            crate::error::HostError::Forward(format!(
+                "cannot bind listener: unknown socket specification:{spec}"
+            ))
+        })?;
+        let b = crate::forward::bind_listener(&parsed, listen_all).await?;
+        Ok(Self { listener: b.listener, unix_path: b.unix_path })
+    }
+
+    /// The bound TCP address (`None` for non-TCP sockets).
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.listener.tcp_addr()
+    }
+}
+
+/// Handle to a running ADB host server (smart-socket protocol, TCP 5037 by default).
 pub struct AdbServer {
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     manager: Arc<DeviceManager>,
     shutdown: Arc<watch::Sender<bool>>,
-    extra_listener: Option<TcpListener>,
 }
 
 impl AdbServer {
@@ -42,7 +83,7 @@ impl AdbServer {
     pub async fn bind(
         bind_addr: &str,
         manager: Arc<DeviceManager>,
-    ) -> Result<(Self, TcpListener)> {
+    ) -> Result<(Self, SmartListener)> {
         if let Some(port) = parse_ipv4_loopback_bind_port(bind_addr) {
             let (v4, v6, _) = crate::forward::bind_loopback_dual_stack(port).await?;
             return Self::from_listeners(v4, v6, manager);
@@ -56,7 +97,7 @@ impl AdbServer {
     pub fn from_listener(
         listener: TcpListener,
         manager: Arc<DeviceManager>,
-    ) -> Result<(Self, TcpListener)> {
+    ) -> Result<(Self, SmartListener)> {
         Self::from_listeners(listener, None, manager)
     }
 
@@ -65,25 +106,27 @@ impl AdbServer {
         listener: TcpListener,
         extra_listener: Option<TcpListener>,
         manager: Arc<DeviceManager>,
-    ) -> Result<(Self, TcpListener)> {
-        let addr = listener.local_addr()?;
-        if let Some(ref extra) = extra_listener
-            && let Ok(extra_addr) = extra.local_addr()
-        {
-            info!(%addr, %extra_addr, "radb server listening (dual-stack)");
-        } else {
-            info!(%addr, "radb server listening");
-        }
+    ) -> Result<(Self, SmartListener)> {
+        let smart = SmartListener { listener: Listener::Tcp(listener, extra_listener), unix_path: None };
+        Self::from_smart_listener(smart, manager)
+    }
+
+    /// Wrap any bound smart-socket listener (see [`SmartListener::bind`]).
+    pub fn from_smart_listener(
+        listener: SmartListener,
+        manager: Arc<DeviceManager>,
+    ) -> Result<(Self, SmartListener)> {
+        info!(addr = %listener.listener.describe(), "radb server listening");
         let server = Self {
-            addr,
+            addr: listener.tcp_addr(),
             manager,
             shutdown: Arc::new(watch::channel(false).0),
-            extra_listener,
         };
         Ok((server, listener))
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
+    /// The bound TCP address (`None` when serving a non-TCP socket spec).
+    pub fn local_addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
@@ -97,10 +140,9 @@ impl AdbServer {
     }
 
     /// Run the accept loop until `host:kill` or external shutdown notification.
-    pub async fn serve(self, listener: TcpListener) -> Result<()> {
+    pub async fn serve(self, listener: SmartListener) -> Result<()> {
         let manager = self.manager;
         let shutdown = self.shutdown;
-        let extra_listener = self.extra_listener;
         let mut shutdown_rx = shutdown.subscribe();
 
         loop {
@@ -113,33 +155,38 @@ impl AdbServer {
                     info!("radb server shutting down");
                     break;
                 }
-                res = listener.accept() => res,
-                res = async {
-                    match extra_listener.as_ref() {
-                        Some(l) => l.accept().await,
-                        None => std::future::pending().await,
-                    }
-                } => res,
+                res = listener.listener.accept() => res,
             };
             match accept_res {
-                Ok((stream, peer)) => {
-                    let _ = stream.set_nodelay(true);
-                    trace!(%peer, "accepted 5037 client");
+                Ok(stream) => {
+                    trace!(?stream, "accepted smart-socket client");
                     let mgr = manager.clone();
                     let sd = shutdown.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_client(stream, mgr, sd).await {
-                            debug!(%peer, "client connection ended: {e}");
+                            debug!("client connection ended: {e}");
                         }
                     });
                 }
                 Err(e) => {
-                    warn!("5037 accept error: {e}");
+                    warn!("smart-socket accept error: {e}");
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Pump a smart-socket client connection to a device stream.
+async fn pump_client_and_adb(adb: crate::device::AdbStream, stream: ServerStream) {
+    match stream {
+        ServerStream::Tcp(tcp) => pump_tcp_and_adb(adb, tcp).await,
+        #[allow(unreachable_patterns)]
+        other => {
+            let (r, w) = other.into_split();
+            pump_io_and_adb(adb, r, w).await;
+        }
     }
 }
 
@@ -158,7 +205,7 @@ const MAX_SMART_SOCKET_REQUEST: usize = adb_proto::MAX_PAYLOAD as usize;
 /// Read one smart-socket request (`<4-hex-len><payload>`). `Ok(None)` means AOSP
 /// `smart_socket_enqueue` would tear the connection down silently (EOF, bad hex, length 0 or
 /// above `MAX_PAYLOAD`).
-async fn read_smart_socket_request(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
+async fn read_smart_socket_request(stream: &mut ServerStream) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -185,7 +232,7 @@ async fn read_smart_socket_request(stream: &mut TcpStream) -> Result<Option<Vec<
 }
 
 async fn handle_client(
-    mut stream: TcpStream,
+    mut stream: ServerStream,
     manager: Arc<DeviceManager>,
     shutdown: Arc<watch::Sender<bool>>,
 ) -> Result<()> {
@@ -249,7 +296,7 @@ async fn handle_client(
         match session.open_stream_bytes(&request_raw).await {
             Ok(adb_stream) => {
                 write_okay(&mut stream).await?;
-                pump_tcp_and_adb(adb_stream, stream).await;
+                pump_client_and_adb(adb_stream, stream).await;
                 return Ok(());
             }
             Err(e) => {
@@ -288,7 +335,7 @@ async fn pick_transport(
 }
 
 /// Write `OKAY` + a length-prefixed payload (AOSP `SendOkay(fd, s)`).
-async fn send_okay_str(stream: &mut TcpStream, s: &str) -> Result<()> {
+async fn send_okay_str(stream: &mut ServerStream, s: &str) -> Result<()> {
     write_okay(stream).await?;
     write_protocol_string(stream, s).await?;
     Ok(())
@@ -308,7 +355,7 @@ fn format_device_list(list: &[crate::manager::DeviceSummary], long: bool) -> Str
 }
 
 /// Wait until the client hangs up (any readable byte is ignored, EOF/error resolves).
-async fn client_gone(stream: &mut TcpStream) {
+async fn client_gone(stream: &mut ServerStream) {
     let mut probe = [0u8; 1];
     loop {
         match stream.read(&mut probe).await {
@@ -319,7 +366,7 @@ async fn client_gone(stream: &mut TcpStream) {
 }
 
 async fn handle_host_command(
-    stream: &mut TcpStream,
+    stream: &mut ServerStream,
     manager: &Arc<DeviceManager>,
     shutdown: &Arc<watch::Sender<bool>>,
     target: TransportTarget,
@@ -763,7 +810,7 @@ async fn pair_service(manager: &Arc<DeviceManager>, host: &str, password: &str) 
 /// AOSP `wait_service` (services.cpp): `OKAY` was already sent; replies `OKAY` once the
 /// condition holds, or `FAIL <error>`.
 async fn wait_for_service(
-    stream: &mut TcpStream,
+    stream: &mut ServerStream,
     manager: &Arc<DeviceManager>,
     shutdown: &Arc<watch::Sender<bool>>,
     target: &TransportTarget,
@@ -888,7 +935,7 @@ fn parse_transport_select(
 }
 
 async fn handle_host_forward(
-    stream: &mut TcpStream,
+    stream: &mut ServerStream,
     manager: &Arc<DeviceManager>,
     target: &TransportTarget,
     selected: Option<u64>,
@@ -971,7 +1018,7 @@ async fn handle_host_forward(
 /// Forward a `reverse:*` command to `adbd`, update `ReverseRegistry` on success,
 /// and relay `adbd`'s exact wire response back to the 5037 client.
 async fn handle_reverse_service(
-    stream: &mut TcpStream,
+    stream: &mut ServerStream,
     dev: &Arc<ManagedDevice>,
     request: &str,
 ) -> Result<()> {

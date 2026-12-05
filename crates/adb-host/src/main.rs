@@ -6,6 +6,7 @@ use adb_host::client::{error_text, escape_shell_arg, host_prefix};
 use adb_host::{
     AdbServer, DeviceManager, HandshakeConfig, HostClient, SyncClient,
 };
+use adb_host::server::SmartListener;
 use adb_proto::compress::SyncCompression;
 use adb_proto::{AdbKeyPair, TransportTarget, ADB_SERVER_VERSION, DEFAULT_ADB_PORT};
 use clap::{Parser, Subcommand};
@@ -49,7 +50,7 @@ fn usage_error(msg: &str) -> ! {
 /// `--proto-binary` (AOSP `adb_connect_command`), `render(payload)` per frame otherwise
 /// (AOSP `ProtoBinaryToText`).
 async fn stream_proto_frames(
-    s: &mut tokio::net::TcpStream,
+    s: &mut adb_host::socket_spec::ServerStream,
     binary: bool,
     render: impl Fn(&[u8]) -> String,
 ) {
@@ -554,6 +555,8 @@ struct ServerAddr {
     /// Host to connect/bind (`None` = localhost).
     host: Option<String>,
     port: u16,
+    /// `tcp:` spec (else `local*:`/`vsock:`/`acceptfd:`, served through `spec` as is).
+    tcp: bool,
 }
 
 fn resolve_server_addr(
@@ -593,14 +596,13 @@ fn resolve_server_addr(
     parse_server_socket_spec(&spec)
 }
 
-/// Parse a server socket spec; radb's server only speaks TCP.
+/// Parse a server socket spec (AOSP `socket_spec_connect` / `socket_spec_listen` kinds).
 fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
     let fail = |reason: String| Err(format!("cannot connect to daemon at {spec}: {reason}"));
     let Some(rest) = spec.strip_prefix("tcp:") else {
-        for t in ["localabstract", "localfilesystem", "localreserved", "vsock", "acceptfd"] {
-            if spec.starts_with(&format!("{t}:")) {
-                return fail(format!("socket type {t} is unavailable in radb (only tcp: is supported)"));
-            }
+        if adb_host::socket_spec::is_socket_spec(spec) {
+            // Validated when connecting / listening, with AOSP's per-kind errors.
+            return Ok(ServerAddr { spec: spec.to_string(), host: None, port: 0, tcp: false });
         }
         return fail(format!("unknown socket specification: {spec}"));
     };
@@ -611,7 +613,7 @@ fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
         if !(0..=65535).contains(&p) {
             return fail(format!("bad port number '{p}'"));
         }
-        return Ok(ServerAddr { spec: spec.to_string(), host: None, port: p as u16 });
+        return Ok(ServerAddr { spec: spec.to_string(), host: None, port: p as u16, tcp: true });
     }
     let (h, p) = if let Some(r) = rest.strip_prefix('[') {
         let Some((h, after)) = r.split_once(']') else {
@@ -632,7 +634,7 @@ fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
             _ => return fail(format!("failed to parse port '{p}' in '{rest}'")),
         }
     };
-    Ok(ServerAddr { spec: spec.to_string(), host: Some(h), port })
+    Ok(ServerAddr { spec: spec.to_string(), host: Some(h), port, tcp: true })
 }
 
 fn resolve_target(g: &Globals) -> TransportTarget {
@@ -735,7 +737,7 @@ async fn main() {
         None | Some("localhost") => "127.0.0.1".to_string(),
         Some(h) => h.trim_start_matches('[').trim_end_matches(']').to_string(),
     };
-    let client = HostClient::new(connect_host, addr.port)
+    let client = HostClient::new(connect_host, if addr.tcp { addr.port } else { 0 })
         .with_server_options(g.listen_all, g.one_device.clone())
         .with_socket_spec(addr.spec.clone());
     adb_host::shell::set_exit_on_write_error(g.exit_on_write_error);
@@ -746,9 +748,13 @@ async fn main() {
                 eprintln!("reply fd for adb server to client communication not specified.");
                 std::process::exit(1);
             }
+            let bind = if addr.tcp {
+                ServerBind::Tcp(bind_host, addr.port)
+            } else {
+                ServerBind::Spec(addr.spec.clone(), g.listen_all)
+            };
             run_server(
-                bind_host,
-                addr.port,
+                bind,
                 g.no_delayed_ack,
                 g.no_usb,
                 g.no_emulator_scan,
@@ -2252,9 +2258,17 @@ async fn wipe_devices(client: &HostClient, target: &TransportTarget) -> i32 {
     1
 }
 
+/// Where the server's smart socket listens.
+enum ServerBind {
+    /// `-H`/`-P`/`tcp:` (bind host, port).
+    Tcp(String, u16),
+    /// Any other AOSP listen spec (`localabstract:`, `vsock:<port>`, `acceptfd:<fd>`, ...) and
+    /// whether `-a` was given.
+    Spec(String, bool),
+}
+
 async fn run_server(
-    bind_host: String,
-    port: u16,
+    bind: ServerBind,
     no_delayed_ack: bool,
     no_usb: bool,
     no_emulator_scan: bool,
@@ -2265,9 +2279,20 @@ async fn run_server(
     if reply_fd.is_some() {
         setup_daemon_logging();
     }
+    enum Either {
+        Tcp(tokio::net::TcpListener, Option<tokio::net::TcpListener>),
+        Spec(SmartListener),
+    }
     // Bind the smart socket(s) FIRST (clients waiting for `start-server` can connect at once; the
     // kernel queues them) — generating a fresh RSA-2048 adbkey can take a while.
-    let (early_listener, extra_listener) = AdbServer::bind_tcp_listeners(&bind_host, port).await?;
+    let (early_listener, listen_all) = match &bind {
+        ServerBind::Tcp(bind_host, port) => {
+            let (v4, v6) = AdbServer::bind_tcp_listeners(bind_host, *port).await?;
+            let all = matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]");
+            (Either::Tcp(v4, v6), all)
+        }
+        ServerBind::Spec(spec, all) => (Either::Spec(SmartListener::bind(spec, *all).await?), *all),
+    };
     let keypair = match tokio::task::spawn_blocking(AdbKeyPair::load_or_create_default)
         .await
         .map_err(|e| adb_host::HostError::Other(e.to_string()))?
@@ -2299,7 +2324,7 @@ async fn run_server(
     // AOSP `gListenAll` (`adb -a`): forward listeners bind every interface too.
     manager
         .forwards()
-        .set_listen_all(matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]"));
+        .set_listen_all(listen_all);
 
     let _reconnect_task = manager.spawn_tcp_reconnector();
     let _mdns_task = if one_device.is_none() {
@@ -2327,7 +2352,10 @@ async fn run_server(
         None
     };
 
-    let (server, listener) = AdbServer::from_listeners(early_listener, extra_listener, manager)?;
+    let (server, listener) = match early_listener {
+        Either::Tcp(v4, v6) => AdbServer::from_listeners(v4, v6, manager)?,
+        Either::Spec(l) => AdbServer::from_smart_listener(l, manager)?,
+    };
     // AOSP `adb_wait_for_device_initialization`: neither ack `--reply-fd` nor accept clients
     // until the initial USB scan finished and its transports are online (at most 3 s).
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), usb_ready_rx).await;
@@ -2475,8 +2503,11 @@ mod tests {
         let gl = Globals { socket: Some("tcp:[::1]:5099".into()), ..Default::default() };
         let a = resolve_server_addr(&gl, &none).unwrap();
         assert_eq!((a.host.as_deref(), a.port), (Some("::1"), 5099));
-        let gl = Globals { socket: Some("localabstract:adb".into()), ..Default::default() };
-        assert!(resolve_server_addr(&gl, &none).unwrap_err().contains("localabstract"));
+        for spec in ["localabstract:adb", "localfilesystem:/tmp/a", "vsock:3:5037", "acceptfd:3"] {
+            let gl = Globals { socket: Some(spec.into()), ..Default::default() };
+            let a = resolve_server_addr(&gl, &none).unwrap();
+            assert_eq!((a.spec.as_str(), a.tcp), (spec, false));
+        }
         let gl = Globals { socket: Some("foo:bar".into()), ..Default::default() };
         assert!(resolve_server_addr(&gl, &none).unwrap_err().ends_with("unknown socket specification: foo:bar"));
     }

@@ -9,6 +9,7 @@ use tracing::{debug, trace, warn};
 
 use crate::device::{AdbStream, DeviceSession, IncomingOpen, pump_io_and_adb, pump_tcp_and_adb};
 use crate::error::{HostError, Result};
+use crate::socket_spec::ServerStream;
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -36,11 +37,9 @@ impl Drop for ActiveForward {
     }
 }
 
-trait ForwardIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> ForwardIo for T {}
-
-/// A bound host-side forward listener (AOSP `socket_spec_listen`).
-enum Listener {
+/// A bound host-side listener (AOSP `socket_spec_listen`), shared by `adb forward` and the
+/// server's smart socket.
+pub(crate) enum Listener {
     Tcp(TcpListener, Option<TcpListener>),
     #[cfg(unix)]
     Unix(UnixListener),
@@ -49,7 +48,7 @@ enum Listener {
 }
 
 impl Listener {
-    async fn accept(&self) -> std::io::Result<Box<dyn ForwardIo>> {
+    pub(crate) async fn accept(&self) -> std::io::Result<ServerStream> {
         match self {
             Self::Tcp(v4, v6) => {
                 let (s, _) = match v6 {
@@ -60,14 +59,127 @@ impl Listener {
                     None => v4.accept().await?,
                 };
                 let _ = s.set_nodelay(true);
-                Ok(Box::new(s))
+                Ok(ServerStream::Tcp(s))
             }
             #[cfg(unix)]
-            Self::Unix(l) => Ok(Box::new(l.accept().await?.0)),
+            Self::Unix(l) => Ok(ServerStream::Unix(l.accept().await?.0)),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Self::Vsock(l) => Ok(Box::new(l.accept().await?.0)),
+            Self::Vsock(l) => Ok(ServerStream::Vsock(l.accept().await?.0)),
         }
     }
+
+    /// Description for logs (`127.0.0.1:5037`, a socket path, ...).
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Tcp(v4, v6) => {
+                let a = v4.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                match v6.as_ref().and_then(|l| l.local_addr().ok()) {
+                    Some(b) => format!("{a} + {b}"),
+                    None => a,
+                }
+            }
+            #[cfg(unix)]
+            Self::Unix(l) => format!("{:?}", l.local_addr().ok()),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vsock(_) => "vsock".into(),
+        }
+    }
+
+    /// The bound TCP address of the primary listener.
+    pub(crate) fn tcp_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Tcp(v4, _) => v4.local_addr().ok(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
+/// A listener bound by [`bind_listener`].
+pub(crate) struct BoundListener {
+    pub listener: Listener,
+    /// Resolved TCP port (AOSP `resolved_port`).
+    pub resolved_port: Option<u16>,
+    /// Filesystem socket path to unlink when the listener goes away.
+    pub unix_path: Option<String>,
+}
+
+/// AOSP `socket_spec_listen`: bind `spec` (`adb -a` / `gListenAll` widens `tcp:<port>` to every
+/// interface). Errors are `cannot bind listener: <reason>`.
+pub(crate) async fn bind_listener(local_spec: &ForwardSpec, listen_all: bool) -> Result<BoundListener> {
+    let cannot_bind =
+        |e: &std::io::Error| HostError::Forward(format!("cannot bind listener: {}", strerror(e)));
+    let bound = |listener, resolved_port, unix_path| BoundListener { listener, resolved_port, unix_path };
+    Ok(match local_spec {
+        ForwardSpec::Tcp(port) => {
+            let (v4, v6, port) = if listen_all {
+                bind_any(*port).await.map_err(|e| cannot_bind(&e))?
+            } else {
+                bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
+            };
+            bound(Listener::Tcp(v4, v6), Some(port), None)
+        }
+        ForwardSpec::TcpHost(port, host) => {
+            let (v4, v6, port) = if host == "localhost" {
+                bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
+            } else if host == "::1" {
+                let l = bind_v6_loopback_only(*port).map_err(|e| cannot_bind(&e))?;
+                let port = l.local_addr()?.port();
+                (l, None, port)
+            } else {
+                return Err(HostError::Forward(
+                    "cannot bind listener: listening on specified hostname currently unsupported"
+                        .into(),
+                ));
+            };
+            bound(Listener::Tcp(v4, v6), Some(port), None)
+        }
+        #[cfg(unix)]
+        ForwardSpec::LocalFilesystem(path) | ForwardSpec::Local(path) => {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if !meta.file_type().is_socket() {
+                    return Err(HostError::Forward(format!(
+                        "cannot bind listener: refusing to remove non-socket file '{path}'"
+                    )));
+                }
+                let _ = std::fs::remove_file(path);
+            }
+            let l = UnixListener::bind(path).map_err(|e| cannot_bind(&e))?;
+            bound(Listener::Unix(l), None, Some(path.clone()))
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        ForwardSpec::LocalAbstract(name) => {
+            #[cfg(target_os = "linux")]
+            use std::os::linux::net::SocketAddrExt;
+            #[cfg(target_os = "android")]
+            use std::os::android::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
+            let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| cannot_bind(&e))?;
+            let std_listener = StdUnixListener::bind_addr(&addr).map_err(|e| cannot_bind(&e))?;
+            std_listener.set_nonblocking(true)?;
+            bound(Listener::Unix(UnixListener::from_std(std_listener)?), None, None)
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        ForwardSpec::VsockPort(port) => {
+            let l = adb_transport::vsock::VsockListener::bind(*port).map_err(|e| cannot_bind(&e))?;
+            bound(Listener::Vsock(l), None, None)
+        }
+        #[cfg(unix)]
+        ForwardSpec::AcceptFd(fd) => bound(accept_fd_listener(*fd)?, None, None),
+        ForwardSpec::LocalReserved(_) => {
+            return Err(HostError::Forward(format!(
+                "cannot bind listener: attempted to listen on unavailable socket type: {}",
+                local_spec.to_wire_string()
+            )));
+        }
+        other => {
+            return Err(HostError::Forward(format!(
+                "cannot bind listener: unknown socket specification: {}",
+                other.to_wire_string()
+            )));
+        }
+    })
 }
 
 /// Manages host-side `adb forward` listeners (`host -> device`).
@@ -137,78 +249,12 @@ impl ForwardManager {
             return Ok(None);
         }
 
-        let cannot_bind = |e: &std::io::Error| {
-            HostError::Forward(format!("cannot bind listener: {}", strerror(e)))
-        };
         let listen_all = self.listen_all.load(std::sync::atomic::Ordering::Acquire);
-        let (listener, bound_wire, resolved, unix_path) = match local_spec {
-            ForwardSpec::Tcp(port) => {
-                let (v4, v6, bound) = if listen_all {
-                    bind_any(*port).await.map_err(|e| cannot_bind(&e))?
-                } else {
-                    bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
-                };
-                (Listener::Tcp(v4, v6), format!("tcp:{bound}"), Some(bound), None)
-            }
-            ForwardSpec::TcpHost(port, host) => {
-                let (v4, v6, bound) = if host == "localhost" {
-                    bind_loopback_dual_stack(*port).await.map_err(|e| cannot_bind(&e))?
-                } else if host == "::1" {
-                    let l = bind_v6_loopback_only(*port).map_err(|e| cannot_bind(&e))?;
-                    let bound = l.local_addr()?.port();
-                    (l, None, bound)
-                } else {
-                    return Err(HostError::Forward(
-                        "cannot bind listener: listening on specified hostname currently unsupported"
-                            .into(),
-                    ));
-                };
-                (Listener::Tcp(v4, v6), format!("tcp:{bound}"), Some(bound), None)
-            }
-            #[cfg(unix)]
-            ForwardSpec::LocalFilesystem(path) | ForwardSpec::Local(path) => {
-                use std::os::unix::fs::FileTypeExt;
-                if let Ok(meta) = std::fs::symlink_metadata(path) {
-                    if !meta.file_type().is_socket() {
-                        return Err(HostError::Forward(format!(
-                            "cannot bind listener: refusing to remove non-socket file '{path}'"
-                        )));
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-                let l = UnixListener::bind(path).map_err(|e| cannot_bind(&e))?;
-                (Listener::Unix(l), local_key.clone(), None, Some(path.clone()))
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            ForwardSpec::LocalAbstract(name) => {
-                #[cfg(target_os = "linux")]
-                use std::os::linux::net::SocketAddrExt;
-                #[cfg(target_os = "android")]
-                use std::os::android::net::SocketAddrExt;
-                use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
-                let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| cannot_bind(&e))?;
-                let std_listener = StdUnixListener::bind_addr(&addr).map_err(|e| cannot_bind(&e))?;
-                std_listener.set_nonblocking(true)?;
-                (
-                    Listener::Unix(UnixListener::from_std(std_listener)?),
-                    local_key.clone(),
-                    None,
-                    None,
-                )
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            ForwardSpec::VsockPort(port) => {
-                let l = adb_transport::vsock::VsockListener::bind(*port).map_err(|e| cannot_bind(&e))?;
-                (Listener::Vsock(l), local_key.clone(), None, None)
-            }
-            #[cfg(unix)]
-            ForwardSpec::AcceptFd(fd) => (accept_fd_listener(*fd)?, local_key.clone(), None, None),
-            other => {
-                return Err(HostError::Forward(format!(
-                    "cannot bind listener: unknown socket specification: {}",
-                    other.to_wire_string()
-                )));
-            }
+        let BoundListener { listener, resolved_port: resolved, unix_path } =
+            bind_listener(local_spec, listen_all).await?;
+        let bound_wire = match resolved {
+            Some(port) => format!("tcp:{port}"),
+            None => local_key.clone(),
         };
 
         let target: ForwardTarget =

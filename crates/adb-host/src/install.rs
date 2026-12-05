@@ -824,7 +824,7 @@ async fn send_command(
     client: &HostClient,
     target: &TransportTarget,
     args: &[String],
-) -> Result<tokio::net::TcpStream> {
+) -> Result<crate::socket_spec::ServerStream> {
     if client.can_use_feature(target, FEATURE_ABB_EXEC).await? {
         client
             .open_device_service(target, &format!("abb_exec:{}", args.join("\0")))
@@ -850,10 +850,10 @@ async fn read_status_line<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> String 
 
 /// Stream `path` into the service and return its status line (never half-closes).
 async fn stream_file_and_read_status(
-    mut stream: tokio::net::TcpStream,
+    mut stream: crate::socket_spec::ServerStream,
     path: &Path,
 ) -> std::result::Result<String, std::io::Error> {
-    let (mut rd, mut wr) = stream.split();
+    let (mut rd, mut wr) = tokio::io::split(&mut stream);
     let mut file = File::open(path).await?;
     let mut copy_err = None;
     let reader = read_status_line(&mut rd);
@@ -1319,16 +1319,14 @@ async fn incremental_install_with_server(
 /// `start_inc_server_and_stream_signed_files`) and wait for the Package Manager's verdict on the
 /// output channel (`wait_for_installation`).
 async fn start_inc_server(
-    stream: tokio::net::TcpStream,
+    stream: crate::socket_spec::ServerStream,
     signed: &[IncrementalFile],
 ) -> std::result::Result<Option<std::process::Child>, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
-    let std_stream = stream
-        .into_std()
+    let conn: OwnedFd = stream
+        .into_owned_fd()
         .map_err(|e| format!("adb: failed to fork: {e}"))?;
-    let _ = std_stream.set_nonblocking(false);
-    let conn: OwnedFd = std_stream.into();
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
         return Err("adb: failed to create socket pair for child to print to parent".into());
@@ -1438,7 +1436,7 @@ pub async fn inc_server_main(argv: &[String]) -> std::result::Result<i32, CliExi
             libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
         }
     }
-    let std_stream = unsafe { std::net::TcpStream::from_raw_fd(conn_fd) };
+    let conn_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(conn_fd) };
     let out = std::sync::Arc::new(std::sync::Mutex::new(unsafe { std::fs::File::from_raw_fd(out_fd) }));
     let mut files = Vec::new();
     for f in &argv[3..] {
@@ -1450,8 +1448,7 @@ pub async fn inc_server_main(argv: &[String]) -> std::result::Result<i32, CliExi
             }
         }
     }
-    let _ = std_stream.set_nonblocking(true);
-    let stream = tokio::net::TcpStream::from_std(std_stream)
+    let stream = crate::socket_spec::ServerStream::from_owned_fd(conn_owned)
         .map_err(|e| CliExit(format!("Invalid connection_fd number given: {conn_fd} ({e})")))?;
     println!("Serving...");
     use std::io::Write;

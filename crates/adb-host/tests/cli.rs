@@ -730,3 +730,62 @@ fn server_log_is_not_opened_through_a_symlink() {
     assert_eq!(std::fs::read(&target).unwrap(), b"", "log written through a symlink");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AOSP `-L <spec>` / `$ADB_SERVER_SOCKET` with a non-TCP server socket: the client auto-starts
+/// a server listening on that spec, talks to it, and `kill-server` stops it.
+fn server_on_unix_socket_spec(spec: &str, via_env: bool) {
+    let cmd = |args: &[&str]| {
+        let mut c = radb_cmd();
+        if via_env {
+            c.env("ADB_SERVER_SOCKET", spec);
+        } else {
+            c.arg("-L").arg(spec);
+        }
+        c.args(args).stdin(Stdio::null()).output().unwrap()
+    };
+    let o = cmd(&["devices"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr),
+        format!("* daemon not running; starting now at {spec}\n* daemon started successfully\n")
+    );
+    assert_eq!(text(&o.stdout), "List of devices attached\n\n");
+    let o = cmd(&["start-server"]);
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    let o = cmd(&["host-features"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("shell_v2"), "{}", text(&o.stdout));
+    let o = cmd(&["version"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(text(&o.stdout).starts_with("Android Debug Bridge version 1.0.41\n"));
+    let o = cmd(&["kill-server"]);
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    let o = cmd(&["kill-server"]);
+    assert_eq!(o.status.code(), Some(0));
+    let kind = spec.split(':').next().unwrap();
+    let reason = if kind == "localabstract" { "Connection refused" } else { "No such file or directory" };
+    assert_eq!(
+        text(&o.stderr),
+        format!("cannot connect to daemon at {spec}: could not connect to {kind} address '{spec}' ({reason})\n")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_listens_on_localabstract_socket() {
+    server_on_unix_socket_spec(&format!("localabstract:radb-cli-test-{}", std::process::id()), false);
+    server_on_unix_socket_spec(&format!("localabstract:radb-cli-env-{}", std::process::id()), true);
+}
+
+#[cfg(unix)]
+#[test]
+fn server_listens_on_localfilesystem_socket() {
+    let dir = scratch_dir("server-socket");
+    let path = dir.join("adb.sock");
+    let spec = format!("localfilesystem:{}", path.display());
+    server_on_unix_socket_spec(&spec, false);
+    // The socket file goes away with the server.
+    assert!(!path.exists());
+    server_on_unix_socket_spec(&format!("local:{}", path.display()), true);
+    let _ = std::fs::remove_dir_all(&dir);
+}

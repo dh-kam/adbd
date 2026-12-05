@@ -573,7 +573,7 @@ async fn start_test_host_server(
     let (server, listener) = AdbServer::bind("127.0.0.1:0", manager.clone())
         .await
         .unwrap();
-    let port = server.local_addr().port();
+    let port = server.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
         let _ = server.serve(listener).await;
     });
