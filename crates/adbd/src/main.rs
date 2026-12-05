@@ -284,7 +284,10 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
         || cli.auth_keys.is_some()
         || cli.tls
         || cli.pair_port.is_some()
-        || (android_init && adbd::android_os::android_auth_required_sync())
+        || (android_init
+            && adbd::android_os::android_auth_required_sync(
+                cli.device_banner.as_deref() == Some("recovery"),
+            ))
         // A manually started daemon on a device is reachable by every local app: never run it
         // unauthenticated unless explicitly asked to.
         || (on_android && !android_init && !cli.insecure_no_auth));

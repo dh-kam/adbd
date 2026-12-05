@@ -245,11 +245,28 @@ pub fn should_drop_privileges_sync() -> bool {
 
 /// AOSP `adbd_main` auth policy: authentication is required, except that on debuggable builds or
 /// unlocked devices (`ro.boot.verifiedbootstate=orange`) `ro.adb.secure` (default false) decides.
-pub fn android_auth_required_sync() -> bool {
-    let unlocked =
-        get_android_property_sync("ro.boot.verifiedbootstate").as_deref() == Some("orange");
-    if get_bool_property_sync("ro.debuggable", false) || unlocked {
-        get_bool_property_sync("ro.adb.secure", false)
+/// The recovery adbd (`__ANDROID_RECOVERY__`, b/188703874) skips authentication entirely in that
+/// branch so fastbootd/rescue never needs manual intervention; a locked user build in recovery
+/// still requires it. Our single binary learns it is the recovery adbd from recovery init's
+/// `--device_banner=recovery`.
+pub fn android_auth_required_sync(in_recovery: bool) -> bool {
+    auth_required_policy(
+        in_recovery,
+        get_bool_property_sync("ro.debuggable", false),
+        get_android_property_sync("ro.boot.verifiedbootstate").as_deref(),
+        || get_bool_property_sync("ro.adb.secure", false),
+    )
+}
+
+fn auth_required_policy(
+    in_recovery: bool,
+    debuggable: bool,
+    verifiedbootstate: Option<&str>,
+    ro_adb_secure: impl FnOnce() -> bool,
+) -> bool {
+    let unlocked = verifiedbootstate == Some("orange");
+    if debuggable || unlocked {
+        if in_recovery { false } else { ro_adb_secure() }
     } else {
         true
     }
@@ -632,6 +649,22 @@ mod root_seclabel_tests {
             libc::close(fd0);
             libc::close(fd1);
         }
+    }
+
+    #[test]
+    fn recovery_bypasses_auth_only_when_debuggable_or_unlocked() {
+        // Recovery adbd on a debuggable or unlocked device: never authenticate (b/188703874),
+        // regardless of ro.adb.secure.
+        assert!(!auth_required_policy(true, true, None, || true));
+        assert!(!auth_required_policy(true, false, Some("orange"), || true));
+        // Locked user build: recovery still authenticates.
+        assert!(auth_required_policy(true, false, Some("green"), || false));
+        assert!(auth_required_policy(true, false, None, || false));
+        // Normal adbd: ro.adb.secure decides on debuggable/unlocked devices.
+        assert!(auth_required_policy(false, true, None, || true));
+        assert!(!auth_required_policy(false, true, None, || false));
+        assert!(!auth_required_policy(false, false, Some("orange"), || false));
+        assert!(auth_required_policy(false, false, Some("green"), || false));
     }
 
     #[test]
