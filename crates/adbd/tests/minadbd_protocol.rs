@@ -15,7 +15,10 @@ async fn free_port() -> u16 {
 }
 
 fn spawn_minadbd(port: u16, extra: &[&str], out: &std::path::Path) -> tokio::process::Child {
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_minadbd"));
+    // `MINADBD_BIN` overrides the binary (e.g. when several checkouts share one target dir).
+    let bin = std::env::var_os("MINADBD_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_minadbd").into());
+    let mut cmd = tokio::process::Command::new(bin);
     cmd.args(["--tcp", &format!("127.0.0.1:{port}")])
         .args(extra)
         .args([
