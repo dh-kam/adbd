@@ -306,10 +306,13 @@ impl AdbTlsIdentity {
         params.not_before = rcgen::date_time_ymd(nb_y, nb_m, nb_d);
         params.not_after = rcgen::date_time_ymd(na_y, na_m, na_d);
 
+        // AOSP `GenerateX509Certificate` (crypto/x509_generator.cpp): subject = issuer =
+        // `C=US, O=Android, CN=Adb`. (The `O=AdbKey-0, CN=<sha256>` names are only used for the
+        // TLS CA hint list, see `adb_ca_issuer_name`.)
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CountryName, "US");
         dn.push(DnType::OrganizationName, "Android");
-        dn.push(DnType::CommonName, "AdbKey-0");
+        dn.push(DnType::CommonName, "Adb");
         params.distinguished_name = dn;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -814,6 +817,10 @@ mod tests {
             .expect("missing SKI extension");
         assert_eq!(ski_ext.0.len(), 20, "SKI must be 20-byte SHA-1 hash");
         assert!(parsed_x509.validity().not_after.timestamp() < 2_500_000_000);
+        // AOSP x509_generator.cpp subject/issuer.
+        assert_eq!(parsed_x509.subject().to_string(), "C=US, O=Android, CN=Adb");
+        assert_eq!(parsed_x509.issuer().to_string(), "C=US, O=Android, CN=Adb");
+        assert!(parse_adb_ca_issuer(parsed_x509.subject().as_raw()).is_none());
 
         let extracted = extract_rsa_pubkey_from_cert(identity.cert_der.as_ref()).unwrap();
         assert_eq!(
