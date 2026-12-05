@@ -829,10 +829,18 @@ impl AdbDaemon {
     }
 }
 
-/// Persistent USB FunctionFS lifecycle (AOSP `usb_ffs_open_thread` + `UsbFfsConnection`):
-/// mount wait -> descriptors (+ `sys.usb.ffs.ready=1`) -> ep0 event loop. Between ENABLE and
-/// DISABLE/UNBIND a single [`usb_link`] owns the bulk endpoints for the whole time; ADB sessions
-/// are multiplexed on top of it, so a session that ends (auth failure, revocation, host restart)
+/// USB FunctionFS lifecycle, mirroring AOSP `usb_ffs_open_thread` + `UsbFfsConnection`:
+///
+/// 1. `open_functionfs`: open `ep0`, write descriptors + strings (`sys.usb.ffs.ready=1`), open
+///    `ep1`/`ep2`; any failure closes everything and retries after 1s.
+/// 2. While `sys.usb.adb.disabled` is true, pause (descriptors stay written).
+/// 3. Monitor `ep0`: wait at most 1s for `FUNCTIONFS_BIND` (else "timed out while waiting for
+///    FUNCTIONFS_BIND, trying again"), start the bulk worker on `ENABLE`, and on `DISABLE`,
+///    `UNBIND`, an out-of-order event, EOF or error tear the connection down.
+/// 4. Close `ep0`/`ep1`/`ep2` and start over at 1 right away.
+///
+/// Between ENABLE and the teardown a single [`usb_link`] owns the bulk endpoints; ADB sessions are
+/// multiplexed on top of it, so a session that ends (auth failure, revocation, host restart)
 /// never takes the USB transport down, and SUSPEND/RESUME leave it untouched.
 async fn run_usb_ffs_lifecycle(
     ffs_path: std::path::PathBuf,
@@ -842,7 +850,8 @@ async fn run_usb_ffs_lifecycle(
     keys: Arc<RwLock<Vec<AdbPublicKey>>>,
     auth_server: Option<crate::android_auth::AdbdAuthServer>,
 ) {
-    use crate::usb_ffs::{UsbFfsConfig, UsbFfsEventType, UsbFfsManager};
+    use crate::usb_ffs::{FfsMonitorAction, FfsMonitorState, UsbFfsConfig, UsbFfsManager};
+    const USB_DISABLED_PROP: &str = "sys.usb.adb.disabled";
     let mgr = Arc::new(UsbFfsManager::new(UsbFfsConfig {
         base_path: ffs_path,
     }));
@@ -852,6 +861,12 @@ async fn run_usb_ffs_lifecycle(
         apps,
         keys,
         auth_server,
+    };
+    let usb_disabled = || async {
+        crate::android_os::get_android_property(USB_DISABLED_PROP)
+            .await
+            .and_then(|v| crate::android_os::parse_bool_property(&v))
+            .unwrap_or(false)
     };
     loop {
         if !mgr.is_available() {
@@ -866,50 +881,70 @@ async fn run_usb_ffs_lifecycle(
                 continue;
             }
         };
+        let mut bulk = match mgr.open_bulk_files() {
+            Ok(files) => Some(files),
+            Err(e) => {
+                warn!("cannot open FunctionFS bulk endpoints: {e}; retrying");
+                drop(ep0_reader);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        // AOSP pauses here (PropertyMonitor) until the property is no longer true; setting it
+        // while an interface is already bound does nothing.
+        if usb_disabled().await {
+            debug!("pausing USB due to {USB_DISABLED_PROP}");
+            while usb_disabled().await {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            debug!("resuming USB");
+        }
+
+        let mut state = FfsMonitorState::default();
         let mut link: Option<UsbLinkHandle> = None;
         loop {
-            let ev = match ep0_reader.next_event().await {
+            let next = ep0_reader.next_event();
+            let ev = match state.poll_timeout() {
+                Some(t) => match tokio::time::timeout(t, next).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        warn!("timed out while waiting for FUNCTIONFS_BIND, trying again");
+                        break;
+                    }
+                },
+                None => next.await,
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(e) => {
-                    debug!("USB FunctionFS ep0 closed: {e}");
+                    warn!("USB FunctionFS ep0 closed: {e}");
                     break;
                 }
             };
             debug!(event = ?ev.event_type, "USB FunctionFS ep0 event");
-            match ev.event_type {
-                UsbFfsEventType::Enable => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                    match mgr.open_bulk_transport() {
+            match state.on_event(ev.event_type) {
+                FfsMonitorAction::Continue => {}
+                FfsMonitorAction::Restart => break,
+                FfsMonitorAction::StartWorker => {
+                    let Some((ep1, ep2)) = bulk.take() else {
+                        break;
+                    };
+                    match adb_transport::try_from_ffs_endpoints(ep1, ep2) {
                         Ok((r, w)) => link = Some(UsbLinkHandle::spawn(r, w, deps.clone())),
-                        Err(e) => warn!("failed to open FunctionFS bulk endpoints: {e}"),
+                        Err(e) => {
+                            warn!("failed to start FunctionFS bulk I/O: {e}");
+                            break;
+                        }
                     }
                 }
-                UsbFfsEventType::Disable => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                }
-                UsbFfsEventType::Unbind => {
-                    if let Some(l) = link.take() {
-                        l.stop().await;
-                    }
-                    break;
-                }
-                // `Ep0EventReader` already acks SETUP requests directly on the ep0 thread.
-                UsbFfsEventType::Setup
-                | UsbFfsEventType::Bind
-                | UsbFfsEventType::Suspend
-                | UsbFfsEventType::Resume => {}
             }
         }
         if let Some(l) = link.take() {
             l.stop().await;
         }
+        drop(bulk);
         drop(ep0_reader);
-        // Re-open ep0 promptly: init (re)binds the UDC as soon as descriptors are written.
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

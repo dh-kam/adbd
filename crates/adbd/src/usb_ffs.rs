@@ -573,9 +573,9 @@ impl UsbFfsManager {
         .await;
     }
 
-    pub fn open_bulk_transport(
-        &self,
-    ) -> io::Result<(adb_transport::UsbFfsReader, adb_transport::UsbFfsWriter)> {
+    /// Open the `ep1` (bulk-out, read) / `ep2` (bulk-in, write) endpoint files. AOSP
+    /// `open_functionfs` does this right after writing the descriptors, before `FUNCTIONFS_BIND`.
+    pub fn open_bulk_files(&self) -> io::Result<(std::fs::File, std::fs::File)> {
         let ep1 = std::fs::OpenOptions::new()
             .read(true)
             .open(self.config.base_path.join("ep1"))?;
@@ -583,13 +583,128 @@ impl UsbFfsManager {
             .write(true)
             .open(self.config.base_path.join("ep2"))?;
         debug!(base = ?self.config.base_path, "opened USB FunctionFS ep1/ep2 bulk endpoints");
+        Ok((ep1, ep2))
+    }
+
+    pub fn open_bulk_transport(
+        &self,
+    ) -> io::Result<(adb_transport::UsbFfsReader, adb_transport::UsbFfsWriter)> {
+        let (ep1, ep2) = self.open_bulk_files()?;
         adb_transport::try_from_ffs_endpoints(ep1, ep2)
+    }
+}
+
+/// What the FunctionFS monitor does after an `ep0` event (AOSP `UsbFfsConnection::StartMonitor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfsMonitorAction {
+    /// Keep monitoring.
+    Continue,
+    /// `FUNCTIONFS_ENABLE` after `BIND`: start the bulk I/O worker (the transport goes online).
+    StartWorker,
+    /// Tear the connection down: close `ep0`/`ep1`/`ep2` and re-open + re-initialize FunctionFS.
+    Restart,
+}
+
+/// AOSP monitor-thread state (`bound`, `enabled`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FfsMonitorState {
+    pub bound: bool,
+    pub enabled: bool,
+}
+
+impl FfsMonitorState {
+    /// Poll timeout: AOSP waits 1s for the first `FUNCTIONFS_BIND`, then forever.
+    pub fn poll_timeout(&self) -> Option<std::time::Duration> {
+        (!self.bound).then(|| std::time::Duration::from_secs(1))
+    }
+
+    /// Apply one `ep0` event exactly like AOSP's monitor `switch`.
+    pub fn on_event(&mut self, ev: UsbFfsEventType) -> FfsMonitorAction {
+        use FfsMonitorAction::*;
+        match ev {
+            UsbFfsEventType::Bind => {
+                if self.bound {
+                    tracing::warn!("received FUNCTIONFS_BIND while already bound?");
+                    return Restart;
+                }
+                if self.enabled {
+                    tracing::warn!("received FUNCTIONFS_BIND while already enabled?");
+                    return Restart;
+                }
+                self.bound = true;
+                Continue
+            }
+            UsbFfsEventType::Enable => {
+                if !self.bound {
+                    tracing::warn!("received FUNCTIONFS_ENABLE while not bound?");
+                    return Restart;
+                }
+                if self.enabled {
+                    tracing::warn!("received FUNCTIONFS_ENABLE while already enabled?");
+                    return Restart;
+                }
+                self.enabled = true;
+                StartWorker
+            }
+            UsbFfsEventType::Disable => {
+                if !self.bound {
+                    tracing::warn!("received FUNCTIONFS_DISABLE while not bound?");
+                }
+                if !self.enabled {
+                    tracing::warn!("received FUNCTIONFS_DISABLE while not enabled?");
+                }
+                self.enabled = false;
+                Restart
+            }
+            UsbFfsEventType::Unbind => {
+                if self.enabled {
+                    tracing::warn!("received FUNCTIONFS_UNBIND while still enabled?");
+                }
+                if !self.bound {
+                    tracing::warn!("received FUNCTIONFS_UNBIND when not bound?");
+                }
+                self.bound = false;
+                Restart
+            }
+            // SETUP is acked on the ep0 thread; SUSPEND/RESUME are ignored upstream.
+            UsbFfsEventType::Setup | UsbFfsEventType::Suspend | UsbFfsEventType::Resume => Continue,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffs_monitor_state_machine_matches_aosp() {
+        use FfsMonitorAction::*;
+        use UsbFfsEventType::*;
+        let mut st = FfsMonitorState::default();
+        assert_eq!(st.poll_timeout(), Some(std::time::Duration::from_secs(1)));
+        assert_eq!(st.on_event(Setup), Continue);
+        assert_eq!(st.on_event(Bind), Continue);
+        assert_eq!(st.poll_timeout(), None);
+        assert_eq!(st.on_event(Suspend), Continue);
+        assert_eq!(st.on_event(Resume), Continue);
+        assert_eq!(st.on_event(Enable), StartWorker);
+        assert_eq!(st.on_event(Disable), Restart);
+
+        // ENABLE before BIND, double BIND, double ENABLE: restart.
+        assert_eq!(FfsMonitorState::default().on_event(Enable), Restart);
+        let mut st = FfsMonitorState::default();
+        st.on_event(Bind);
+        assert_eq!(st.on_event(Bind), Restart);
+        let mut st = FfsMonitorState::default();
+        st.on_event(Bind);
+        st.on_event(Enable);
+        assert_eq!(st.on_event(Enable), Restart);
+        // UNBIND always restarts.
+        let mut st = FfsMonitorState::default();
+        st.on_event(Bind);
+        assert_eq!(st.on_event(Unbind), Restart);
+        assert!(!st.bound);
+    }
 
     #[test]
     fn v1_descriptor_layout_matches_aosp() {
