@@ -324,6 +324,52 @@ struct Config {
     fallback_output: Option<PathBuf>,
     ipc: Option<Arc<RecoveryIpc>>,
     rescue: bool,
+    /// AOSP `get_connection_string()` payload sent in our `CNXN` reply.
+    banner: Vec<u8>,
+}
+
+/// AOSP `INITIAL_DELAYED_ACK_BYTES` (adb.h): the receive window granted in the `OKAY` answering
+/// an `OPEN` when delayed acks are in use.
+const INITIAL_DELAYED_ACK_BYTES: u32 = 32 * 1024 * 1024;
+
+/// AOSP `adb_device_banner` as set by minadbd `main()`.
+fn device_banner(rescue: bool) -> &'static str {
+    if rescue { "rescue" } else { "sideload" }
+}
+
+/// AOSP `get_connection_string()` for a device build: minadbd links libadbd unmodified, so the
+/// `CNXN` banner carries the same `ro.product.*` properties and the device
+/// `supported_features()` (which always includes `delayed_ack`) as adbd.
+fn connection_string(rescue: bool, name: &str, model: &str, device: &str) -> String {
+    format!(
+        "{}::ro.product.name={name};ro.product.model={model};ro.product.device={device};features={}",
+        device_banner(rescue),
+        adb_proto::features::HOST_FEATURES.join(",")
+    )
+}
+
+/// Read the banner properties (empty when unset, like `GetProperty(prop, "")`) and build the
+/// connection string. Like AOSP `send_connect` (LOG(FATAL)), a banner over `MAX_PAYLOAD_V1`
+/// is refused: CNXN payloads are limited before the peer's max payload is known.
+async fn build_connection_banner(rescue: bool) -> Result<Vec<u8>, String> {
+    let prop = |k: &'static str| async move {
+        adbd::android_os::get_android_property(k)
+            .await
+            .unwrap_or_default()
+    };
+    let banner = connection_string(
+        rescue,
+        &prop("ro.product.name").await,
+        &prop("ro.product.model").await,
+        &prop("ro.product.device").await,
+    );
+    if banner.len() > adb_proto::MAX_PAYLOAD_V1 as usize {
+        return Err(format!(
+            "Connection banner is too long (length = {})",
+            banner.len()
+        ));
+    }
+    Ok(banner.into_bytes())
 }
 
 /// What the main loop should do after a service finished.
@@ -339,6 +385,9 @@ struct Session {
     skip_checksum: bool,
     max_payload: usize,
     next_local_id: u32,
+    /// AOSP `atransport::SupportsDelayedAck()`: the host's CNXN advertised `delayed_ack` (and
+    /// we always do, like a device build of libadbd).
+    delayed_ack: bool,
     cfg: Arc<Config>,
 }
 
@@ -395,9 +444,18 @@ impl Session {
         self.writer.flush().await.map_err(io_err)
     }
 
-    async fn okay(&mut self, local: u32, peer: u32) -> io::Result<()> {
-        let p = Packet::okay(local, peer, None, self.skip_checksum);
+    /// `OKAY` acknowledging `acked` received bytes (AOSP `send_ready(..., bytes_flushed)`);
+    /// the byte count is only carried when delayed acks are in use.
+    async fn okay(&mut self, local: u32, peer: u32, acked: u32) -> io::Result<()> {
+        let ack = self.delayed_ack.then_some(acked);
+        let p = Packet::okay(local, peer, ack, self.skip_checksum);
         self.send(&p).await
+    }
+
+    /// `OKAY` answering an `OPEN` (AOSP `handle_packet` A_OPEN: `INITIAL_DELAYED_ACK_BYTES`
+    /// window with delayed acks, otherwise a bare `OKAY`).
+    async fn open_okay(&mut self, local: u32, peer: u32) -> io::Result<()> {
+        self.okay(local, peer, INITIAL_DELAYED_ACK_BYTES).await
     }
 
     async fn close(&mut self, local: u32, peer: u32) -> io::Result<()> {
@@ -424,12 +482,7 @@ impl Session {
             A_VERSION_MIN
         };
         let max_payload = MAX_PAYLOAD.min(host_max_payload.max(adb_proto::MAX_PAYLOAD_V1));
-        let banner: &[u8] = if self.cfg.rescue {
-            b"rescue::\0"
-        } else {
-            b"sideload::\0"
-        };
-        Packet::cnxn(version, max_payload, banner.to_vec())
+        Packet::cnxn(version, max_payload, self.cfg.banner.clone())
     }
 }
 
@@ -447,6 +500,7 @@ async fn run_session(
         skip_checksum: true,
         max_payload: adb_proto::MAX_PAYLOAD_V1 as usize,
         next_local_id: 1,
+        delayed_ack: false,
         cfg,
     };
 
@@ -469,6 +523,9 @@ async fn run_session(
         let legacy = p.header.arg0 < A_VERSION_SKIP_CHECKSUM;
         s.skip_checksum = !legacy;
         verify.store(legacy, Ordering::Relaxed);
+        s.delayed_ack = adb_proto::features::DeviceBanner::parse(&p.payload)
+            .features
+            .contains(adb_proto::features::FEATURE_DELAYED_ACK);
         let reply = s.cnxn_reply(p.header.arg0, p.header.arg1);
         s.max_payload = reply.header.arg1 as usize;
         reply
@@ -549,7 +606,7 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
                 return Ok(Next::Continue);
             }
         };
-        s.okay(local_id, peer_id).await?;
+        s.open_okay(local_id, peer_id).await?;
         match run_command(s.cfg.ipc.as_ref(), cmd).await {
             Some(Ok(status)) => info!(?cmd, status, "reboot command sent to recovery"),
             Some(Err(e)) => warn!(?cmd, "reboot command failed: {e}"),
@@ -561,7 +618,7 @@ async fn dispatch_service(s: &mut Session, open: &Packet) -> io::Result<Next> {
 
     if s.cfg.rescue {
         if let Some(prop) = dest.strip_prefix("rescue-getprop:") {
-            s.okay(local_id, peer_id).await?;
+            s.open_okay(local_id, peer_id).await?;
             let value = rescue_getprop(prop).await;
             s.write_data(local_id, peer_id, value.as_bytes()).await?;
             // AOSP `RescueGetpropHostService`: after writing the reply, ping recovery with
@@ -709,7 +766,7 @@ async fn rescue_wipe(s: &mut Session, local_id: u32, peer_id: u32, args: &str) -
         let _ = s.close(0, peer_id).await;
         return Ok(Next::Exit(EXIT_HOST_COMMAND_ARGUMENT_ERROR));
     };
-    s.okay(local_id, peer_id).await?;
+    s.open_okay(local_id, peer_id).await?;
     let ok = matches!(
         run_command(s.cfg.ipc.as_ref(), MinadbdCommand::WipeData).await,
         Some(Ok(STATUS_SUCCESS))
@@ -790,7 +847,7 @@ async fn sideload_service(
     let mount_point = s.cfg.mount_point.clone();
     let res = match mount_dev_fuse_readonly_with_max_read(&mount_point, block_size) {
         Ok(fuse_fd) => {
-            s.okay(local_id, peer_id).await?;
+            s.open_okay(local_id, peer_id).await?;
             info!(
                 ?mount_point,
                 "mounted pure-Rust /dev/fuse sideload filesystem"
@@ -799,7 +856,7 @@ async fn sideload_service(
         }
         Err(e) => match s.cfg.fallback_output.clone() {
             Some(out_path) => {
-                s.okay(local_id, peer_id).await?;
+                s.open_okay(local_id, peer_id).await?;
                 warn!(
                     ?mount_point,
                     "cannot mount /dev/fuse ({e}); test mode: streaming into {out_path:?}"
@@ -1053,7 +1110,7 @@ async fn fetch_single_block(
             Command::Wrte if pkt.header.arg1 == local_id => {
                 let take = pkt.payload.len().min(expected - buf.len());
                 buf.extend_from_slice(&pkt.payload[..take]);
-                s.okay(local_id, peer_id).await?;
+                s.okay(local_id, peer_id, pkt.payload.len() as u32).await?;
             }
             Command::Clse if pkt.header.arg1 == local_id => {
                 return Err(io::Error::new(
@@ -1138,7 +1195,16 @@ async fn main() {
         }
     }
     let ipc = RecoveryIpc::new(cli.socket_fd);
+    let banner = match build_connection_banner(cli.rescue).await {
+        Ok(b) => b,
+        Err(e) => {
+            // AOSP `send_connect`: LOG(FATAL).
+            error!("{e}");
+            std::process::abort();
+        }
+    };
     let cfg = Arc::new(Config {
+        banner,
         mount_point: cli.mount_point.clone(),
         fallback_output: cli.fallback_output.clone(),
         ipc: ipc.clone(),
@@ -1366,6 +1432,21 @@ mod tests {
         assert_eq!(ipc.run_command(MinadbdCommand::WipeData).await.unwrap(), 0);
         assert_eq!(peer.join().unwrap(), vec![9, 8]);
         drop(min);
+    }
+
+    #[test]
+    fn connection_string_matches_aosp_format() {
+        let b = connection_string(false, "n", "m", "d");
+        assert_eq!(
+            b,
+            format!(
+                "sideload::ro.product.name=n;ro.product.model=m;ro.product.device=d;features={}",
+                adb_proto::features::HOST_FEATURES.join(",")
+            )
+        );
+        assert!(connection_string(true, "", "", "").starts_with("rescue::ro.product.name=;"));
+        assert!(b.ends_with(",delayed_ack"), "device supported_features() ends with delayed_ack");
+        assert!(b.len() <= adb_proto::MAX_PAYLOAD_V1 as usize);
     }
 
     #[test]
