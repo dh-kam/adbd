@@ -335,37 +335,15 @@ pub async fn handle_abb_service(service_req: &str, is_v2: bool, stream: DeviceSt
             "install-write" => {
                 let expected_size = parse_dash_s_size(&args[2..]);
                 let mut bytes_count = 0usize;
-                let mut inbound_buf = Vec::new();
+                let mut decoder = crate::service::ShellV2Input::default();
                 'read_loop: while let Some(chunk) = stream_r.recv().await {
                     if is_v2 {
-                        inbound_buf.extend_from_slice(&chunk);
-                        while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
-                            let hdr_bytes: [u8; 5] = inbound_buf[..5].try_into().unwrap();
-                            if let Ok((id, length)) = adb_proto::decode_shell_header(&hdr_bytes) {
-                                if (length as usize) > adb_proto::MAX_PAYLOAD_LIMIT {
-                                    inbound_buf.drain(..1);
-                                    continue;
-                                }
-                                let Some(data_end) = 5usize.checked_add(length as usize) else {
-                                    inbound_buf.drain(..1);
-                                    continue;
-                                };
-                                if inbound_buf.len() >= data_end {
-                                    match id {
-                                        ShellPacketId::Stdin => {
-                                            bytes_count += length as usize;
-                                        }
-                                        ShellPacketId::CloseStdin => {
-                                            break 'read_loop;
-                                        }
-                                        _ => {}
-                                    }
-                                    inbound_buf.drain(..data_end);
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                inbound_buf.drain(..1);
+                        let mut input: &[u8] = &chunk;
+                        while let Some(ev) = decoder.next(&mut input) {
+                            match ev {
+                                crate::service::ShellV2In::Stdin(data) => bytes_count += data.len(),
+                                crate::service::ShellV2In::CloseStdin => break 'read_loop,
+                                crate::service::ShellV2In::WindowSize(_) => {}
                             }
                         }
                     } else {
@@ -439,6 +417,61 @@ pub async fn handle_abb_service(service_req: &str, is_v2: bool, stream: DeviceSt
     }
 }
 
+/// Host input chunks (one per `WRTE`).
+trait ChunkSource: Send {
+    fn next_chunk(&mut self) -> impl std::future::Future<Output = Option<Bytes>> + Send;
+}
+
+impl ChunkSource for crate::stream::DeviceStreamRead {
+    fn next_chunk(&mut self) -> impl std::future::Future<Output = Option<Bytes>> + Send {
+        self.recv()
+    }
+}
+
+/// Forward host input to the child's stdin until the host closes the stream (returns `true`),
+/// or stdin ends first (`kIdCloseStdin`, or the child closed its end: `false`).
+///
+/// For `abb:` (shell_v2) the payload is streamed as it arrives like AOSP `ShellProtocol::Read`
+/// and the subprocess stdin forwarding: bytes reach the child before the whole packet has been
+/// received, and unknown packet ids are skipped. `abb_exec:` input is raw.
+async fn forward_stdin<W>(
+    src: &mut impl ChunkSource,
+    w: Option<W>,
+    is_v2: bool,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use crate::service::{ShellV2In, ShellV2Input};
+    let Some(mut w) = w else { return false };
+    let mut decoder = ShellV2Input::default();
+    while let Some(chunk) = src.next_chunk().await {
+        if !is_v2 {
+            if w.write_all(&chunk).await.is_err() {
+                return false;
+            }
+            continue;
+        }
+        let mut input: &[u8] = &chunk;
+        while let Some(ev) = decoder.next(&mut input) {
+            match ev {
+                ShellV2In::Stdin(data) => {
+                    if w.write_all(data).await.is_err() || w.flush().await.is_err() {
+                        // Child closed stdin (EPIPE): do NOT abort the child; the caller
+                        // keeps draining until the real peer CLSE.
+                        return false;
+                    }
+                }
+                // Returning drops the writer, which closes the pipe fd (on Unix
+                // `AsyncWriteExt::shutdown` is a no-op on pipes).
+                ShellV2In::CloseStdin => return false,
+                ShellV2In::WindowSize(_) => {}
+            }
+        }
+    }
+    true
+}
+
 async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: DeviceStream) {
     let (mut stream_r, stream_w) = stream.split();
     let mut cmd = tokio::process::Command::new(bin);
@@ -485,67 +518,7 @@ async fn run_native_abb_binary(bin: &str, args: &[&str], is_v2: bool, stream: De
     let (peer_closed_tx, mut peer_closed_rx) = tokio::sync::oneshot::channel::<()>();
 
     let in_task = tokio::spawn(async move {
-        let mut w = stdin.take();
-        let mut peer_clse = true;
-        if w.is_some() {
-            let mut inbound_buf = Vec::new();
-            'recv_loop: while let Some(chunk) = stream_r.recv().await {
-                if is_v2 {
-                    inbound_buf.extend_from_slice(&chunk);
-                    while inbound_buf.len() >= adb_proto::SHELL_HEADER_SIZE {
-                        let hdr: &[u8; 5] = inbound_buf[..5].try_into().unwrap();
-                        if let Ok((id, len)) = adb_proto::decode_shell_header(hdr) {
-                            let Some(data_end) = 5usize.checked_add(len as usize) else {
-                                peer_clse = false;
-                                break 'recv_loop;
-                            };
-                            if inbound_buf.len() >= data_end {
-                                match id {
-                                    ShellPacketId::Stdin => {
-                                        if let Some(ref mut writer) = w
-                                            && (writer
-                                                .write_all(&inbound_buf[5..data_end])
-                                                .await
-                                                .is_err()
-                                                || writer.flush().await.is_err())
-                                        {
-                                            // Child closed stdin (EPIPE): do NOT abort child;
-                                            // keep draining `stream_r` until real peer CLSE.
-                                            w = None;
-                                            peer_clse = false;
-                                            break 'recv_loop;
-                                        }
-                                    }
-                                    ShellPacketId::CloseStdin => {
-                                        // Drop `ChildStdin` to actually close the pipe fd (on Unix
-                                        // `AsyncWriteExt::shutdown` is a no-op on pipes!).
-                                        drop(w.take());
-                                        peer_clse = false;
-                                        break 'recv_loop;
-                                    }
-                                    _ => {}
-                                }
-                                inbound_buf.drain(..data_end);
-                            } else {
-                                break;
-                            }
-                        } else {
-                            peer_clse = false;
-                            break 'recv_loop;
-                        }
-                    }
-                } else if let Some(ref mut writer) = w
-                    && writer.write_all(&chunk).await.is_err()
-                {
-                    w = None;
-                    peer_clse = false;
-                    break;
-                }
-            }
-            drop(w.take());
-        } else {
-            peer_clse = false;
-        }
+        let peer_clse = forward_stdin(&mut stream_r, stdin.take(), is_v2).await;
         if !peer_clse {
             while stream_r.recv().await.is_some() {}
         }
@@ -976,5 +949,76 @@ mod tests {
             abb.send_command(&huge).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
         );
+    }
+
+    impl ChunkSource for tokio::sync::mpsc::UnboundedReceiver<Bytes> {
+        fn next_chunk(&mut self) -> impl std::future::Future<Output = Option<Bytes>> + Send {
+            self.recv()
+        }
+    }
+
+    /// `abb:` stdin is streamed: payload bytes of a partially received shell_v2 packet reach
+    /// the child immediately, packets split across WRTEs (even inside the header) work, unknown
+    /// ids are skipped, and `kIdCloseStdin` closes the child's stdin.
+    #[tokio::test]
+    async fn abb_v2_stdin_is_streamed_incrementally() {
+        use adb_proto::{ShellPacketId, encode_shell_header};
+        use tokio::io::AsyncReadExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let (child_in, mut child_out) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(async move {
+            forward_stdin(&mut rx, Some(child_in), true).await
+        });
+        let read_exact = async |out: &mut tokio::io::DuplexStream, n: usize| {
+            let mut buf = vec![0u8; n];
+            tokio::time::timeout(std::time::Duration::from_secs(5), out.read_exact(&mut buf))
+                .await
+                .expect("stdin bytes were not forwarded before the packet completed")
+                .unwrap();
+            buf
+        };
+
+        // A 1 MiB stdin packet: only the header and the first 3 bytes have arrived.
+        let mut first = encode_shell_header(ShellPacketId::Stdin, 1 << 20).to_vec();
+        first.extend_from_slice(b"abc");
+        tx.send(Bytes::from(first)).unwrap();
+        assert_eq!(read_exact(&mut child_out, 3).await, b"abc");
+        tx.send(Bytes::from(vec![b'x'; (1 << 20) - 3])).unwrap();
+        assert_eq!(read_exact(&mut child_out, (1 << 20) - 3).await, vec![b'x'; (1 << 20) - 3]);
+
+        // Header split across WRTEs, then an unknown packet id (skipped), then more stdin.
+        let hdr = encode_shell_header(ShellPacketId::Stdin, 4);
+        tx.send(Bytes::copy_from_slice(&hdr[..2])).unwrap();
+        let mut rest = hdr[2..].to_vec();
+        rest.extend_from_slice(b"wxyz");
+        rest.extend_from_slice(&[42, 2, 0, 0, 0, b'?', b'?']);
+        rest.extend_from_slice(&encode_shell_header(ShellPacketId::Stdin, 2));
+        rest.extend_from_slice(b"ok");
+        tx.send(Bytes::from(rest)).unwrap();
+        assert_eq!(read_exact(&mut child_out, 6).await, b"wxyzok");
+
+        // kIdCloseStdin: stdin is closed (EOF for the child) and the host stream stays open.
+        tx.send(Bytes::copy_from_slice(&encode_shell_header(ShellPacketId::CloseStdin, 0))).unwrap();
+        assert!(!task.await.unwrap());
+        let mut tail = Vec::new();
+        child_out.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+    }
+
+    /// `abb_exec:` input is raw; the host closing the stream is reported as a peer close.
+    #[tokio::test]
+    async fn abb_exec_stdin_is_raw() {
+        use tokio::io::AsyncReadExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let (child_in, mut child_out) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            forward_stdin(&mut rx, Some(child_in), false).await
+        });
+        tx.send(Bytes::from_static(b"\x01\x05\x00raw")).unwrap();
+        drop(tx);
+        assert!(task.await.unwrap());
+        let mut got = Vec::new();
+        child_out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"\x01\x05\x00raw");
     }
 }
