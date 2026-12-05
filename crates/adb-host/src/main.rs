@@ -690,17 +690,68 @@ fn print_aosp_version() {
     }
 }
 
-/// Map AOSP `$ADB_TRACE` (e.g. `all`, `adb,usb,transport`) to a tracing filter.
-fn trace_filter(is_server: bool) -> EnvFilter {
+/// AOSP `setup_trace_mask` tags (`adb_trace.cpp`) and the radb modules each one enables.
+const ADB_TRACE_TAGS: &[(&str, &[&str])] = &[
+    ("adb", &["radb", "adb_host::client", "adb_host::server", "adb_host::manager"]),
+    ("sockets", &["adb_host::server", "adb_host::forward", "adb_host::socket_spec"]),
+    ("packets", &["adb_proto::packet", "adb_transport"]),
+    ("rwx", &["adb_transport", "adb_host::device"]),
+    ("usb", &["adb_host::usb_monitor", "adb_transport::usb", "nusb"]),
+    ("sync", &["adb_host::sync", "adb_proto::sync"]),
+    ("sysdeps", &["adb_host::socket_spec", "adb_transport::tcp", "adb_transport::unix"]),
+    ("transport", &["adb_host::device", "adb_host::manager", "adb_host::emulator", "adb_transport"]),
+    ("jdwp", &["radb", "adb_host::client"]),
+    ("services", &["adb_host::server", "adb_host::client"]),
+    ("auth", &["adb_proto::auth", "adb_host::device", "adb_host::pairing", "adb_proto::pairing"]),
+    ("fdevent", &["adb_host::scheduler", "adb_proto::scheduler"]),
+    ("shell", &["adb_host::shell", "adb_proto::shell"]),
+    ("incremental", &["adb_host::incremental", "adb_host::install"]),
+    ("mdns", &["adb_host::mdns"]),
+    ("mdns-stack", &["mdns_sd"]),
+];
+
+/// AOSP `$ADB_TRACE` (`1`/`all`, or tags separated by spaces/commas such as `adb,usb transport`)
+/// as `EnvFilter` directives on top of `base`: each tag turns on full tracing for its modules.
+/// Returns the directives (`None` when no known tag is set) and the unknown tags.
+fn adb_trace_directives(setting: &str, base: &str) -> (Option<String>, Vec<String>) {
+    let mut modules: Vec<&str> = Vec::new();
+    let mut unknown = Vec::new();
+    for elem in setting.split([',', ' ']).filter(|e| !e.is_empty()) {
+        if elem == "1" || elem == "all" {
+            let all = "info,radb=trace,adb_host=trace,adb_proto=trace,adb_transport=trace,mdns_sd=debug";
+            return (Some(all.to_string()), unknown);
+        }
+        match ADB_TRACE_TAGS.iter().find(|(t, _)| *t == elem) {
+            Some((_, mods)) => {
+                for m in *mods {
+                    if !modules.contains(m) {
+                        modules.push(m);
+                    }
+                }
+            }
+            None => unknown.push(elem.to_string()),
+        }
+    }
+    if modules.is_empty() {
+        return (None, unknown);
+    }
+    let mut d = base.to_string();
+    for m in modules {
+        d.push_str(&format!(",{m}=trace"));
+    }
+    (Some(d), unknown)
+}
+
+/// Tracing filter: `$RUST_LOG` wins, else AOSP `$ADB_TRACE` tags, else `info` for the server and
+/// `warn` for the client. Unknown trace tags are returned for reporting once logging is up.
+fn trace_filter(is_server: bool) -> (EnvFilter, Vec<String>) {
     if let Ok(f) = EnvFilter::try_from_default_env() {
-        return f;
+        return (f, Vec::new());
     }
-    match std::env::var("ADB_TRACE") {
-        Ok(t) if t.contains("all") || t.contains('1') => EnvFilter::new("debug"),
-        Ok(t) if !t.is_empty() => EnvFilter::new("info"),
-        _ if is_server => EnvFilter::new("info"),
-        _ => EnvFilter::new("warn"),
-    }
+    let base = if is_server { "info" } else { "warn" };
+    let setting = std::env::var("ADB_TRACE").unwrap_or_default();
+    let (directives, unknown) = adb_trace_directives(&setting, base);
+    (EnvFilter::new(directives.as_deref().unwrap_or(base)), unknown)
 }
 
 fn print_help() {
@@ -716,10 +767,15 @@ async fn main() {
         Ok(x) => x,
         Err(m) => usage_error(&m),
     };
+    let (filter, unknown_trace_tags) = trace_filter(g.is_server || g.is_daemon || g.no_daemon);
     tracing_subscriber::fmt()
-        .with_env_filter(trace_filter(g.is_server || g.is_daemon || g.no_daemon))
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    for tag in unknown_trace_tags {
+        // AOSP `setup_trace_mask`: LOG(ERROR) << "Unknown trace flag: " << elem.
+        tracing::error!("Unknown trace flag: {tag}");
+    }
 
     let addr = resolve_server_addr(&g, &|k| std::env::var(k).ok()).unwrap_or_else(|m| usage_error(&m));
     let server_start =
@@ -2510,6 +2566,26 @@ mod tests {
         }
         let gl = Globals { socket: Some("foo:bar".into()), ..Default::default() };
         assert!(resolve_server_addr(&gl, &none).unwrap_err().ends_with("unknown socket specification: foo:bar"));
+    }
+
+    #[test]
+    fn adb_trace_tags_map_to_module_filters() {
+        assert_eq!(adb_trace_directives("", "warn"), (None, vec![]));
+        let (d, u) = adb_trace_directives("usb,sync bogus", "warn");
+        assert_eq!(
+            d.as_deref(),
+            Some("warn,adb_host::usb_monitor=trace,adb_transport::usb=trace,nusb=trace,adb_host::sync=trace,adb_proto::sync=trace")
+        );
+        assert_eq!(u, vec!["bogus".to_string()]);
+        assert_eq!(adb_trace_directives("bogus", "info"), (None, vec!["bogus".to_string()]));
+        for all in ["1", "all", "adb,all"] {
+            assert!(adb_trace_directives(all, "warn").0.unwrap().contains("adb_host=trace"));
+        }
+        for (tag, _) in ADB_TRACE_TAGS {
+            let d = adb_trace_directives(tag, "info").0.unwrap();
+            assert!(EnvFilter::try_new(&d).is_ok(), "{d}");
+        }
+        assert_eq!(ADB_TRACE_TAGS.len(), 16);
     }
 
     #[test]
