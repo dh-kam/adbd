@@ -763,10 +763,70 @@ async fn connect_vsock(_cid: u32, _port: u32) -> io::Result<AsyncRawFdStream> {
     ))
 }
 
-/// Open a `dev:`/`dev-raw:` endpoint. The canonical path must live under `/dev/` and refer to a
-/// character device; it is opened with `O_NOFOLLOW | O_CLOEXEC | O_NOCTTY` and re-validated
-/// with `fstat` (rejecting regular files, FIFOs, sockets, block devices, ...).
+/// Open a `dev:`/`dev-raw:` endpoint (AOSP `daemon_service_to_fd`).
+///
+/// Upstream simply `open(path, O_RDWR | O_CLOEXEC)`s whatever it is given and lets DAC/SELinux
+/// decide. A root adbd (`adb root`, eng builds) does exactly that here, so block devices, regular
+/// files and paths outside `/dev` work as on stock adbd. A non-root adbd keeps a defence-in-depth
+/// policy: the canonical path must be a character device under `/dev/` that is not on the
+/// memory/watchdog/kmsg blocklist, opened with `O_NOFOLLOW` and re-validated with `fstat`.
+///
+/// `O_NOCTTY` is always added so a tty never becomes adbd's controlling terminal. For
+/// `dev-raw:`, like upstream, `tcgetattr` + `cfmakeraw` + `tcsetattr(TCSADRAIN)` must all succeed;
+/// a non-tty fails the open. Descriptors epoll cannot watch (regular files, block devices,
+/// `/dev/null`, ...) are served by blocking I/O threads instead of being rejected.
 fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpoint>> {
+    // SAFETY: geteuid has no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    open_dev_endpoint_as(path, raw_tty, is_root)
+}
+
+fn open_dev_endpoint_as(
+    path: &str,
+    raw_tty: bool,
+    unrestricted: bool,
+) -> io::Result<Box<dyn AsyncEndpoint>> {
+    use std::ffi::CString;
+    let owned = if unrestricted {
+        let cpath =
+            CString::new(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: freshly opened descriptor we own.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    } else {
+        open_restricted_dev(path)?
+    };
+    if raw_tty {
+        // SAFETY: termios is plain data; the calls only touch our descriptor.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(owned.as_raw_fd(), &mut tio) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut tio);
+            if libc::tcsetattr(owned.as_raw_fd(), libc::TCSADRAIN, &tio) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    // Pollable descriptors (ttys, sockets, most char devices) use the async fd stream; epoll
+    // refuses regular files / block devices with EPERM.
+    let probe = owned.try_clone()?;
+    match AsyncRawFdStream::from_owned_fd(probe) {
+        Ok(stream) => Ok(Box::new(stream)),
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => blocking_fd_endpoint(owned),
+        Err(e) => Err(e),
+    }
+}
+
+/// Non-root `dev:` policy (see [`open_dev_endpoint`]).
+fn open_restricted_dev(path: &str) -> io::Result<OwnedFd> {
     use std::ffi::CString;
     if path.is_empty() || path.contains("..") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid dev path"));
@@ -781,8 +841,7 @@ fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpo
             "dev endpoint must be under /dev/",
         ));
     }
-    // Reject dangerous hardware/memory/watchdog character devices that should never be opened
-    // via ADB `dev:` forwarding.
+    // Reject dangerous hardware/memory/watchdog character devices.
     const BLOCKED_DEV_PREFIXES: &[&str] = &[
         "/dev/mem",
         "/dev/kmem",
@@ -802,10 +861,11 @@ fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpo
     }
     let cpath =
         CString::new(canonical_str).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: valid path; fstat on our own descriptor.
     unsafe {
         let fd = libc::open(
             cpath.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         );
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -821,15 +881,61 @@ fn open_dev_endpoint(path: &str, raw_tty: bool) -> io::Result<Box<dyn AsyncEndpo
                 "dev endpoint is not a character device",
             ));
         }
-        if raw_tty && libc::isatty(owned.as_raw_fd()) == 1 {
-            let mut tio: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(owned.as_raw_fd(), &mut tio) == 0 {
-                libc::cfmakeraw(&mut tio);
-                let _ = libc::tcsetattr(owned.as_raw_fd(), libc::TCSANOW, &tio);
-            }
-        }
-        Ok(Box::new(AsyncRawFdStream::from_owned_fd(owned)?))
+        Ok(owned)
     }
+}
+
+/// Serve a descriptor epoll cannot watch with two blocking threads bridged to an in-memory
+/// duplex pipe (upstream's fdevent loop would just read/write it synchronously).
+fn blocking_fd_endpoint(fd: OwnedFd) -> io::Result<Box<dyn AsyncEndpoint>> {
+    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Restore blocking mode (the async probe set O_NONBLOCK on the shared file description).
+    // SAFETY: fcntl on our own descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    let handle = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(theirs);
+    let mut file_r = std::fs::File::from(fd.try_clone()?);
+    let mut file_w = std::fs::File::from(fd);
+    let h = handle.clone();
+    std::thread::Builder::new()
+        .name("adbd-dev-rd".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match file_r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if h.block_on(wr.write_all(&buf[..n])).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = h.block_on(wr.shutdown());
+        })?;
+    std::thread::Builder::new()
+        .name("adbd-dev-wr".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match handle.block_on(rd.read(&mut buf)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if file_w.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok(Box::new(ours))
 }
 
 #[cfg(test)]
@@ -865,16 +971,55 @@ mod tests {
         // Regular file outside /dev
         let f = std::env::temp_dir().join(format!("radbd_dev_ep_{}", std::process::id()));
         std::fs::write(&f, b"x").unwrap();
-        assert!(connect_endpoint(&format!("dev:{}", f.display())).await.is_err());
+        // (Exercise the non-root policy directly: a root test run would open anything.)
+        assert!(open_restricted_dev(f.to_str().unwrap()).is_err());
         let _ = std::fs::remove_file(&f);
         // Directory under /dev
-        assert!(connect_endpoint("dev:/dev/").await.is_err());
+        assert!(open_restricted_dev("/dev/").is_err());
+        assert!(open_restricted_dev("/dev/fd/0/../../../etc/passwd").is_err());
         // Pollable character device is accepted (/dev/ptmx supports epoll; /dev/null doesn't).
         if std::path::Path::new("/dev/ptmx").exists() {
             assert!(connect_endpoint("dev:/dev/ptmx").await.is_ok());
         }
         // Symlink in /dev pointing elsewhere is resolved and rejected (e.g. /dev/fd -> /proc/...)
         assert!(connect_endpoint("dev:/dev/fd/0/../../../etc/passwd").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dev_endpoint_root_opens_any_path_like_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let f = std::env::temp_dir().join(format!("radbd_dev_root_{}", std::process::id()));
+        std::fs::write(&f, b"hello").unwrap();
+        let p = f.to_str().unwrap().to_string();
+        // Non-root policy rejects it; root opens the regular file and serves it via threads.
+        assert!(open_dev_endpoint_as(&p, false, false).is_err());
+        let p2 = p.clone();
+        let mut ep = tokio::task::spawn_blocking(move || open_dev_endpoint_as(&p2, false, true))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = Vec::new();
+        ep.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"hello");
+        drop(ep);
+        // dev-raw: on a non-tty fails (tcgetattr ENOTTY), even for root.
+        let p3 = p.clone();
+        let e = tokio::task::spawn_blocking(move || open_dev_endpoint_as(&p3, true, true))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTTY));
+        let _ = std::fs::remove_file(&f);
+        // Non-pollable character device (/dev/null) works through the blocking bridge.
+        let mut ep = tokio::task::spawn_blocking(|| open_dev_endpoint_as("/dev/null", false, false))
+            .await
+            .unwrap()
+            .unwrap();
+        ep.write_all(b"discarded").await.unwrap();
+        let mut buf = Vec::new();
+        ep.read_to_end(&mut buf).await.unwrap();
+        assert!(buf.is_empty());
     }
 
     #[tokio::test]
