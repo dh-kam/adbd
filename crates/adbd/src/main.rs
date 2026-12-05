@@ -238,14 +238,20 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
             } else if adbd::tradeinmode::is_in_tradein_evaluation_mode() {
                 tim_auth_bypass = true;
             }
-        } else if let Some(ref label) = cli.root_seclabel
-            && let Err(e) = adbd::android_os::apply_root_seclabel_or_reset(
-                label,
-                adbd::android_os::set_root_seclabel,
-                adbd::property::set_property_sync,
-            )
-        {
-            fatal(format!("failed to switch to root_seclabel {label}: {e}"));
+        } else {
+            // AOSP enters the minijail (supplementary groups only) on the root path too.
+            if let Err(e) = adbd::android_os::set_root_supplementary_groups() {
+                fatal(format!("failed to set adbd supplementary groups: {e}"));
+            }
+            if let Some(ref label) = cli.root_seclabel
+                && let Err(e) = adbd::android_os::apply_root_seclabel_or_reset(
+                    label,
+                    adbd::android_os::set_root_seclabel,
+                    adbd::property::set_property_sync,
+                )
+            {
+                fatal(format!("failed to switch to root_seclabel {label}: {e}"));
+            }
         }
     }
 

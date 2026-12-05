@@ -432,6 +432,29 @@ pub fn drop_privileges_to_shell(debuggable: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// AOSP `drop_privileges()` root path: the minijail is configured with the same supplementary
+/// groups as the shell path (`minijail_set_supplementary_gids(ADBD_SHELL_GROUPS)`) and entered
+/// even when adbd keeps root, so root adbd (and its `adb shell` children) carry exactly those
+/// groups instead of whatever init handed it. MUST be called while single-threaded.
+///
+/// Safe no-op if not running as root.
+pub fn set_root_supplementary_groups() -> io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        debug!("adbd not running as root; leaving supplementary groups unchanged");
+        return Ok(());
+    }
+    let gids: Vec<libc::gid_t> = ADBD_SHELL_GROUPS
+        .iter()
+        .map(|&g| g as libc::gid_t)
+        .collect();
+    // SAFETY: valid pointer/length pair.
+    if unsafe { libc::setgroups(gids.len() as _, gids.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// When adbd keeps root (`adb root` on userdebug / eng), switch to the `--root_seclabel` SELinux
 /// domain (e.g. `u:r:su:s0`) via `/proc/self/attr/current` (`setcon`). MUST be single-threaded.
 pub fn set_root_seclabel(label: &str) -> io::Result<()> {
@@ -687,6 +710,16 @@ mod root_seclabel_tests {
         assert!(!drop_privileges_policy(false, true, Some("false")));
         assert!(!drop_privileges_policy(false, false, None));
         assert!(drop_privileges_policy(true, true, None));
+    }
+
+    #[test]
+    fn root_supplementary_groups_is_noop_when_not_root() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // would really change the test process's groups
+        }
+        let before = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        set_root_supplementary_groups().unwrap();
+        assert_eq!(unsafe { libc::getgroups(0, std::ptr::null_mut()) }, before);
     }
 
     #[test]
