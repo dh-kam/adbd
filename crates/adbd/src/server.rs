@@ -1753,8 +1753,9 @@ async fn run_daemon_transport(
                         if let Some(proc) = jdwp_registry.get_process(pid).await {
                             let dev_stream =
                                 accept_open_stream(&ctx, local_id, peer_id, peer_ack).await;
+                            let reg = jdwp_registry.clone();
                             tokio::spawn(async move {
-                                crate::jdwp::handle_jdwp_attach(proc, dev_stream).await;
+                                crate::jdwp::handle_jdwp_attach(reg, proc, dev_stream).await;
                             });
                         } else {
                             scheduler.push_control(Packet::clse(0, peer_id));

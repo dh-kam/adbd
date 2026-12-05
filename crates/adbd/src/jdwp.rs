@@ -360,6 +360,25 @@ impl JdwpRegistry {
         }
     }
 
+    /// AOSP `CloseProcess` after a failed fd hand-off: drop this exact process entry (if it is
+    /// still registered), stop its watcher so the control socket closes, and notify listeners.
+    pub async fn close_process(&self, proc: &Arc<JdwpProcess>) {
+        let pid = proc.pid;
+        let removed = {
+            let mut map = self.processes.lock().await;
+            match map.get(&pid) {
+                Some(cur) if Arc::ptr_eq(&cur.proc, proc) => map.remove(&pid),
+                _ => None,
+            }
+        };
+        if let Some(mut old) = removed {
+            if let Some(h) = old.watcher.take() {
+                h.abort();
+            }
+            self.after_removal(pid, &old).await;
+        }
+    }
+
     /// AOSP `CloseProcess`: notify only the lists the process was part of.
     async fn after_removal(&self, pid: u32, old: &RegisteredJdwp) {
         if in_app_list(&old.entry)
@@ -1112,7 +1131,11 @@ pub async fn handle_jdwp_list(registry: JdwpRegistry, stream: DeviceStream) {
 /// finds no attachable VM (unknown, not debuggable, or frozen); otherwise the service is
 /// accepted (`OKAY`) before the fd reaches the VM (AOSP stages it until `@jdwp-control` is
 /// writable), and a failed hand-off closes the stream.
-pub async fn handle_jdwp_attach(proc: Arc<JdwpProcess>, stream: DeviceStream) {
+pub async fn handle_jdwp_attach(
+    registry: JdwpRegistry,
+    proc: Arc<JdwpProcess>,
+    stream: DeviceStream,
+) {
     let (host_side, mut app_side) = match UnixStream::pair() {
         Ok(p) => p,
         Err(_) => {
@@ -1140,7 +1163,9 @@ pub async fn handle_jdwp_attach(proc: Arc<JdwpProcess>, stream: DeviceStream) {
             };
             drop(app_side);
             if let Err(e) = pass_res {
+                // AOSP jdwp_process_event: a failed SendFileDescriptors closes the process.
                 debug!(pid = proc.pid, "SCM_RIGHTS fd pass failed: {e}");
+                registry.close_process(&proc).await;
                 stream.close().await;
                 return;
             }
