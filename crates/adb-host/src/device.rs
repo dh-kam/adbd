@@ -438,10 +438,26 @@ pub enum ConnectOutcome {
     PendingApproval(PendingAuthApproval),
 }
 
-/// STLS can only be honoured on a plain TCP link: TLS runs over the reunited `TcpStream`.
-/// (vsock / `localfilesystem:` transports are refused rather than silently left in plaintext.)
+/// STLS can be honoured on any socket transport (TCP, vsock, `localfilesystem:`): TLS runs
+/// over the reunited byte stream, like AOSP `FdConnection::DoTlsHandshake`. USB cannot (AOSP
+/// `UsbConnection::DoTlsHandshake`: "Not supported yet").
 fn supports_tls_upgrade(r: &PacketReader, w: &PacketWriter) -> bool {
-    matches!((r, w), (PacketReader::Tcp(_), PacketWriter::Tcp(_)))
+    adb_transport::is_byte_stream(r, w)
+}
+
+/// Run the client side of the TLS handshake over a socket transport's byte stream.
+async fn upgrade_transport_to_tls(
+    r: PacketReader,
+    w: PacketWriter,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Result<(PacketReader, PacketWriter)> {
+    let stream = adb_transport::into_byte_stream(r, w)?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let domain = rustls::pki_types::ServerName::try_from("localhost".to_string())
+        .map_err(|e| HostError::Other(format!("invalid TLS domain: {e}")))?
+        .to_owned();
+    let (tls_r, tls_w) = adb_transport::upgrade_to_tls(stream, connector, domain).await?;
+    Ok((PacketReader::Tls(tls_r), PacketWriter::Tls(tls_w)))
 }
 
 /// Grace period after sending `AUTH_RSAPUBLICKEY` before surfacing `DeviceState::Unauthorized`
@@ -554,7 +570,7 @@ impl DeviceSession {
                             // switch to TLS and the handshake would hang), and never report the
                             // link as TLS-protected.
                             return Err(HostError::Other(format!(
-                                "device {serial} requested STLS, but TLS is only supported on TCP transports"
+                                "device {serial} requested STLS, but TLS is not supported on this transport"
                             )));
                         }
                         debug!(%serial, "received pre-CNXN STLS from device; upgrading to mTLS");
@@ -574,27 +590,7 @@ impl DeviceSession {
                         )
                         .await?;
 
-                        let (new_r, new_w) = match (r, w) {
-                            (PacketReader::Tcp(tcp_r), PacketWriter::Tcp(tcp_w)) => {
-                                let stream = adb_transport::reunite_tcp(tcp_r, tcp_w).map_err(|e| {
-                                    HostError::Other(format!(
-                                        "failed to reunite TCP stream for STLS: {e}"
-                                    ))
-                                })?;
-                                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-                                let domain =
-                                    rustls::pki_types::ServerName::try_from("localhost".to_string())
-                                        .map_err(|e| {
-                                            HostError::Other(format!("invalid TLS domain: {e}"))
-                                        })?
-                                        .to_owned();
-                                let (tls_r, tls_w) =
-                                    adb_transport::upgrade_tcp_to_tls(stream, connector, domain)
-                                        .await?;
-                                (PacketReader::Tls(tls_r), PacketWriter::Tls(tls_w))
-                            }
-                            _ => unreachable!("checked by supports_tls_upgrade"),
-                        };
+                        let (new_r, new_w) = upgrade_transport_to_tls(r, w, tls_cfg).await?;
                         upgraded_to_tls = true;
                         rw = Some((new_r, new_w));
                         debug!(%serial, "mTLS (STLS) upgrade complete; awaiting device CNXN");
@@ -775,29 +771,10 @@ impl DeviceSession {
                             config.pinned_server_fingerprint.clone(),
                         )
                         .await?;
-                        let (new_r, new_w) = match (reader, writer) {
-                            (PacketReader::Tcp(tcp_r), PacketWriter::Tcp(tcp_w)) => {
-                                let stream = adb_transport::reunite_tcp(tcp_r, tcp_w).map_err(|e| {
-                                    HostError::Other(format!(
-                                        "failed to reunite TCP stream for TLS upgrade: {e}"
-                                    ))
-                                })?;
-                                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-                                let domain =
-                                    rustls::pki_types::ServerName::try_from("localhost".to_string())
-                                        .map_err(|e| {
-                                            HostError::Other(format!("invalid TLS domain: {e}"))
-                                        })?
-                                        .to_owned();
-                                let (tls_r, tls_w) =
-                                    adb_transport::upgrade_tcp_to_tls(stream, connector, domain)
-                                        .await?;
-                                upgraded_to_tls = true;
-                                debug!(%serial, "TLS connection established successfully");
-                                (PacketReader::Tls(tls_r), PacketWriter::Tls(tls_w))
-                            }
-                            _ => unreachable!("checked by supports_tls_upgrade"),
-                        };
+                        let (new_r, new_w) =
+                            upgrade_transport_to_tls(reader, writer, tls_cfg).await?;
+                        upgraded_to_tls = true;
+                        debug!(%serial, "TLS connection established successfully");
                         reader = new_r;
                         writer = new_w;
                     }

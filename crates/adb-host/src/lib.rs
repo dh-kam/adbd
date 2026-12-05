@@ -5,6 +5,7 @@ pub mod emulator;
 pub mod error;
 pub mod forward;
 pub mod incremental;
+pub mod incremental_priority;
 pub mod install;
 pub mod manager;
 pub mod mdns;

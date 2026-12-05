@@ -87,7 +87,47 @@ fn start_adbd(bin: &Path) -> (Daemon, u16) {
 fn no_arguments_prints_help_and_fails() {
     let o = radb_cmd().output().unwrap();
     assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stdout).contains("Usage"), "{}", text(&o.stdout));
+    let out = text(&o.stdout);
+    assert_eq!(out, expected_help(), "{out}");
+    assert!(o.stderr.is_empty(), "{}", text(&o.stderr));
+}
+
+/// AOSP `help()`: `adb_version()` + blank line + the verbatim usage text from
+/// `client/commandline.cpp` (non-Windows build).
+fn expected_help() -> String {
+    let v = radb_cmd().arg("version").output().unwrap();
+    assert_eq!(v.status.code(), Some(0));
+    let version = text(&v.stdout);
+    let mut lines = version.lines();
+    assert!(lines.next().unwrap().starts_with("Android Debug Bridge version 1.0."));
+    assert!(lines.next().unwrap().starts_with("Version "));
+    assert!(lines.next().unwrap().starts_with("Installed as "));
+    assert!(lines.next().unwrap().starts_with("Running on "));
+    assert!(lines.next().is_none());
+    format!("{version}\n{}", include_str!("../src/help.txt"))
+}
+
+#[test]
+fn help_matches_aosp_text() {
+    for args in [&["help"][..], &["--help"], &["/?"]] {
+        let o = radb_cmd().args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{args:?}");
+        assert_eq!(text(&o.stdout), expected_help(), "{args:?}");
+        assert!(o.stderr.is_empty(), "{args:?}: {}", text(&o.stderr));
+    }
+    let h = expected_help();
+    for needle in [
+        "\n\nglobal options:\n -a                       listen on all network interfaces, not just localhost\n",
+        "\ngeneral commands:\n devices [-l]             list connected devices (-l for long output)\n",
+        " forward [--no-rebind] LOCAL REMOTE\n     forward socket connection using:\n       tcp:<port> (<local> may be \"tcp:0\" to pick any open port)\n",
+        "     --local-agent: locate agent files from local source build (instead of SDK location)\n",
+        // Upstream has no blank line between the usb section and the environment variables.
+        " detach                   detach from a USB device to allow use by other processes\nenvironment variables:\n",
+        "\nOnline documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md\n\n",
+    ] {
+        assert!(h.contains(needle), "missing {needle:?}");
+    }
+    assert!(h.ends_with("adb.1.md\n\n"));
 }
 
 #[test]

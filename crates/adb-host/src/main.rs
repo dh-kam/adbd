@@ -18,20 +18,6 @@ use tracing_subscriber::EnvFilter;
     name = "radb",
     disable_version_flag = true,
     about = "High-performance Rust ADB-compatible host (USB nusb + delayed_ack + 5037 server)",
-    after_help = "global options (before the command, parsed like AOSP adb):\n \
-      -a                       listen on all network interfaces, not just localhost\n \
-      -d                       use USB device (error if multiple devices connected)\n \
-      -e                       use TCP/IP device (error if multiple TCP/IP devices available)\n \
-      -s SERIAL                use device with given serial (overrides $ANDROID_SERIAL)\n \
-      -t ID                    use device with given transport id\n \
-      -H                       name of adb server host [default=localhost]\n \
-      -P                       port of adb server [default=5037]\n \
-      -L SOCKET                listen on given socket for adb server [default=tcp:localhost:5037]\n \
-      --one-device SERIAL|USB  only allowed with 'start-server' or 'server nodaemon', server will only connect to one USB device, specified by a serial number or USB device address.\n \
-      --exit-on-write-error    exit if stdout is closed\n\n\
-      server commands: start-server | kill-server | server nodaemon | nodaemon server | \
-      fork-server server --reply-fd FD\n\
-      wait-for[-TRANSPORT]-STATE...: TRANSPORT = usb|local|any, STATE = device|recovery|rescue|sideload|bootloader|disconnect|any"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -673,21 +659,27 @@ fn wait_for_request(service: &str, target: &TransportTarget) -> Result<String, S
     Ok(format!("{}{}", host_prefix(target), comps.join("-")))
 }
 
-fn print_aosp_version() {
+/// AOSP `adb_version()` (`adb.cpp`): the four-line version banner, each line `\n`-terminated.
+fn aosp_version() -> String {
     // Exact upstream format parsed by DDMLib / Android Studio / AGP / Flutter / scrcpy.
-    println!("Android Debug Bridge version 1.0.{ADB_SERVER_VERSION}");
-    println!("Version {}-radb", env!("CARGO_PKG_VERSION"));
+    let mut v = format!("Android Debug Bridge version 1.0.{ADB_SERVER_VERSION}\n");
+    v.push_str(&format!("Version {}-radb\n", env!("CARGO_PKG_VERSION")));
     if let Ok(exe) = std::env::current_exe() {
-        println!("Installed as {}", exe.display());
+        v.push_str(&format!("Installed as {}\n", exe.display()));
     }
-    // `Running on <sysname> <release> (<machine>)` like AOSP (uname).
+    // `Running on <sysname> <release> (<machine>)` like AOSP `GetOSVersion` (uname).
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } == 0 {
         let f = |c: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
-        println!("Running on {} {} ({})", f(&uts.sysname), f(&uts.release), f(&uts.machine));
+        v.push_str(&format!("Running on {} {} ({})\n", f(&uts.sysname), f(&uts.release), f(&uts.machine)));
     } else {
-        println!("Running on {} ({})", std::env::consts::OS, std::env::consts::ARCH);
+        v.push_str(&format!("Running on {} ({})\n", std::env::consts::OS, std::env::consts::ARCH));
     }
+    v
+}
+
+fn print_aosp_version() {
+    print!("{}", aosp_version());
 }
 
 /// AOSP `setup_trace_mask` tags (`adb_trace.cpp`) and the radb modules each one enables.
@@ -754,10 +746,15 @@ fn trace_filter(is_server: bool) -> (EnvFilter, Vec<String>) {
     (EnvFilter::new(directives.as_deref().unwrap_or(base)), unknown)
 }
 
+/// Body of AOSP `help()` (`client/commandline.cpp`), verbatim (non-Windows build).
+const AOSP_HELP: &str = include_str!("help.txt");
+
+/// AOSP `help()`: `"%s\n"` of `adb_version()` then the usage text, all on stdout.
 fn print_help() {
-    use clap::CommandFactory;
-    let _ = Cli::command().print_help();
-    println!();
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "{}\n{AOSP_HELP}", aosp_version());
+    let _ = out.flush();
 }
 
 #[tokio::main]

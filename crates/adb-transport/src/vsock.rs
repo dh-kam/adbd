@@ -348,6 +348,19 @@ impl VsockWriter {
     }
 }
 
+/// Reunite a `(VsockReader, VsockWriter)` pair split from the same [`VsockStream`] (e.g. for a
+/// TLS upgrade). Fails if they belong to different sockets or a packet is partially read.
+pub fn reunite_vsock(reader: VsockReader, writer: VsockWriter) -> io::Result<VsockStream> {
+    if !Arc::ptr_eq(&reader.reader.inner, &writer.writer.inner) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vsock halves are not from the same socket"));
+    }
+    if reader.hdr_filled != 0 || reader.pending_header.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "vsock reader has a partial packet"));
+    }
+    drop(writer);
+    Ok(VsockStream { inner: reader.reader.inner })
+}
+
 /// Split a `VsockStream` into full-duplex `(VsockReader, VsockWriter)`.
 pub fn from_vsock_stream(stream: VsockStream) -> (VsockReader, VsockWriter) {
     let (r, w) = stream.into_split();
@@ -566,6 +579,52 @@ pub fn parse_vsock_serial(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connected nonblocking stream socket pair wrapped like vsock sockets (`AsyncFd`).
+    fn stream_pair() -> (VsockStream, VsockStream) {
+        let mut fds = [0; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let (a, b) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        (
+            VsockStream::from_nonblocking_fd(a).unwrap(),
+            VsockStream::from_nonblocking_fd(b).unwrap(),
+        )
+    }
+
+    /// After a packet exchange the halves reunite into the same socket (used for STLS).
+    #[tokio::test]
+    async fn reunite_after_packet_exchange() {
+        let (a, b) = stream_pair();
+        let (mut ar, mut aw) = from_vsock_stream(a);
+        let (mut br, mut bw) = from_vsock_stream(b);
+        aw.write_packet(&Packet::stls(adb_proto::A_STLS_VERSION)).await.unwrap();
+        assert_eq!(br.read_packet().await.unwrap().header.command, adb_proto::Command::Stls);
+        bw.write_packet(&Packet::stls(adb_proto::A_STLS_VERSION)).await.unwrap();
+        assert_eq!(ar.read_packet().await.unwrap().header.command, adb_proto::Command::Stls);
+
+        let mut a = reunite_vsock(ar, aw).unwrap();
+        let mut b = reunite_vsock(br, bw).unwrap();
+        a.write_all(b"raw").await.unwrap();
+        let mut buf = [0u8; 3];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"raw");
+    }
+
+    #[tokio::test]
+    async fn reunite_rejects_halves_of_different_sockets() {
+        let (a, b) = stream_pair();
+        let (ar, _aw) = from_vsock_stream(a);
+        let (_br, bw) = from_vsock_stream(b);
+        assert!(reunite_vsock(ar, bw).is_err());
+    }
 
     #[test]
     fn local_connection_detection_matches_aosp() {
