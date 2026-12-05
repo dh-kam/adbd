@@ -3,7 +3,8 @@
 //! Matches `include/uapi/linux/usb/functionfs.h` and AOSP `daemon/usb_ffs.cpp`:
 //! - `FUNCTIONFS_DESCRIPTORS_MAGIC_V2 = 3`, `FUNCTIONFS_STRINGS_MAGIC = 2`
 //! - Full-Speed (64B), High-Speed (512B), SuperSpeed (1024B + SS Endpoint Companion),
-//!   and Microsoft OS 1.0 Extended Compat ID (`WINUSB`) descriptors
+//!   and Microsoft OS 1.0 Extended Compat ID (`WINUSB`) + Extended Property
+//!   (`DeviceInterfaceGUID`) descriptors
 //! - `FUNCTIONFS_STRINGS` (`en-US` `"ADB Interface\0"`)
 //! - Dedicated-thread `ep0` event reader (`Ep0EventReader`) that is cancel-safe in
 //!   `tokio::select!` and acknowledges `SETUP` (IN, OUT `wLength > 0`, and OUT `wLength == 0`)
@@ -99,7 +100,9 @@ impl Default for UsbFfsConfig {
     }
 }
 
-/// Build the complete v2 FunctionFS descriptor blob (FS + HS + SS + MS OS Compat ID `WINUSB`).
+/// Build the complete v2 FunctionFS descriptor blob (FS + HS + SS + MS OS Compat ID `WINUSB`
+/// and MS OS Extended Property `DeviceInterfaceGUID`), byte-for-byte AOSP `desc_v2` except
+/// for the MS OS `bcdVersion` (see below).
 pub fn build_v2_descriptors() -> Vec<u8> {
     let intf_desc: [u8; 9] = [
         9,                     // bLength
@@ -121,10 +124,11 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     let ep_out_hs: [u8; 7] = [7, 5, 0x01, 0x02, 0x00, 0x02, 0];
     let ep_in_hs: [u8; 7] = [7, 5, 0x82, 0x02, 0x00, 0x02, 0];
 
-    // SuperSpeed (wMaxPacketSize = 1024 + 6-byte USB_DT_SS_ENDPOINT_COMP allowing 16-packet bursts)
+    // SuperSpeed (wMaxPacketSize = 1024 + 6-byte USB_DT_SS_ENDPOINT_COMP). AOSP
+    // `ss_descriptors`: `bMaxBurst = 4` (bursts of up to 5 packets).
     let ep_out_ss: [u8; 7] = [7, 5, 0x01, 0x02, 0x00, 0x04, 0];
     let ep_in_ss: [u8; 7] = [7, 5, 0x82, 0x02, 0x00, 0x04, 0];
-    let ss_comp: [u8; 6] = [6, 0x30, 15, 0, 0, 0]; // bMaxBurst = 15 (16 packets)
+    let ss_comp: [u8; 6] = [6, 0x30, 4, 0, 0, 0];
 
     // MS OS 1.0 Extended Compat ID descriptor, in Linux FunctionFS UAPI layout
     // (`include/uapi/linux/usb/functionfs.h`, packed):
@@ -149,6 +153,30 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     os_desc.extend_from_slice(&[0u8; 6]); // Reserved2[6]
     debug_assert_eq!(os_desc.len(), 35);
 
+    // MS OS 1.0 Extended Properties descriptor (AOSP `os_prop_header` + `os_prop_values`): the
+    // `DeviceInterfaceGUID` Windows' WinUSB driver registers the interface under — the ADB
+    // interface GUID adb on Windows enumerates. Kernel layout (`ffs_do_single_os_desc`):
+    //   header { u8 interface; le32 dwLength; le16 bcdVersion; le16 wIndex = 5; le16 wCount; }
+    //   usb_ext_prop_desc { le32 dwSize; le32 dwPropertyDataType; le16 wPropertyNameLength; }
+    //   + name + le32 dwPropertyDataLength + data, with dwSize = 14 + name + data.
+    const PROP_NAME: &[u8] = b"DeviceInterfaceGUID\0"; // 20 bytes
+    const PROP_DATA: &[u8] = b"{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}\0"; // 39 bytes
+    const USB_EXT_PROP_UNICODE: u32 = 1;
+    let prop_size = 14 + PROP_NAME.len() + PROP_DATA.len(); // 73
+    let mut os_prop = Vec::with_capacity(11 + prop_size);
+    os_prop.push(0u8); // interface = 0
+    os_prop.extend_from_slice(&((11 + prop_size) as u32).to_le_bytes()); // dwLength = 84
+    os_prop.extend_from_slice(&0x0100u16.to_le_bytes()); // bcdVersion (see above)
+    os_prop.extend_from_slice(&0x0005u16.to_le_bytes()); // wIndex = Extended Properties (5)
+    os_prop.extend_from_slice(&1u16.to_le_bytes()); // wCount = 1
+    os_prop.extend_from_slice(&(prop_size as u32).to_le_bytes()); // dwSize
+    os_prop.extend_from_slice(&USB_EXT_PROP_UNICODE.to_le_bytes()); // dwPropertyDataType
+    os_prop.extend_from_slice(&(PROP_NAME.len() as u16).to_le_bytes()); // wPropertyNameLength
+    os_prop.extend_from_slice(PROP_NAME);
+    os_prop.extend_from_slice(&(PROP_DATA.len() as u32).to_le_bytes()); // dwPropertyDataLength
+    os_prop.extend_from_slice(PROP_DATA);
+    debug_assert_eq!(os_prop.len(), 84);
+
     // NOTE: AOSP does NOT set FUNCTIONFS_ALL_CTRL_RECIP / FUNCTIONFS_CONFIG0_SETUP; setting them
     // would force userspace to answer every control SETUP on ep0 or stall enumeration.
     let flags = FUNCTIONFS_HAS_FS_DESC
@@ -157,11 +185,11 @@ pub fn build_v2_descriptors() -> Vec<u8> {
         | FUNCTIONFS_HAS_MS_OS_DESC;
 
     let mut body = Vec::new();
-    // Counts: fs_count(3), hs_count(3), ss_count(5), os_count(1)
+    // Counts: fs_count(3), hs_count(3), ss_count(5), os_count(2)
     body.extend_from_slice(&3u32.to_le_bytes());
     body.extend_from_slice(&3u32.to_le_bytes());
     body.extend_from_slice(&5u32.to_le_bytes());
-    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&2u32.to_le_bytes());
 
     // FS descriptors
     body.extend_from_slice(&intf_desc);
@@ -180,8 +208,9 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     body.extend_from_slice(&ep_in_ss);
     body.extend_from_slice(&ss_comp);
 
-    // MS OS descriptors
+    // MS OS descriptors: Extended Compat ID, then Extended Properties
     body.extend_from_slice(&os_desc);
+    body.extend_from_slice(&os_prop);
 
     let total_len = (12 + body.len()) as u32;
     let mut out = Vec::with_capacity(total_len as usize);
@@ -675,6 +704,34 @@ impl FfsMonitorState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Layout of AOSP `struct desc_v2` (daemon/usb_ffs.cpp): 12 header + 16 counts + 2 x 23
+    /// (FS/HS `func_desc`) + 35 (`ss_func_desc`) + 11 + 24 (compat ID) + 11 + 73 (ext. property)
+    /// = 228 bytes, `os_count = 2`, `bMaxBurst = 4`.
+    #[test]
+    fn v2_descriptors_match_aosp_desc_v2() {
+        let d = build_v2_descriptors();
+        assert_eq!(d.len(), 228);
+        assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()), 228);
+        let counts: Vec<u32> =
+            d[12..28].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(counts, [3, 3, 5, 2]);
+        // SS endpoint companions: right after each SS endpoint descriptor.
+        let ss = 28 + 46;
+        assert_eq!(&d[ss + 16..ss + 22], &[6, 0x30, 4, 0, 0, 0]);
+        assert_eq!(&d[ss + 29..ss + 35], &[6, 0x30, 4, 0, 0, 0]);
+        // Extended properties: header (wIndex 5, wCount 1) + DeviceInterfaceGUID property.
+        let p = &d[228 - 84..];
+        assert_eq!(p[0], 0);
+        assert_eq!(u32::from_le_bytes(p[1..5].try_into().unwrap()), 84);
+        assert_eq!(&p[7..11], &[5, 0, 1, 0]);
+        assert_eq!(u32::from_le_bytes(p[11..15].try_into().unwrap()), 73); // dwSize
+        assert_eq!(u32::from_le_bytes(p[15..19].try_into().unwrap()), 1); // UNICODE
+        assert_eq!(&p[19..21], &[20, 0]);
+        assert_eq!(&p[21..41], b"DeviceInterfaceGUID\0");
+        assert_eq!(&p[41..45], &[39, 0, 0, 0]);
+        assert_eq!(&p[45..], b"{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}\0");
+    }
 
     #[test]
     fn ffs_monitor_state_machine_matches_aosp() {
