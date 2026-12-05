@@ -121,6 +121,8 @@ pub struct JdwpRegistry {
     processes: Arc<Mutex<HashMap<u32, RegisteredJdwp>>>,
     change_tx: broadcast::Sender<()>,
     app_registry: Option<AppProcessRegistry>,
+    /// cgroup v2 mount point used for the `FreezerState` check (overridable in tests).
+    cgroup_root: Arc<std::path::Path>,
 }
 
 impl Default for JdwpRegistry {
@@ -136,6 +138,7 @@ impl JdwpRegistry {
             processes: Arc::new(Mutex::new(HashMap::new())),
             change_tx,
             app_registry: None,
+            cgroup_root: Arc::from(std::path::Path::new(CGROUP_V2_ROOT)),
         }
     }
 
@@ -146,6 +149,7 @@ impl JdwpRegistry {
             processes: Arc::new(Mutex::new(HashMap::new())),
             change_tx,
             app_registry: Some(app_registry),
+            cgroup_root: Arc::from(std::path::Path::new(CGROUP_V2_ROOT)),
         }
     }
 
@@ -382,7 +386,8 @@ impl JdwpRegistry {
     }
 
     /// Look up the target of a `jdwp:<pid>` connection (AOSP `create_jdwp_connection_fd`):
-    /// only debuggable VMs qualify. `None` means the service open must fail (no `OKAY`).
+    /// only debuggable VMs qualify, and a VM in the cgroup freezer is refused (it would never
+    /// pick up the debugger socket). `None` means the service open must fail (no `OKAY`).
     pub async fn get_process(&self, pid: u32) -> Option<Arc<JdwpProcess>> {
         let found = self
             .processes
@@ -390,16 +395,69 @@ impl JdwpRegistry {
             .await
             .get(&pid)
             .filter(|r| r.in_jdwp_list())
-            .map(|r| r.proc.clone());
-        if found.is_none() {
+            .map(|r| (r.proc.clone(), r.entry.clone()));
+        let Some((proc, entry)) = found else {
             warn!("search for pid {pid} failed !!");
+            return None;
+        };
+        let uid = entry.uid.and_then(|u| u32::try_from(u).ok());
+        let root = self.cgroup_root.clone();
+        let frozen = tokio::task::spawn_blocking(move || is_process_in_freezer(&root, uid, pid))
+        .await
+        .unwrap_or(false);
+        if frozen {
+            warn!(
+                "Process {pid} ({}) is frozen. Denying JDWP connection",
+                entry.process_name.as_deref().unwrap_or("")
+            );
+            return None;
         }
-        found
+        Some(proc)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.change_tx.subscribe()
     }
+}
+
+/// libprocessgroup's cgroup v2 mount point (`cgroups.json` `Cgroups2.Path`).
+const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+
+/// Candidate paths of libprocessgroup's `FreezerState` attribute (`task_profiles.json`:
+/// controller `freezer`, file `cgroup.freeze`) for an app process. The v2 freezer controller
+/// is rooted either at the cgroup2 root or at its `apps` sub-hierarchy (configurable in
+/// `cgroups.json`); app processes live in `uid_<uid>/pid_<pid>` below it.
+fn freezer_state_paths(cgroup_root: &std::path::Path, uid: u32, pid: u32) -> [std::path::PathBuf; 2] {
+    let rel = format!("uid_{uid}/pid_{pid}/cgroup.freeze");
+    [cgroup_root.join("apps").join(&rel), cgroup_root.join(rel)]
+}
+
+/// Real uid of `pid` from `/proc/<pid>/status` (used when the VM did not report its uid).
+fn proc_real_uid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// AOSP `is_process_in_freezer`: the process's `cgroup.freeze` reads exactly `"1\n"`.
+/// Unresolvable or unreadable paths count as not frozen.
+fn is_process_in_freezer(cgroup_root: &std::path::Path, uid: Option<u32>, pid: u32) -> bool {
+    let Some(uid) = uid.or_else(|| proc_real_uid(pid)) else {
+        debug!(pid, "Failed to build frozen path (unknown uid)");
+        return false;
+    };
+    for path in freezer_state_paths(cgroup_root, uid, pid) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return content == "1\n";
+        }
+    }
+    debug!(pid, uid, "Failed to read cgroup.freeze");
+    false
 }
 
 /// Decode a `ProcessInfo` update: Android 16+ `libadbconnection` sends `adb.proto.ProcessEntry`
@@ -1049,6 +1107,11 @@ pub async fn handle_jdwp_list(registry: JdwpRegistry, stream: DeviceStream) {
 /// - In `ScmRights` mode (real Android ART), creates a Unix `socketpair`, passes one fd to the
 ///   ART process over `@jdwp-control` via `sendmsg(SCM_RIGHTS)`, and bridges the other end!
 /// - In `Direct` mode, bridges directly to the registered mock socket.
+///
+/// Ordering matches AOSP: the open is refused without `OKAY` when [`JdwpRegistry::get_process`]
+/// finds no attachable VM (unknown, not debuggable, or frozen); otherwise the service is
+/// accepted (`OKAY`) before the fd reaches the VM (AOSP stages it until `@jdwp-control` is
+/// writable), and a failed hand-off closes the stream.
 pub async fn handle_jdwp_attach(proc: Arc<JdwpProcess>, stream: DeviceStream) {
     let (host_side, mut app_side) = match UnixStream::pair() {
         Ok(p) => p,
@@ -1924,5 +1987,62 @@ mod tests {
         );
         drop(client);
         srv.abort();
+    }
+
+    #[test]
+    fn freezer_state_path_resolution() {
+        let root = std::env::temp_dir().join(format!(
+            "radbd_freezer_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let apps_dir = root.join("apps/uid_10123/pid_4242");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        assert!(!is_process_in_freezer(&root, Some(10123), 4141), "missing file: not frozen");
+        std::fs::write(apps_dir.join("cgroup.freeze"), "0\n").unwrap();
+        assert!(!is_process_in_freezer(&root, Some(10123), 4242));
+        std::fs::write(apps_dir.join("cgroup.freeze"), "1\n").unwrap();
+        assert!(is_process_in_freezer(&root, Some(10123), 4242));
+        assert!(!is_process_in_freezer(&root, Some(10124), 4242), "uid is part of the path");
+        // Freezer controller at the cgroup2 root (no `apps` sub-hierarchy).
+        let flat = root.join("uid_10200/pid_77");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("cgroup.freeze"), "1\n").unwrap();
+        assert!(is_process_in_freezer(&root, Some(10200), 77));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AOSP `send_socket_to_process`: a frozen VM is refused before any socket is handed out.
+    #[tokio::test]
+    async fn jdwp_connection_to_frozen_process_is_refused() {
+        let root: std::path::PathBuf = std::env::temp_dir().join(format!(
+            "radbd_freezer_reg_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let dir = root.join("apps/uid_10555/pid_5150");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.freeze"), "1\n").unwrap();
+
+        let apps = AppProcessRegistry::new();
+        let mut reg = JdwpRegistry::with_app_registry(apps.clone());
+        reg.cgroup_root = Arc::from(root.as_path());
+        let (a, _b) = UnixStream::pair().unwrap();
+        let entry = ProcessEntry {
+            pid: 5150,
+            debuggable: true,
+            architecture: "arm64".into(),
+            process_name: Some("com.example.frozen".into()),
+            uid: Some(10555),
+            ..Default::default()
+        };
+        reg.register_socket(5150, JdwpControlSocket::Stream(a), JdwpAttachMode::ScmRights, Some(entry))
+            .await;
+        // Still listed (AOSP lists frozen processes), but `jdwp:5150` is refused.
+        assert_eq!(reg.get_pids().await, vec![5150]);
+        assert!(reg.get_process(5150).await.is_none());
+        std::fs::write(dir.join("cgroup.freeze"), "0\n").unwrap();
+        assert!(reg.get_process(5150).await.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
