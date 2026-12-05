@@ -452,6 +452,49 @@ fn forward_reverse_arity_errors_match_aosp() {
     }
 }
 
+/// Fake adb server advertising `features` for the device and the host.
+fn fake_features_server(features: &'static str) -> u16 {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            let _ = s.read_exact(&mut req);
+            let reply = match &req[..] {
+                b"host:version" => b"OKAY00040029".to_vec(),
+                b"host:features" | b"host:host-features" => {
+                    format!("OKAY{:04x}{features}", features.len()).into_bytes()
+                }
+                _ => b"FAIL0004nope".to_vec(),
+            };
+            let _ = s.write_all(&reply);
+        }
+    });
+    port
+}
+
+#[test]
+fn forward_dev_raw_checks_the_devraw_feature() {
+    // AOSP kFeatureDevRaw is "devraw": a device advertising it gets the request sent.
+    let port = fake_features_server("shell_v2,devraw");
+    let o = run(port, &["forward", "tcp:1234", "dev-raw:/dev/ttyS0"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr), "adb: error: nope\n");
+    let port = fake_features_server("shell_v2,dev-raw");
+    for cmd in ["forward", "reverse"] {
+        let o = run(port, &[cmd, "tcp:1234", "dev-raw:/dev/ttyS0"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(text(&o.stderr), "adb: error: dev-raw is not supported by the device\n");
+    }
+}
+
 #[test]
 fn mismatched_server_version_is_reported() {
     use std::io::{Read, Write};
@@ -686,4 +729,96 @@ fn server_log_is_not_opened_through_a_symlink() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(std::fs::read(&target).unwrap(), b"", "log written through a symlink");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AOSP `-L <spec>` / `$ADB_SERVER_SOCKET` with a non-TCP server socket: the client auto-starts
+/// a server listening on that spec, talks to it, and `kill-server` stops it.
+fn server_on_unix_socket_spec(spec: &str, via_env: bool) {
+    let cmd = |args: &[&str]| {
+        let mut c = radb_cmd();
+        if via_env {
+            c.env("ADB_SERVER_SOCKET", spec);
+        } else {
+            c.arg("-L").arg(spec);
+        }
+        c.args(args).stdin(Stdio::null()).output().unwrap()
+    };
+    let o = cmd(&["devices"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr),
+        format!("* daemon not running; starting now at {spec}\n* daemon started successfully\n")
+    );
+    assert_eq!(text(&o.stdout), "List of devices attached\n\n");
+    let o = cmd(&["start-server"]);
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    let o = cmd(&["host-features"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("shell_v2"), "{}", text(&o.stdout));
+    let o = cmd(&["version"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(text(&o.stdout).starts_with("Android Debug Bridge version 1.0.41\n"));
+    let o = cmd(&["kill-server"]);
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    let o = cmd(&["kill-server"]);
+    assert_eq!(o.status.code(), Some(0));
+    let kind = spec.split(':').next().unwrap();
+    let reason = if kind == "localabstract" { "Connection refused" } else { "No such file or directory" };
+    assert_eq!(
+        text(&o.stderr),
+        format!("cannot connect to daemon at {spec}: could not connect to {kind} address '{spec}' ({reason})\n")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_listens_on_localabstract_socket() {
+    server_on_unix_socket_spec(&format!("localabstract:radb-cli-test-{}", std::process::id()), false);
+    server_on_unix_socket_spec(&format!("localabstract:radb-cli-env-{}", std::process::id()), true);
+}
+
+#[cfg(unix)]
+#[test]
+fn server_listens_on_localfilesystem_socket() {
+    let dir = scratch_dir("server-socket");
+    let path = dir.join("adb.sock");
+    let spec = format!("localfilesystem:{}", path.display());
+    server_on_unix_socket_spec(&spec, false);
+    // The socket file goes away with the server.
+    assert!(!path.exists());
+    server_on_unix_socket_spec(&format!("local:{}", path.display()), true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AOSP `connect_emulator_arbitrary_ports`: emulator adb ports are reached on `$ADBHOST`.
+#[cfg(target_os = "linux")]
+#[test]
+fn emulator_connect_uses_adbhost() {
+    let Some(adbd) = adbd_bin() else { return };
+    let dport = free_port();
+    let _d = Daemon(
+        Command::new(adbd)
+            .args(["-a", "127.0.0.2", "-p", &dport.to_string(), "--insecure-no-auth", "--mock-android-services"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.2", dport)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let port = free_port();
+    let _s = Server(port);
+    let o = radb_cmd()
+        .env("ADBHOST", "127.0.0.2")
+        .args(["-P", &port.to_string(), "start-server"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let console = dport - 1;
+    let o = run(port, &["connect", &format!("emu:{console},{dport}")]);
+    assert_eq!(text(&o.stdout), format!("Connected to emulator on ports {console},{dport}\n"));
 }

@@ -6,6 +6,7 @@ use adb_host::client::{error_text, escape_shell_arg, host_prefix};
 use adb_host::{
     AdbServer, DeviceManager, HandshakeConfig, HostClient, SyncClient,
 };
+use adb_host::server::SmartListener;
 use adb_proto::compress::SyncCompression;
 use adb_proto::{AdbKeyPair, TransportTarget, ADB_SERVER_VERSION, DEFAULT_ADB_PORT};
 use clap::{Parser, Subcommand};
@@ -49,7 +50,7 @@ fn usage_error(msg: &str) -> ! {
 /// `--proto-binary` (AOSP `adb_connect_command`), `render(payload)` per frame otherwise
 /// (AOSP `ProtoBinaryToText`).
 async fn stream_proto_frames(
-    s: &mut tokio::net::TcpStream,
+    s: &mut adb_host::socket_spec::ServerStream,
     binary: bool,
     render: impl Fn(&[u8]) -> String,
 ) {
@@ -554,6 +555,8 @@ struct ServerAddr {
     /// Host to connect/bind (`None` = localhost).
     host: Option<String>,
     port: u16,
+    /// `tcp:` spec (else `local*:`/`vsock:`/`acceptfd:`, served through `spec` as is).
+    tcp: bool,
 }
 
 fn resolve_server_addr(
@@ -593,14 +596,13 @@ fn resolve_server_addr(
     parse_server_socket_spec(&spec)
 }
 
-/// Parse a server socket spec; radb's server only speaks TCP.
+/// Parse a server socket spec (AOSP `socket_spec_connect` / `socket_spec_listen` kinds).
 fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
     let fail = |reason: String| Err(format!("cannot connect to daemon at {spec}: {reason}"));
     let Some(rest) = spec.strip_prefix("tcp:") else {
-        for t in ["localabstract", "localfilesystem", "localreserved", "vsock", "acceptfd"] {
-            if spec.starts_with(&format!("{t}:")) {
-                return fail(format!("socket type {t} is unavailable in radb (only tcp: is supported)"));
-            }
+        if adb_host::socket_spec::is_socket_spec(spec) {
+            // Validated when connecting / listening, with AOSP's per-kind errors.
+            return Ok(ServerAddr { spec: spec.to_string(), host: None, port: 0, tcp: false });
         }
         return fail(format!("unknown socket specification: {spec}"));
     };
@@ -611,7 +613,7 @@ fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
         if !(0..=65535).contains(&p) {
             return fail(format!("bad port number '{p}'"));
         }
-        return Ok(ServerAddr { spec: spec.to_string(), host: None, port: p as u16 });
+        return Ok(ServerAddr { spec: spec.to_string(), host: None, port: p as u16, tcp: true });
     }
     let (h, p) = if let Some(r) = rest.strip_prefix('[') {
         let Some((h, after)) = r.split_once(']') else {
@@ -632,7 +634,7 @@ fn parse_server_socket_spec(spec: &str) -> Result<ServerAddr, String> {
             _ => return fail(format!("failed to parse port '{p}' in '{rest}'")),
         }
     };
-    Ok(ServerAddr { spec: spec.to_string(), host: Some(h), port })
+    Ok(ServerAddr { spec: spec.to_string(), host: Some(h), port, tcp: true })
 }
 
 fn resolve_target(g: &Globals) -> TransportTarget {
@@ -688,17 +690,68 @@ fn print_aosp_version() {
     }
 }
 
-/// Map AOSP `$ADB_TRACE` (e.g. `all`, `adb,usb,transport`) to a tracing filter.
-fn trace_filter(is_server: bool) -> EnvFilter {
+/// AOSP `setup_trace_mask` tags (`adb_trace.cpp`) and the radb modules each one enables.
+const ADB_TRACE_TAGS: &[(&str, &[&str])] = &[
+    ("adb", &["radb", "adb_host::client", "adb_host::server", "adb_host::manager"]),
+    ("sockets", &["adb_host::server", "adb_host::forward", "adb_host::socket_spec"]),
+    ("packets", &["adb_proto::packet", "adb_transport"]),
+    ("rwx", &["adb_transport", "adb_host::device"]),
+    ("usb", &["adb_host::usb_monitor", "adb_transport::usb", "nusb"]),
+    ("sync", &["adb_host::sync", "adb_proto::sync"]),
+    ("sysdeps", &["adb_host::socket_spec", "adb_transport::tcp", "adb_transport::unix"]),
+    ("transport", &["adb_host::device", "adb_host::manager", "adb_host::emulator", "adb_transport"]),
+    ("jdwp", &["radb", "adb_host::client"]),
+    ("services", &["adb_host::server", "adb_host::client"]),
+    ("auth", &["adb_proto::auth", "adb_host::device", "adb_host::pairing", "adb_proto::pairing"]),
+    ("fdevent", &["adb_host::scheduler", "adb_proto::scheduler"]),
+    ("shell", &["adb_host::shell", "adb_proto::shell"]),
+    ("incremental", &["adb_host::incremental", "adb_host::install"]),
+    ("mdns", &["adb_host::mdns"]),
+    ("mdns-stack", &["mdns_sd"]),
+];
+
+/// AOSP `$ADB_TRACE` (`1`/`all`, or tags separated by spaces/commas such as `adb,usb transport`)
+/// as `EnvFilter` directives on top of `base`: each tag turns on full tracing for its modules.
+/// Returns the directives (`None` when no known tag is set) and the unknown tags.
+fn adb_trace_directives(setting: &str, base: &str) -> (Option<String>, Vec<String>) {
+    let mut modules: Vec<&str> = Vec::new();
+    let mut unknown = Vec::new();
+    for elem in setting.split([',', ' ']).filter(|e| !e.is_empty()) {
+        if elem == "1" || elem == "all" {
+            let all = "info,radb=trace,adb_host=trace,adb_proto=trace,adb_transport=trace,mdns_sd=debug";
+            return (Some(all.to_string()), unknown);
+        }
+        match ADB_TRACE_TAGS.iter().find(|(t, _)| *t == elem) {
+            Some((_, mods)) => {
+                for m in *mods {
+                    if !modules.contains(m) {
+                        modules.push(m);
+                    }
+                }
+            }
+            None => unknown.push(elem.to_string()),
+        }
+    }
+    if modules.is_empty() {
+        return (None, unknown);
+    }
+    let mut d = base.to_string();
+    for m in modules {
+        d.push_str(&format!(",{m}=trace"));
+    }
+    (Some(d), unknown)
+}
+
+/// Tracing filter: `$RUST_LOG` wins, else AOSP `$ADB_TRACE` tags, else `info` for the server and
+/// `warn` for the client. Unknown trace tags are returned for reporting once logging is up.
+fn trace_filter(is_server: bool) -> (EnvFilter, Vec<String>) {
     if let Ok(f) = EnvFilter::try_from_default_env() {
-        return f;
+        return (f, Vec::new());
     }
-    match std::env::var("ADB_TRACE") {
-        Ok(t) if t.contains("all") || t.contains('1') => EnvFilter::new("debug"),
-        Ok(t) if !t.is_empty() => EnvFilter::new("info"),
-        _ if is_server => EnvFilter::new("info"),
-        _ => EnvFilter::new("warn"),
-    }
+    let base = if is_server { "info" } else { "warn" };
+    let setting = std::env::var("ADB_TRACE").unwrap_or_default();
+    let (directives, unknown) = adb_trace_directives(&setting, base);
+    (EnvFilter::new(directives.as_deref().unwrap_or(base)), unknown)
 }
 
 fn print_help() {
@@ -714,10 +767,15 @@ async fn main() {
         Ok(x) => x,
         Err(m) => usage_error(&m),
     };
+    let (filter, unknown_trace_tags) = trace_filter(g.is_server || g.is_daemon || g.no_daemon);
     tracing_subscriber::fmt()
-        .with_env_filter(trace_filter(g.is_server || g.is_daemon || g.no_daemon))
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    for tag in unknown_trace_tags {
+        // AOSP `setup_trace_mask`: LOG(ERROR) << "Unknown trace flag: " << elem.
+        tracing::error!("Unknown trace flag: {tag}");
+    }
 
     let addr = resolve_server_addr(&g, &|k| std::env::var(k).ok()).unwrap_or_else(|m| usage_error(&m));
     let server_start =
@@ -735,7 +793,7 @@ async fn main() {
         None | Some("localhost") => "127.0.0.1".to_string(),
         Some(h) => h.trim_start_matches('[').trim_end_matches(']').to_string(),
     };
-    let client = HostClient::new(connect_host, addr.port)
+    let client = HostClient::new(connect_host, if addr.tcp { addr.port } else { 0 })
         .with_server_options(g.listen_all, g.one_device.clone())
         .with_socket_spec(addr.spec.clone());
     adb_host::shell::set_exit_on_write_error(g.exit_on_write_error);
@@ -746,9 +804,13 @@ async fn main() {
                 eprintln!("reply fd for adb server to client communication not specified.");
                 std::process::exit(1);
             }
+            let bind = if addr.tcp {
+                ServerBind::Tcp(bind_host, addr.port)
+            } else {
+                ServerBind::Spec(addr.spec.clone(), g.listen_all)
+            };
             run_server(
-                bind_host,
-                addr.port,
+                bind,
                 g.no_delayed_ack,
                 g.no_usb,
                 g.no_emulator_scan,
@@ -1103,7 +1165,7 @@ async fn forward_or_reverse(
     let argc = args.len();
     let featured = async |dest: &str| -> Result<(), String> {
         if dest.starts_with("dev-raw:")
-            && !features_or_die(client, target).await.iter().any(|f| f == "dev-raw")
+            && !features_or_die(client, target).await.iter().any(|f| f == adb_proto::FEATURE_DEVRAW)
         {
             return Err("dev-raw is not supported by the device".into());
         }
@@ -2252,9 +2314,17 @@ async fn wipe_devices(client: &HostClient, target: &TransportTarget) -> i32 {
     1
 }
 
+/// Where the server's smart socket listens.
+enum ServerBind {
+    /// `-H`/`-P`/`tcp:` (bind host, port).
+    Tcp(String, u16),
+    /// Any other AOSP listen spec (`localabstract:`, `vsock:<port>`, `acceptfd:<fd>`, ...) and
+    /// whether `-a` was given.
+    Spec(String, bool),
+}
+
 async fn run_server(
-    bind_host: String,
-    port: u16,
+    bind: ServerBind,
     no_delayed_ack: bool,
     no_usb: bool,
     no_emulator_scan: bool,
@@ -2265,9 +2335,20 @@ async fn run_server(
     if reply_fd.is_some() {
         setup_daemon_logging();
     }
+    enum Either {
+        Tcp(tokio::net::TcpListener, Option<tokio::net::TcpListener>),
+        Spec(SmartListener),
+    }
     // Bind the smart socket(s) FIRST (clients waiting for `start-server` can connect at once; the
     // kernel queues them) — generating a fresh RSA-2048 adbkey can take a while.
-    let (early_listener, extra_listener) = AdbServer::bind_tcp_listeners(&bind_host, port).await?;
+    let (early_listener, listen_all) = match &bind {
+        ServerBind::Tcp(bind_host, port) => {
+            let (v4, v6) = AdbServer::bind_tcp_listeners(bind_host, *port).await?;
+            let all = matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]");
+            (Either::Tcp(v4, v6), all)
+        }
+        ServerBind::Spec(spec, all) => (Either::Spec(SmartListener::bind(spec, *all).await?), *all),
+    };
     let keypair = match tokio::task::spawn_blocking(AdbKeyPair::load_or_create_default)
         .await
         .map_err(|e| adb_host::HostError::Other(e.to_string()))?
@@ -2299,7 +2380,7 @@ async fn run_server(
     // AOSP `gListenAll` (`adb -a`): forward listeners bind every interface too.
     manager
         .forwards()
-        .set_listen_all(matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]"));
+        .set_listen_all(listen_all);
 
     let _reconnect_task = manager.spawn_tcp_reconnector();
     let _mdns_task = if one_device.is_none() {
@@ -2327,7 +2408,10 @@ async fn run_server(
         None
     };
 
-    let (server, listener) = AdbServer::from_listeners(early_listener, extra_listener, manager)?;
+    let (server, listener) = match early_listener {
+        Either::Tcp(v4, v6) => AdbServer::from_listeners(v4, v6, manager)?,
+        Either::Spec(l) => AdbServer::from_smart_listener(l, manager)?,
+    };
     // AOSP `adb_wait_for_device_initialization`: neither ack `--reply-fd` nor accept clients
     // until the initial USB scan finished and its transports are online (at most 3 s).
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), usb_ready_rx).await;
@@ -2475,10 +2559,33 @@ mod tests {
         let gl = Globals { socket: Some("tcp:[::1]:5099".into()), ..Default::default() };
         let a = resolve_server_addr(&gl, &none).unwrap();
         assert_eq!((a.host.as_deref(), a.port), (Some("::1"), 5099));
-        let gl = Globals { socket: Some("localabstract:adb".into()), ..Default::default() };
-        assert!(resolve_server_addr(&gl, &none).unwrap_err().contains("localabstract"));
+        for spec in ["localabstract:adb", "localfilesystem:/tmp/a", "vsock:3:5037", "acceptfd:3"] {
+            let gl = Globals { socket: Some(spec.into()), ..Default::default() };
+            let a = resolve_server_addr(&gl, &none).unwrap();
+            assert_eq!((a.spec.as_str(), a.tcp), (spec, false));
+        }
         let gl = Globals { socket: Some("foo:bar".into()), ..Default::default() };
         assert!(resolve_server_addr(&gl, &none).unwrap_err().ends_with("unknown socket specification: foo:bar"));
+    }
+
+    #[test]
+    fn adb_trace_tags_map_to_module_filters() {
+        assert_eq!(adb_trace_directives("", "warn"), (None, vec![]));
+        let (d, u) = adb_trace_directives("usb,sync bogus", "warn");
+        assert_eq!(
+            d.as_deref(),
+            Some("warn,adb_host::usb_monitor=trace,adb_transport::usb=trace,nusb=trace,adb_host::sync=trace,adb_proto::sync=trace")
+        );
+        assert_eq!(u, vec!["bogus".to_string()]);
+        assert_eq!(adb_trace_directives("bogus", "info"), (None, vec!["bogus".to_string()]));
+        for all in ["1", "all", "adb,all"] {
+            assert!(adb_trace_directives(all, "warn").0.unwrap().contains("adb_host=trace"));
+        }
+        for (tag, _) in ADB_TRACE_TAGS {
+            let d = adb_trace_directives(tag, "info").0.unwrap();
+            assert!(EnvFilter::try_new(&d).is_ok(), "{d}");
+        }
+        assert_eq!(ADB_TRACE_TAGS.len(), 16);
     }
 
     #[test]

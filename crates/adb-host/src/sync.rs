@@ -22,7 +22,7 @@ use adb_proto::{
 };
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use crate::socket_spec::ServerStream;
 
 use crate::client::{HostClient, host_prefix};
 use crate::error::{HostError, Result};
@@ -383,7 +383,7 @@ impl SyncReporter {
 pub struct SyncClient {
     client: HostClient,
     target: TransportTarget,
-    stream: TcpStream,
+    stream: ServerStream,
     /// AOSP `deferred_acknowledgements`: remote paths whose SEND was written but whose OKAY/FAIL
     /// has not been read yet (pushes are pipelined instead of one round trip per file).
     pending_acks: std::collections::VecDeque<(String, String)>,

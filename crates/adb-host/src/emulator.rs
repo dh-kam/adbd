@@ -99,17 +99,39 @@ pub fn emulator_console_port(serial: &str) -> Option<u16> {
     serial.strip_prefix("emulator-")?.parse::<u16>().ok()
 }
 
+/// AOSP `connect_emulator_arbitrary_ports`: reach an emulator's adb port on `$ADBHOST` when set,
+/// falling back to loopback if that fails. `per_attempt` bounds each connect attempt.
+pub(crate) async fn connect_emulator_adb_port(
+    adb_port: u16,
+    per_attempt: Option<Duration>,
+) -> std::io::Result<TcpStream> {
+    async fn attempt(addr: (&str, u16), limit: Option<Duration>) -> std::io::Result<TcpStream> {
+        match limit {
+            Some(d) => tokio::time::timeout(d, TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+            None => TcpStream::connect(addr).await,
+        }
+    }
+    if let Some(host) = std::env::var_os("ADBHOST") {
+        let host = host.to_string_lossy();
+        match attempt((host.trim_start_matches('[').trim_end_matches(']'), adb_port), per_attempt).await {
+            Ok(s) => return Ok(s),
+            Err(e) => debug!(%host, adb_port, "ADBHOST emulator connect failed: {e}"),
+        }
+    }
+    attempt(("127.0.0.1", adb_port), per_attempt).await
+}
+
 pub(crate) async fn probe_port(manager: &Arc<DeviceManager>, port: u16) -> bool {
     let serial = emulator_serial_for_adb_port(port);
     if manager.is_tracked_or_detached(&serial).await {
         return true;
     }
-    let addr = format!("127.0.0.1:{port}");
-    let Ok(Ok(stream)) =
-        tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(&addr)).await
-    else {
+    let Ok(stream) = connect_emulator_adb_port(port, Some(Duration::from_millis(200))).await else {
         return false;
     };
+    let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let _ = stream.set_nodelay(true);
     let (r, w) = adb_transport::from_tcp_stream(stream);
     // No outer timeout: the handshake (incl. the unauthorized grace period) bounds itself, and

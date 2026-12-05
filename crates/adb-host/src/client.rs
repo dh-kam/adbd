@@ -7,6 +7,8 @@ use adb_proto::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::socket_spec::ServerStream;
+
 use crate::error::{HostError, Result};
 
 /// Format a `host` and `port` as a valid socket address string, bracketing IPv6 literals.
@@ -93,11 +95,30 @@ impl HostClient {
         format_host_port(&self.host, self.port)
     }
 
+    /// The server socket spec when it is not `tcp:` (`localabstract:adb`, `vsock:2:5037`, ...).
+    fn non_tcp_spec(&self) -> Option<&str> {
+        self.socket_spec.as_deref().filter(|s| !s.starts_with("tcp:"))
+    }
+
+    /// AOSP `socket_spec_connect(__adb_server_socket_spec)`; the error is the reason text.
+    pub async fn connect_server(&self) -> std::result::Result<ServerStream, String> {
+        if let Some(spec) = self.non_tcp_spec() {
+            return crate::socket_spec::connect_non_tcp(spec).await;
+        }
+        match TcpStream::connect(self.addr()).await {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                Ok(ServerStream::Tcp(s))
+            }
+            Err(e) => Err(io_reason(&e)),
+        }
+    }
+
     /// Connect to the host server. With `auto_start`, first run AOSP `adb_check_server_version`
     /// once per process: start a server if none is running (`* daemon not running; starting now
     /// at tcp:5037` / `* daemon started successfully`), and kill + restart a server whose
     /// `host:version` does not match this client.
-    pub async fn connect(&self, auto_start: bool) -> Result<TcpStream> {
+    pub async fn connect(&self, auto_start: bool) -> Result<ServerStream> {
         if auto_start {
             let res = SERVER_VERSION_CHECK
                 .get_or_init(|| async { self.check_server_version().await })
@@ -106,30 +127,25 @@ impl HostClient {
                 return Err(HostError::Other(e.clone()));
             }
         }
-        match TcpStream::connect(self.addr()).await {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                Ok(s)
-            }
-            Err(e) => Err(HostError::Other(format!(
-                "cannot connect to daemon at {}: {}",
-                self.socket_spec(),
-                io_reason(&e)
+        match self.connect_server().await {
+            Ok(s) => Ok(s),
+            Err(reason) => Err(HostError::Other(format!(
+                "cannot connect to daemon at {}: {reason}",
+                self.socket_spec()
             ))),
         }
     }
 
     async fn check_server_version(&self) -> std::result::Result<(), String> {
-        let local = is_loopback_host(&self.host);
-        let mut s = match TcpStream::connect(self.addr()).await {
+        let local = match self.non_tcp_spec() {
+            Some(spec) => crate::socket_spec::is_local_unix_spec(spec),
+            None => is_loopback_host(&self.host),
+        };
+        let mut s = match self.connect_server().await {
             Ok(s) => s,
-            Err(e) if !local => {
+            Err(reason) if !local => {
                 eprintln!("* cannot start server on remote host");
-                return Err(format!(
-                    "cannot connect to daemon at {}: {}",
-                    self.socket_spec(),
-                    io_reason(&e)
-                ));
+                return Err(format!("cannot connect to daemon at {}: {reason}", self.socket_spec()));
             }
             Err(_) => {
                 eprintln!("* daemon not running; starting now at {}", self.socket_spec());
@@ -181,12 +197,20 @@ impl HostClient {
     pub async fn launch_server(&self) -> Result<()> {
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
-        if self.all_interfaces {
-            cmd.arg("-a");
+        if let Some(spec) = self.non_tcp_spec() {
+            // AOSP `launch_server`: `adb -L <socket spec> [-a] fork-server server ...`.
+            cmd.arg("-L").arg(spec);
+            if self.all_interfaces {
+                cmd.arg("-a");
+            }
         } else {
-            cmd.arg("-H").arg(&self.host);
+            if self.all_interfaces {
+                cmd.arg("-a");
+            } else {
+                cmd.arg("-H").arg(&self.host);
+            }
+            cmd.arg("-P").arg(self.port.to_string());
         }
-        cmd.arg("-P").arg(self.port.to_string());
         if let Some(ref dev) = self.one_device {
             cmd.arg("--one-device").arg(dev);
         }
@@ -250,7 +274,7 @@ impl HostClient {
             cmd.spawn()?;
             for _ in 0..100 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                if TcpStream::connect(self.addr()).await.is_ok() {
+                if self.connect_server().await.is_ok() {
                     return Ok(());
                 }
             }
@@ -312,7 +336,7 @@ impl HostClient {
 
     /// Open a streaming host service (e.g. `host:track-mdns-services`): returns the socket after
     /// the server's `OKAY`.
-    pub async fn open_host_service(&self, request: &str) -> Result<TcpStream> {
+    pub async fn open_host_service(&self, request: &str) -> Result<ServerStream> {
         let mut s = self.connect(true).await?;
         write_protocol_string(&mut s, request).await?;
         read_status(&mut s).await?;
@@ -322,14 +346,10 @@ impl HostClient {
     /// AOSP `adb_kill_server`: without a running server print `cannot connect to daemon at
     /// <spec>: <reason>` and succeed; a `FAIL` reply prints `error: <msg>` and fails.
     pub async fn kill_server(&self) -> Result<()> {
-        let mut s = match TcpStream::connect(self.addr()).await {
+        let mut s = match self.connect_server().await {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "cannot connect to daemon at {}: {}",
-                    self.socket_spec(),
-                    io_reason(&e)
-                );
+            Err(reason) => {
+                eprintln!("cannot connect to daemon at {}: {reason}", self.socket_spec());
                 return Ok(());
             }
         };
@@ -349,7 +369,7 @@ impl HostClient {
     }
 
     async fn kill_server_quiet(&self) -> Result<()> {
-        let Ok(mut s) = TcpStream::connect(self.addr()).await else {
+        let Ok(mut s) = self.connect_server().await else {
             return Ok(());
         };
         write_protocol_string(&mut s, "host:kill").await?;
@@ -360,7 +380,7 @@ impl HostClient {
 
     /// Wait for the server to actually close its socket (AOSP `ReadOrderlyShutdown`) so
     /// `kill-server && start-server` never races a dying server still bound to the port.
-    async fn wait_server_gone(&self, mut s: TcpStream) {
+    async fn wait_server_gone(&self, mut s: ServerStream) {
         let mut drain = [0u8; 64];
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(n) = s.read(&mut drain).await {
@@ -371,7 +391,7 @@ impl HostClient {
         })
         .await;
         for _ in 0..50 {
-            if TcpStream::connect(self.addr()).await.is_err() {
+            if self.connect_server().await.is_err() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -440,7 +460,7 @@ impl HostClient {
         &self,
         target: &TransportTarget,
         service: &str,
-    ) -> Result<TcpStream> {
+    ) -> Result<ServerStream> {
         let mut s = self.connect(true).await?;
         let tport_cmd = match target {
             TransportTarget::Any => "host:transport-any".to_string(),
@@ -548,7 +568,7 @@ impl HostClient {
 
     /// Subscribe to real-time device connection and state changes (`host:track-devices`).
     /// Returns a TCP stream that yields length-prefixed device snapshots.
-    pub async fn track_devices(&self, long: bool) -> Result<TcpStream> {
+    pub async fn track_devices(&self, long: bool) -> Result<ServerStream> {
         let mut s = self.connect(true).await?;
         let cmd = if long {
             "host:track-devices-l"
@@ -582,7 +602,7 @@ impl HostClient {
         &self,
         target: &TransportTarget,
         service: &str,
-    ) -> Result<(TcpStream, u64)> {
+    ) -> Result<(ServerStream, u64)> {
         let mut s = self.connect(true).await?;
         let tport_cmd = match target {
             TransportTarget::Any => "host:tport:any".to_string(),
@@ -708,17 +728,17 @@ impl HostClient {
     }
 
     /// Open real-time JDWP debuggable PID tracker (`track-jdwp`).
-    pub async fn track_jdwp(&self, target: &TransportTarget) -> Result<TcpStream> {
+    pub async fn track_jdwp(&self, target: &TransportTarget) -> Result<ServerStream> {
         self.open_device_service(target, "track-jdwp").await
     }
 
     /// Open raw newline-delimited JDWP debuggable PID stream (`jdwp`).
-    pub async fn jdwp(&self, target: &TransportTarget) -> Result<TcpStream> {
+    pub async fn jdwp(&self, target: &TransportTarget) -> Result<ServerStream> {
         self.open_device_service(target, "jdwp").await
     }
 
     /// Connect to a specific JDWP process for Java debugging (`jdwp:<pid>`).
-    pub async fn open_jdwp(&self, target: &TransportTarget, pid: u32) -> Result<TcpStream> {
+    pub async fn open_jdwp(&self, target: &TransportTarget, pid: u32) -> Result<ServerStream> {
         self.open_device_service(target, &format!("jdwp:{pid}")).await
     }
 
@@ -738,7 +758,7 @@ impl HostClient {
 
     /// Stream device system logs exactly like AOSP `adb logcat`:
     /// `shell:export ANDROID_LOG_TAGS="<$ANDROID_LOG_TAGS>"; exec logcat <escaped args>`.
-    pub async fn logcat(&self, target: &TransportTarget, args: &str) -> Result<TcpStream> {
+    pub async fn logcat(&self, target: &TransportTarget, args: &str) -> Result<ServerStream> {
         let cmd = Self::logcat_shell_command(args);
         self.open_device_service(target, &format!("shell:{cmd}"))
             .await
@@ -1155,7 +1175,7 @@ impl HostClient {
     }
 
     /// Open `track-app` protobuf process stream.
-    pub async fn track_app(&self, target: &TransportTarget) -> Result<TcpStream> {
+    pub async fn track_app(&self, target: &TransportTarget) -> Result<ServerStream> {
         self.open_device_service(target, "track-app").await
     }
 

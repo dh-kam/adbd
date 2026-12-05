@@ -843,7 +843,7 @@ fn transport_token(target: &TransportTarget) -> &'static str {
 }
 
 /// AOSP `read_and_dump` with the default streams callback.
-pub async fn read_and_dump(mut s: tokio::net::TcpStream, use_shell_protocol: bool) -> Result<i32> {
+pub async fn read_and_dump(mut s: crate::socket_spec::ServerStream, use_shell_protocol: bool) -> Result<i32> {
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
     if !use_shell_protocol {

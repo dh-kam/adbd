@@ -12,6 +12,7 @@ pub mod pairing;
 pub mod scheduler;
 pub mod server;
 pub mod shell;
+pub mod socket_spec;
 pub mod sync;
 pub mod usb_monitor;
 
