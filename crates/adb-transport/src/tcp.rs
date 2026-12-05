@@ -21,45 +21,7 @@ pub fn from_tcp_stream(stream: TcpStream) -> (TcpReader, TcpWriter) {
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let enable: libc::c_int = 1;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_KEEPALIVE,
-                (&enable as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            // Match AOSP TCP keepalive tuning (1s idle, 1s interval, 10 probes) so dead Wi-Fi
-            // transports drop in ~11s instead of Linux's 2-hour default.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                let idle: libc::c_int = 1;
-                let intvl: libc::c_int = 1;
-                let cnt: libc::c_int = 10;
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPIDLE,
-                    (&idle as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPINTVL,
-                    (&intvl as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPCNT,
-                    (&cnt as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
-        }
+        set_tcp_keepalive(fd, keepalive_interval());
     }
     let (read_half, write_half) = stream.into_split();
     (
@@ -73,6 +35,72 @@ pub fn from_tcp_stream(stream: TcpStream) -> (TcpReader, TcpWriter) {
         },
         TcpWriter { writer: write_half },
     )
+}
+
+/// AOSP `socket_spec_connect`: `$ADB_TCP_KEEPALIVE_INTERVAL` (seconds, `ParseInt(.., 0)`; `0`
+/// disables keepalive, unparsable or negative values keep the default of 1 s).
+pub fn keepalive_interval() -> i32 {
+    std::env::var("ADB_TCP_KEEPALIVE_INTERVAL")
+        .ok()
+        .and_then(|v| parse_aosp_int(&v))
+        .filter(|v| (0..=i64::from(i32::MAX)).contains(v))
+        .map_or(1, |v| v as i32)
+}
+
+/// `android::base::ParseInt` (`strtoll(s, &end, 0)`): leading whitespace, optional sign, and
+/// `0x` hex / leading-`0` octal prefixes; the whole string must be consumed.
+fn parse_aosp_int(s: &str) -> Option<i64> {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (16, h)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// AOSP `set_tcp_keepalive` (`sysdeps_unix.cpp`): `interval_sec <= 0` turns `SO_KEEPALIVE` off;
+/// otherwise idle time and probe interval are `interval_sec` with 10 probes, so a dead Wi-Fi
+/// transport drops in ~11 intervals instead of Linux's 2-hour default.
+#[cfg(unix)]
+fn set_tcp_keepalive(fd: std::os::fd::RawFd, interval_sec: i32) {
+    let set = |level: libc::c_int, opt: libc::c_int, v: libc::c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&v as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    let enable = libc::c_int::from(interval_sec > 0);
+    if set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, enable) != 0 || enable == 0 {
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let idle_opt = libc::TCP_KEEPIDLE;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let idle_opt = libc::TCP_KEEPALIVE;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    {
+        if set(libc::IPPROTO_TCP, idle_opt, interval_sec) != 0
+            || set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval_sec) != 0
+        {
+            return;
+        }
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 10);
+    }
 }
 
 /// Reunite split `(TcpReader, TcpWriter)` back into a `TcpStream`.
@@ -230,5 +258,45 @@ impl TcpWriter {
     pub async fn shutdown(&mut self) -> Result<()> {
         self.writer.shutdown().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn parse_int_follows_android_base() {
+        assert_eq!(parse_aosp_int("5"), Some(5));
+        assert_eq!(parse_aosp_int("  7"), Some(7));
+        assert_eq!(parse_aosp_int("0x10"), Some(16));
+        assert_eq!(parse_aosp_int("010"), Some(8));
+        assert_eq!(parse_aosp_int("0"), Some(0));
+        assert_eq!(parse_aosp_int("-3"), Some(-3));
+        assert_eq!(parse_aosp_int("5s"), None);
+        assert_eq!(parse_aosp_int(""), None);
+        assert_eq!(parse_aosp_int("08"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keepalive_interval_is_applied() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let get = |fd, level, opt| {
+            let mut v: libc::c_int = -1;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            unsafe { libc::getsockopt(fd, level, opt, (&mut v as *mut libc::c_int).cast(), &mut len) };
+            v
+        };
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        set_tcp_keepalive(s.as_raw_fd(), 7);
+        let fd = s.as_raw_fd();
+        assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 7);
+        assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 7);
+        assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 10);
+        set_tcp_keepalive(fd, 0);
+        assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
     }
 }
