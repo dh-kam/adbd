@@ -94,23 +94,35 @@ pub struct JdwpProcess {
     pub stream: Mutex<JdwpControlSocket>,
 }
 
+/// One connected VM (AOSP `JdwpProcess` in `daemon/jdwp_service.cpp`). Like AOSP, every VM
+/// stays registered for as long as its control socket is open, whatever its flags: `track-jdwp`
+/// and `jdwp:<pid>` only see `debuggable` ones, `track-app` debuggable or profileable ones.
 struct RegisteredJdwp {
     proc: Arc<JdwpProcess>,
     watcher: Option<JoinHandle<()>>,
     token: u64,
+    /// Latest `ProcessInfo` from the VM (initial registration, then every update).
+    entry: ProcessEntry,
 }
 
-struct TrackedAppState {
-    token: u64,
-    watcher: Option<JoinHandle<()>>,
+impl RegisteredJdwp {
+    fn in_jdwp_list(&self) -> bool {
+        self.entry.debuggable
+    }
+}
+
+/// AOSP `app_process_list`: only debuggable or profileable processes are reported.
+fn in_app_list(entry: &ProcessEntry) -> bool {
+    entry.debuggable || entry.profileable
 }
 
 #[derive(Clone)]
 pub struct JdwpRegistry {
     processes: Arc<Mutex<HashMap<u32, RegisteredJdwp>>>,
-    app_tokens: Arc<Mutex<HashMap<u32, TrackedAppState>>>,
     change_tx: broadcast::Sender<()>,
     app_registry: Option<AppProcessRegistry>,
+    /// cgroup v2 mount point used for the `FreezerState` check (overridable in tests).
+    cgroup_root: Arc<std::path::Path>,
 }
 
 impl Default for JdwpRegistry {
@@ -124,9 +136,9 @@ impl JdwpRegistry {
         let (change_tx, _) = broadcast::channel(64);
         Self {
             processes: Arc::new(Mutex::new(HashMap::new())),
-            app_tokens: Arc::new(Mutex::new(HashMap::new())),
             change_tx,
             app_registry: None,
+            cgroup_root: Arc::from(std::path::Path::new(CGROUP_V2_ROOT)),
         }
     }
 
@@ -135,9 +147,9 @@ impl JdwpRegistry {
         let (change_tx, _) = broadcast::channel(64);
         Self {
             processes: Arc::new(Mutex::new(HashMap::new())),
-            app_tokens: Arc::new(Mutex::new(HashMap::new())),
             change_tx,
             app_registry: Some(app_registry),
+            cgroup_root: Arc::from(std::path::Path::new(CGROUP_V2_ROOT)),
         }
     }
 
@@ -152,7 +164,9 @@ impl JdwpRegistry {
     }
 
     /// Register a VM connected over either `SOCK_STREAM` or Android 11+ `SOCK_SEQPACKET`,
-    /// optionally syncing its [`ProcessEntry`] into `track-app` and watching for peer EOF.
+    /// optionally syncing its [`ProcessEntry`] into `track-app`. For `SCM_RIGHTS` VMs a
+    /// watcher removes the process on peer EOF; on `SOCK_SEQPACKET` it also applies every
+    /// `ProcessInfo` update the VM sends (AOSP `jdwp_process_event` FDE_READ).
     pub async fn register_socket(
         &self,
         pid: u32,
@@ -160,7 +174,8 @@ impl JdwpRegistry {
         mode: JdwpAttachMode,
         app_entry: Option<ProcessEntry>,
     ) {
-        // Duplicate the control fd for an independent, event-driven EOF watcher (does not
+        let seqpacket = matches!(socket, JdwpControlSocket::Seqpacket(_));
+        // Duplicate the control fd for an independent, event-driven watcher (does not
         // contend on the per-process stream mutex used for fd passing / bridging).
         let watch_fd = if mode == JdwpAttachMode::ScmRights {
             match dup_cloexec(socket.as_raw_fd()) {
@@ -175,13 +190,9 @@ impl JdwpRegistry {
         };
 
         let token = NEXT_REG_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let entry = if self.app_registry.is_some() {
-            Some(match app_entry {
-                Some(e) => e,
-                None => build_process_entry(pid, true, false, None, None).await,
-            })
-        } else {
-            None
+        let entry = match app_entry {
+            Some(e) => e,
+            None => build_process_entry(pid, true, false, None, None).await,
         };
 
         let proc = Arc::new(JdwpProcess {
@@ -189,6 +200,7 @@ impl JdwpRegistry {
             mode,
             stream: Mutex::new(socket),
         });
+        let debuggable = entry.debuggable;
         {
             let mut map = self.processes.lock().await;
             if map.len() >= MAX_JDWP_PROCESSES && !map.contains_key(&pid) {
@@ -198,36 +210,32 @@ impl JdwpRegistry {
                 );
                 return;
             }
-            if let Some(old) = map.insert(
+            let old = map.insert(
                 pid,
                 RegisteredJdwp {
                     proc: proc.clone(),
                     watcher: None,
                     token,
+                    entry: entry.clone(),
                 },
-            ) && let Some(h) = old.watcher
-            {
+            );
+            let old_in_jdwp = old.as_ref().is_some_and(RegisteredJdwp::in_jdwp_list);
+            let old_in_apps = old.as_ref().is_some_and(|o| in_app_list(&o.entry));
+            if let Some(h) = old.and_then(|o| o.watcher) {
                 h.abort();
             }
-        }
-        {
-            let mut tokens = self.app_tokens.lock().await;
-            if let Some(old_app) = tokens.insert(
-                pid,
-                TrackedAppState {
-                    token,
-                    watcher: None,
-                },
-            ) && let Some(h) = old_app.watcher
-            {
-                h.abort();
+            if let Some(apps) = &self.app_registry {
+                if in_app_list(&entry) {
+                    apps.upsert(entry).await;
+                } else if old_in_apps {
+                    apps.remove(i64::from(pid)).await;
+                }
             }
-            if let (Some(apps), Some(entry)) = (&self.app_registry, entry) {
-                apps.upsert(entry).await;
+            if debuggable || old_in_jdwp {
+                let _ = self.change_tx.send(());
             }
         }
-        info!(pid, ?mode, "registered JDWP debuggable process");
-        let _ = self.change_tx.send(());
+        info!(pid, ?mode, debuggable, "registered JDWP process");
 
         // For SCM_RIGHTS control sockets (real ART VMs), watch for peer EOF/HUP so crashing or
         // exiting apps automatically disappear from `track-jdwp` and `track-app`.
@@ -235,13 +243,15 @@ impl JdwpRegistry {
             let reg = self.clone();
             let proc_bg = proc.clone();
             let handle = tokio::spawn(async move {
-                if let Err(e) = wait_for_peer_close(fd).await {
-                    debug!(pid, "JDWP EOF watcher error: {e}");
+                let res = if seqpacket {
+                    reg.watch_process_updates(pid, &proc_bg, fd).await
+                } else {
+                    wait_for_peer_close(fd).await
+                };
+                if let Err(e) = res {
+                    debug!(pid, "JDWP control socket watcher error: {e}");
                 }
-                debug!(
-                    pid,
-                    "JDWP process control socket closed (EOF); auto-unregistering"
-                );
+                debug!(pid, "JDWP process has disconnected; auto-unregistering");
                 reg.unregister_if_same(pid, &proc_bg).await;
             });
             let mut map = self.processes.lock().await;
@@ -255,61 +265,70 @@ impl JdwpRegistry {
         }
     }
 
-    /// Track a profileable-only (non-debuggable) app in `track-app` without exposing it to JDWP,
-    /// watching `afd` directly (no redundant `dup`) and guarding removal with a registration token.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    async fn register_profileable(
+    /// AOSP `jdwp_process_event` (FDE_READ): every message the VM sends after registering is a
+    /// full `ProcessInfo` update (`adbconnection_client_send_update`). Returns when the peer
+    /// closes or sends something unparseable (AOSP then drops the process: `CloseProcess`).
+    async fn watch_process_updates(
         &self,
         pid: u32,
-        afd: AsyncFd<OwnedFd>,
-        entry: ProcessEntry,
-        apps: AppProcessRegistry,
-    ) {
-        let token = NEXT_REG_TOKEN.fetch_add(1, Ordering::Relaxed);
-        // If this PID previously belonged to a debuggable JDWP process, evict that stale entry.
-        let evicted_jdwp = {
-            let mut map = self.processes.lock().await;
-            if let Some(old) = map.remove(&pid) {
-                if let Some(h) = old.watcher {
-                    h.abort();
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if evicted_jdwp {
-            let _ = self.change_tx.send(());
-        }
-
-        let mut tokens = self.app_tokens.lock().await;
-        apps.upsert(entry).await;
-        let reg = self.clone();
-        let apps_bg = apps.clone();
-        let watcher = tokio::spawn(async move {
-            if let Err(e) = wait_for_peer_close_afd(&afd).await {
-                debug!(pid, "profileable EOF watcher error: {e}");
-            }
-            drop(afd);
-            reg.unregister_app_if_token(pid, token, &apps_bg).await;
-        });
-        if let Some(old) = tokens.insert(
-            pid,
-            TrackedAppState {
-                token,
-                watcher: Some(watcher),
-            },
-        ) && let Some(h) = old.watcher
-        {
-            h.abort();
+        proc: &Arc<JdwpProcess>,
+        fd: OwnedFd,
+    ) -> io::Result<()> {
+        // SAFETY: `fd` is an owned, open descriptor moved into the AsyncFd.
+        let afd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
+        loop {
+            let Some(msg) = recv_seqpacket_update(&afd).await? else {
+                return Ok(());
+            };
+            let Some(update) = parse_process_update(&msg) else {
+                warn!(
+                    pid,
+                    len = msg.len(),
+                    "unparseable ProcessInfo update; dropping JDWP process"
+                );
+                // AOSP ~JdwpProcess: adb_shutdown(socket).
+                // SAFETY: shutdown(2) on a descriptor we own.
+                unsafe { libc::shutdown(afd.as_raw_fd(), libc::SHUT_RDWR) };
+                return Ok(());
+            };
+            debug!(pid, "received JDWP process info update");
+            self.apply_process_update(pid, proc, update).await;
         }
     }
 
-    async fn unregister_app_if_token(&self, pid: u32, token: u64, apps: &AppProcessRegistry) {
-        let mut tokens = self.app_tokens.lock().await;
-        if tokens.get(&pid).is_some_and(|s| s.token == token) {
-            tokens.remove(&pid);
-            apps.remove(i64::from(pid)).await;
+    /// Replace the stored `ProcessInfo` of `proc` (still registered as `pid`) and notify the
+    /// `track-jdwp` / `track-app` listeners whose list changed.
+    async fn apply_process_update(&self, pid: u32, proc: &Arc<JdwpProcess>, update: ProcessEntry) {
+        let (debuggable, profileable) = (update.debuggable, update.profileable);
+        let new_entry = build_process_entry(pid, debuggable, profileable, None, Some(update)).await;
+        let mut map = self.processes.lock().await;
+        let Some(cur) = map.get_mut(&pid).filter(|c| Arc::ptr_eq(&c.proc, proc)) else {
+            return;
+        };
+        let mut new_entry = new_entry;
+        // The VM's uid is fixed; keep the kernel-verified one when an update omits it.
+        if new_entry.uid.is_none() {
+            new_entry.uid = cur.entry.uid;
+            if new_entry.user_id.is_none() {
+                new_entry.user_id = cur.entry.user_id;
+            }
+        }
+        if cur.entry == new_entry {
+            return;
+        }
+        let was_in_jdwp = cur.in_jdwp_list();
+        let was_in_apps = in_app_list(&cur.entry);
+        cur.entry = new_entry.clone();
+        let now_in_jdwp = cur.in_jdwp_list();
+        if let Some(apps) = &self.app_registry {
+            if in_app_list(&new_entry) {
+                apps.upsert(new_entry).await;
+            } else if was_in_apps {
+                apps.remove(i64::from(pid)).await;
+            }
+        }
+        if was_in_jdwp != now_in_jdwp {
+            let _ = self.change_tx.send(());
         }
     }
 
@@ -318,15 +337,11 @@ impl JdwpRegistry {
             let mut map = self.processes.lock().await;
             map.remove(&pid)
         };
-        if let Some(old) = removed {
-            if let Some(h) = old.watcher {
+        if let Some(mut old) = removed {
+            if let Some(h) = old.watcher.take() {
                 h.abort();
             }
-            if let Some(ref apps) = self.app_registry {
-                self.unregister_app_if_token(pid, old.token, apps).await;
-            }
-            info!(pid, "unregistered JDWP debuggable process");
-            let _ = self.change_tx.send(());
+            self.after_removal(pid, &old).await;
         }
     }
 
@@ -341,31 +356,157 @@ impl JdwpRegistry {
             }
         };
         if let Some(old) = removed {
-            if let Some(ref apps) = self.app_registry {
-                self.unregister_app_if_token(pid, old.token, apps).await;
-            }
-            info!(pid, "unregistered JDWP debuggable process");
+            self.after_removal(pid, &old).await;
+        }
+    }
+
+    /// AOSP `CloseProcess`: notify only the lists the process was part of.
+    async fn after_removal(&self, pid: u32, old: &RegisteredJdwp) {
+        if in_app_list(&old.entry)
+            && let Some(ref apps) = self.app_registry
+        {
+            apps.remove(i64::from(pid)).await;
+        }
+        info!(pid, "unregistered JDWP process");
+        if old.in_jdwp_list() {
             let _ = self.change_tx.send(());
         }
     }
 
+    /// PIDs of the debuggable VMs (AOSP `jdwp_process_list`).
     pub async fn get_pids(&self) -> Vec<u32> {
         let map = self.processes.lock().await;
-        let mut pids: Vec<u32> = map.keys().copied().collect();
+        let mut pids: Vec<u32> = map
+            .iter()
+            .filter(|(_, r)| r.in_jdwp_list())
+            .map(|(pid, _)| *pid)
+            .collect();
         pids.sort_unstable();
         pids
     }
 
+    /// Look up the target of a `jdwp:<pid>` connection (AOSP `create_jdwp_connection_fd`):
+    /// only debuggable VMs qualify, and a VM in the cgroup freezer is refused (it would never
+    /// pick up the debugger socket). `None` means the service open must fail (no `OKAY`).
     pub async fn get_process(&self, pid: u32) -> Option<Arc<JdwpProcess>> {
-        self.processes
+        let found = self
+            .processes
             .lock()
             .await
             .get(&pid)
-            .map(|r| r.proc.clone())
+            .filter(|r| r.in_jdwp_list())
+            .map(|r| (r.proc.clone(), r.entry.clone()));
+        let Some((proc, entry)) = found else {
+            warn!("search for pid {pid} failed !!");
+            return None;
+        };
+        let uid = entry.uid.and_then(|u| u32::try_from(u).ok());
+        let root = self.cgroup_root.clone();
+        let frozen = tokio::task::spawn_blocking(move || is_process_in_freezer(&root, uid, pid))
+        .await
+        .unwrap_or(false);
+        if frozen {
+            warn!(
+                "Process {pid} ({}) is frozen. Denying JDWP connection",
+                entry.process_name.as_deref().unwrap_or("")
+            );
+            return None;
+        }
+        Some(proc)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.change_tx.subscribe()
+    }
+}
+
+/// libprocessgroup's cgroup v2 mount point (`cgroups.json` `Cgroups2.Path`).
+const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+
+/// Candidate paths of libprocessgroup's `FreezerState` attribute (`task_profiles.json`:
+/// controller `freezer`, file `cgroup.freeze`) for an app process. The v2 freezer controller
+/// is rooted either at the cgroup2 root or at its `apps` sub-hierarchy (configurable in
+/// `cgroups.json`); app processes live in `uid_<uid>/pid_<pid>` below it.
+fn freezer_state_paths(cgroup_root: &std::path::Path, uid: u32, pid: u32) -> [std::path::PathBuf; 2] {
+    let rel = format!("uid_{uid}/pid_{pid}/cgroup.freeze");
+    [cgroup_root.join("apps").join(&rel), cgroup_root.join(rel)]
+}
+
+/// Real uid of `pid` from `/proc/<pid>/status` (used when the VM did not report its uid).
+fn proc_real_uid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// AOSP `is_process_in_freezer`: the process's `cgroup.freeze` reads exactly `"1\n"`.
+/// Unresolvable or unreadable paths count as not frozen.
+fn is_process_in_freezer(cgroup_root: &std::path::Path, uid: Option<u32>, pid: u32) -> bool {
+    let Some(uid) = uid.or_else(|| proc_real_uid(pid)) else {
+        debug!(pid, "Failed to build frozen path (unknown uid)");
+        return false;
+    };
+    for path in freezer_state_paths(cgroup_root, uid, pid) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return content == "1\n";
+        }
+    }
+    debug!(pid, uid, "Failed to read cgroup.freeze");
+    false
+}
+
+/// Decode a `ProcessInfo` update: Android 16+ `libadbconnection` sends `adb.proto.ProcessEntry`
+/// protobufs (AOSP `ProcessInfo::parseProtobufString`); Android 11–15 ART the raw 32-byte struct.
+fn parse_process_update(msg: &[u8]) -> Option<ProcessEntry> {
+    if let Some((_, entry)) = parse_art_process_info(msg) {
+        return Some(entry);
+    }
+    ProcessEntry::decode(msg).ok()
+}
+
+/// Receive the next `SOCK_SEQPACKET` message (up to AOSP `MAX_APP_MESSAGE_LENGTH` bytes).
+/// Returns `None` on peer close; a zero-byte datagram from a live peer is skipped.
+async fn recv_seqpacket_update(afd: &AsyncFd<OwnedFd>) -> io::Result<Option<Vec<u8>>> {
+    const MAX_APP_MESSAGE_LENGTH: usize = 4096;
+    let mut buf = vec![0u8; MAX_APP_MESSAGE_LENGTH];
+    loop {
+        let mut guard = afd.readable().await?;
+        let res = guard.try_io(|inner| {
+            // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+            let n = unsafe {
+                libc::recv(
+                    inner.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        match res {
+            Ok(Ok(0)) => {
+                if poll_is_peer_closed(afd.as_raw_fd())? {
+                    return Ok(None);
+                }
+            }
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            Ok(Err(e)) if e.raw_os_error() == Some(libc::ECONNRESET) => return Ok(None),
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => {}
+        }
     }
 }
 
@@ -966,6 +1107,11 @@ pub async fn handle_jdwp_list(registry: JdwpRegistry, stream: DeviceStream) {
 /// - In `ScmRights` mode (real Android ART), creates a Unix `socketpair`, passes one fd to the
 ///   ART process over `@jdwp-control` via `sendmsg(SCM_RIGHTS)`, and bridges the other end!
 /// - In `Direct` mode, bridges directly to the registered mock socket.
+///
+/// Ordering matches AOSP: the open is refused without `OKAY` when [`JdwpRegistry::get_process`]
+/// finds no attachable VM (unknown, not debuggable, or frozen); otherwise the service is
+/// accepted (`OKAY`) before the fd reaches the VM (AOSP stages it until `@jdwp-control` is
+/// writable), and a failed hand-off closes the stream.
 pub async fn handle_jdwp_attach(proc: Arc<JdwpProcess>, stream: DeviceStream) {
     let (host_side, mut app_side) = match UnixStream::pair() {
         Ok(p) => p,
@@ -1179,6 +1325,15 @@ pub async fn start_jdwp_control_seqpacket_server(
         return Err(io::Error::last_os_error());
     }
     let listener = unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE)? };
+    // `track-app` must see every registered VM: make sure the registry feeds this registry.
+    let registry = if registry.app_registry.is_some() {
+        registry
+    } else {
+        JdwpRegistry {
+            app_registry: Some(app_registry),
+            ..registry
+        }
+    };
 
     info!(
         "JDWP SOCK_SEQPACKET control server listening on @{}",
@@ -1222,7 +1377,6 @@ pub async fn start_jdwp_control_seqpacket_server(
             };
 
             let reg = registry.clone();
-            let apps = app_registry.clone();
             tokio::spawn(async move {
                 let cred = peer_cred(peer_fd.as_raw_fd()).ok();
                 let Ok(afd) = (unsafe { AsyncFd::register(peer_fd) }) else {
@@ -1275,19 +1429,15 @@ pub async fn start_jdwp_control_seqpacket_server(
                     build_process_entry(pid, debuggable, profileable, cred.as_ref(), parsed_entry)
                         .await;
 
-                if debuggable {
-                    reg.register_socket(
-                        pid,
-                        JdwpControlSocket::Seqpacket(afd),
-                        JdwpAttachMode::ScmRights,
-                        Some(entry),
-                    )
-                    .await;
-                } else if profileable {
-                    // Profileable-only app (not JDWP debuggable): track in `track-app` only,
-                    // watching `afd` directly without exposing it in `JdwpRegistry`.
-                    reg.register_profileable(pid, afd, entry, apps).await;
-                }
+                // AOSP keeps every VM connected to @jdwp-control (debuggable, profileable or
+                // neither) and filters per list; `JdwpRegistry` does the same.
+                reg.register_socket(
+                    pid,
+                    JdwpControlSocket::Seqpacket(afd),
+                    JdwpAttachMode::ScmRights,
+                    Some(entry),
+                )
+                .await;
             });
         }
     });
@@ -1720,5 +1870,179 @@ mod tests {
         }
         assert!(gone);
         srv.abort();
+    }
+
+    fn send_seqpacket(fd: &OwnedFd, payload: &[u8]) {
+        let rc = unsafe {
+            libc::send(
+                fd.as_raw_fd(),
+                payload.as_ptr().cast::<libc::c_void>(),
+                payload.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        assert_eq!(rc, payload.len() as isize);
+    }
+
+    async fn wait_until<F, Fut>(mut f: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..100 {
+            if f().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<()>) -> usize {
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// AOSP `jdwp_process_event`: every `ProcessInfo` the VM sends after registering replaces
+    /// the stored one; listeners are only notified when their list changes.
+    #[tokio::test]
+    async fn seqpacket_process_info_updates_are_applied() {
+        let sock_name = format!("radbd_seqpkt_upd_{}_{}", std::process::id(), rand::random::<u32>());
+        let apps = AppProcessRegistry::new();
+        let reg = JdwpRegistry::with_app_registry(apps.clone());
+        let srv = start_jdwp_control_seqpacket_server(reg.clone(), apps.clone(), sock_name.as_bytes())
+            .await
+            .unwrap();
+
+        let mut entry = ProcessEntry {
+            pid: 6100,
+            debuggable: true,
+            profileable: false,
+            architecture: "arm64".into(),
+            user_id: Some(0),
+            process_name: Some("<pre-initialized>".into()),
+            package_names: Vec::new(),
+            waiting_for_debugger: Some(false),
+            uid: Some(10123),
+        };
+        let client = connect_art_jdwp_seqpacket(sock_name.as_bytes(), &entry.encode_to_vec()).unwrap();
+        assert!(wait_until(|| async { reg.get_pids().await == vec![6100] }).await);
+        let mut jdwp_rx = reg.subscribe();
+        let mut app_rx = apps.subscribe();
+
+        // 1. Name / packages / waiting-for-debugger / user change: track-app only.
+        entry.process_name = Some("com.example.app".into());
+        entry.package_names = vec!["com.example.app".into()];
+        entry.waiting_for_debugger = Some(true);
+        entry.user_id = Some(10);
+        send_seqpacket(&client, &entry.encode_to_vec());
+        assert!(
+            wait_until(|| async {
+                apps.snapshot().await.process.first().and_then(|p| p.process_name.clone())
+                    == Some("com.example.app".into())
+            })
+            .await
+        );
+        let got = apps.snapshot().await.process[0].clone();
+        assert_eq!(got, entry);
+        assert_eq!(drain(&mut app_rx), 1);
+        assert_eq!(drain(&mut jdwp_rx), 0, "pid list unchanged");
+
+        // 2. Identical update: nobody is notified.
+        send_seqpacket(&client, &entry.encode_to_vec());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(drain(&mut app_rx), 0);
+        assert_eq!(drain(&mut jdwp_rx), 0);
+
+        // 3. No longer debuggable but profileable: leaves track-jdwp / jdwp:<pid>, stays in
+        //    track-app.
+        entry.debuggable = false;
+        entry.profileable = true;
+        send_seqpacket(&client, &entry.encode_to_vec());
+        assert!(wait_until(|| async { reg.get_pids().await.is_empty() }).await);
+        assert!(reg.get_process(6100).await.is_none());
+        assert_eq!(drain(&mut jdwp_rx), 1);
+        assert!(apps.snapshot().await.process[0].profileable);
+
+        // 4. Neither: also leaves track-app but stays connected; becoming debuggable again
+        //    brings it back.
+        entry.profileable = false;
+        send_seqpacket(&client, &entry.encode_to_vec());
+        assert!(wait_until(|| async { apps.snapshot().await.process.is_empty() }).await);
+        entry.debuggable = true;
+        send_seqpacket(&client, &entry.encode_to_vec());
+        assert!(wait_until(|| async { reg.get_pids().await == vec![6100] }).await);
+        assert_eq!(apps.snapshot().await.process.len(), 1);
+
+        // 5. An unparseable update drops the process (AOSP `CloseProcess`).
+        send_seqpacket(&client, &[0xff, 0xff, 0xff]);
+        assert!(
+            wait_until(|| async {
+                reg.get_pids().await.is_empty() && apps.snapshot().await.process.is_empty()
+            })
+            .await
+        );
+        drop(client);
+        srv.abort();
+    }
+
+    #[test]
+    fn freezer_state_path_resolution() {
+        let root = std::env::temp_dir().join(format!(
+            "radbd_freezer_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let apps_dir = root.join("apps/uid_10123/pid_4242");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        assert!(!is_process_in_freezer(&root, Some(10123), 4141), "missing file: not frozen");
+        std::fs::write(apps_dir.join("cgroup.freeze"), "0\n").unwrap();
+        assert!(!is_process_in_freezer(&root, Some(10123), 4242));
+        std::fs::write(apps_dir.join("cgroup.freeze"), "1\n").unwrap();
+        assert!(is_process_in_freezer(&root, Some(10123), 4242));
+        assert!(!is_process_in_freezer(&root, Some(10124), 4242), "uid is part of the path");
+        // Freezer controller at the cgroup2 root (no `apps` sub-hierarchy).
+        let flat = root.join("uid_10200/pid_77");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("cgroup.freeze"), "1\n").unwrap();
+        assert!(is_process_in_freezer(&root, Some(10200), 77));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AOSP `send_socket_to_process`: a frozen VM is refused before any socket is handed out.
+    #[tokio::test]
+    async fn jdwp_connection_to_frozen_process_is_refused() {
+        let root: std::path::PathBuf = std::env::temp_dir().join(format!(
+            "radbd_freezer_reg_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let dir = root.join("apps/uid_10555/pid_5150");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.freeze"), "1\n").unwrap();
+
+        let apps = AppProcessRegistry::new();
+        let mut reg = JdwpRegistry::with_app_registry(apps.clone());
+        reg.cgroup_root = Arc::from(root.as_path());
+        let (a, _b) = UnixStream::pair().unwrap();
+        let entry = ProcessEntry {
+            pid: 5150,
+            debuggable: true,
+            architecture: "arm64".into(),
+            process_name: Some("com.example.frozen".into()),
+            uid: Some(10555),
+            ..Default::default()
+        };
+        reg.register_socket(5150, JdwpControlSocket::Stream(a), JdwpAttachMode::ScmRights, Some(entry))
+            .await;
+        // Still listed (AOSP lists frozen processes), but `jdwp:5150` is refused.
+        assert_eq!(reg.get_pids().await, vec![5150]);
+        assert!(reg.get_process(5150).await.is_none());
+        std::fs::write(dir.join("cgroup.freeze"), "0\n").unwrap();
+        assert!(reg.get_process(5150).await.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
