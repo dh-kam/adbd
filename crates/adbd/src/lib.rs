@@ -16,6 +16,7 @@ pub mod property;
 pub mod restorecon;
 pub mod pty;
 pub mod scheduler;
+pub mod seapp;
 pub mod seclog;
 pub mod server;
 pub mod service;

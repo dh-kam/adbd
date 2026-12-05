@@ -106,6 +106,21 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
         .await
         .map_err(|e| TransportError::Usb(format!("failed to open USB device {}: {e}", info.serial)))?;
 
+    // AOSP `LibUsbDevice::RetrieveSpeeds`: the maximum speed comes from the BOS descriptor's
+    // SuperSpeed / SuperSpeedPlus device capabilities (0 when the device has no BOS, e.g. a
+    // plain USB 2.0 device). libusb reads it with a 1 s control-transfer timeout.
+    const USB_DT_BOS: u8 = 0x0f;
+    let max_speed_mbps = match device
+        .get_descriptor(USB_DT_BOS, 0, 0, std::time::Duration::from_secs(1))
+        .await
+    {
+        Ok(bos) => max_speed_from_bos(&bos),
+        Err(e) => {
+            debug!(serial = %info.serial, "no BOS descriptor: {e}");
+            0
+        }
+    };
+
     // Locate the Bulk IN and Bulk OUT endpoint addresses on the ADB interface.
     let config = device
         .active_configuration()
@@ -207,9 +222,75 @@ pub async fn open_usb_device(info: &UsbAdbDeviceInfo) -> Result<(UsbReader, UsbW
         "opened ADB USB endpoints"
     );
 
-    let reader = UsbReader::new(interface.clone(), ep_in, in_mps);
+    let mut reader = UsbReader::new(interface.clone(), ep_in, in_mps);
+    reader.max_speed_mbps = max_speed_mbps;
     let writer = UsbWriter::new(interface, ep_out, out_mps);
     Ok((reader, writer))
+}
+
+/// Maximum speed in Mbps advertised by a BOS descriptor, as AOSP adb's libusb backend computes it
+/// (`RetrieveSpeeds` + `ExtractMaxSuperSpeed` / `ExtractMaxSuperSpeedPlus`, with libusb's BOS
+/// and capability parsing): the highest of the SuperSpeed capability's `wSpeedSupported` top bit
+/// (1 / 12 / 480 / 5000 Mbps) and every SuperSpeedPlus sublink `mantissa * {0, 0, 1, 1000}[exp]`.
+pub fn max_speed_from_bos(bos: &[u8]) -> u64 {
+    const USB_DT_BOS: u8 = 0x0f;
+    const USB_DT_DEVICE_CAPABILITY: u8 = 0x10;
+    const SS_USB_DEVICE_CAPABILITY: u8 = 0x03;
+    const SUPERSPEED_PLUS_CAPABILITY: u8 = 0x0a;
+    // libusb_get_bos_descriptor: 5-byte header, then wTotalLength bytes.
+    if bos.len() < 5 || bos[1] != USB_DT_BOS || bos[0] < 5 {
+        return 0;
+    }
+    let total = (u16::from_le_bytes([bos[2], bos[3]]) as usize).min(bos.len());
+    let num_caps = bos[4];
+    let mut off = bos[0] as usize;
+    let mut max = 0u64;
+    for _ in 0..num_caps {
+        let rest = &bos[off.min(total)..total];
+        if rest.len() < 3 || rest[1] != USB_DT_DEVICE_CAPABILITY {
+            break; // "short dev-cap descriptor read" / "unexpected descriptor"
+        }
+        let len = rest[0] as usize;
+        if len < 3 {
+            return 0; // "invalid dev-cap bLength": the whole BOS read fails
+        }
+        if len > rest.len() {
+            break;
+        }
+        let cap = &rest[..len];
+        match cap[2] {
+            // libusb_get_ss_usb_device_capability_descriptor (bLength >= 10).
+            SS_USB_DEVICE_CAPABILITY if len >= 10 => {
+                let w_speed_supported = u16::from_le_bytes([cap[4], cap[5]]);
+                let speed = match w_speed_supported.checked_ilog2() {
+                    Some(0) => 1,
+                    Some(1) => 12,
+                    Some(2) => 480,
+                    Some(3) => 5000,
+                    _ => 0,
+                };
+                max = max.max(speed);
+            }
+            // libusb_get_ssplus_usb_device_capability_descriptor (bLength >= 12, plus one
+            // dword per sublink speed attribute: (bmAttributes & 0xf) + 1 of them).
+            SUPERSPEED_PLUS_CAPABILITY if len >= 12 => {
+                let attrs = (u32::from_le_bytes(cap[4..8].try_into().unwrap()) & 0xf) as usize + 1;
+                if len < 12 + attrs * 4 {
+                    // "short ssplus capability descriptor"
+                } else {
+                    const EXPONENT: [u64; 4] = [0, 0, 1, 1000];
+                    for a in cap[12..12 + attrs * 4].as_chunks::<4>().0 {
+                        let attr = u32::from_le_bytes(*a);
+                        let speed = u64::from(attr >> 16) * EXPONENT[((attr >> 4) & 0x3) as usize];
+                        max = max.max(speed);
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += len;
+    }
+    max
 }
 
 /// Persistent in-progress payload read state stored on `UsbReader` so `read_packet()` is
@@ -234,9 +315,17 @@ pub struct UsbReader {
     /// Leftover bytes from a USB transfer that returned more bytes than the current packet needed.
     carry_over: BytesMut,
     pending_payload: Option<UsbPendingPayload>,
+    /// See [`UsbReader::max_speed_mbps`].
+    max_speed_mbps: u64,
 }
 
 impl UsbReader {
+    /// Maximum speed the device advertises in its BOS descriptor, in Mbps (0 if unknown), as
+    /// reported in the `max_speed` field of AOSP's proto `devices` listing.
+    pub fn max_speed_mbps(&self) -> u64 {
+        self.max_speed_mbps
+    }
+
     const MAX_HEADER_ZLPS: usize = 1;
     const MAX_HEADER_STALLS: usize = 3;
 
@@ -256,6 +345,7 @@ impl UsbReader {
             free_data_bufs,
             carry_over: BytesMut::new(),
             pending_payload: None,
+            max_speed_mbps: 0,
         }
     }
 
@@ -615,5 +705,56 @@ impl UsbWriter {
             self.wait_one_complete().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_speed_from_bos;
+
+    /// BOS header + USB 2.0 Extension + SuperSpeed capability (`wSpeedSupported` = FS|HS|SS), as a
+    /// Linux gadget on a SuperSpeed UDC reports it.
+    const SS_BOS: [u8; 22] = [
+        5, 0x0f, 22, 0, 2, // BOS: wTotalLength 22, 2 caps
+        7, 0x10, 0x02, 0x06, 0, 0, 0, // USB 2.0 Extension (LPM)
+        10, 0x10, 0x03, 0x00, 0x0e, 0x00, 0x01, 0x0a, 0xff, 0x07, // SuperSpeed USB
+    ];
+
+    #[test]
+    fn bos_superspeed_capability() {
+        assert_eq!(max_speed_from_bos(&SS_BOS), 5000);
+        // High-speed only (`wSpeedSupported` = FS|HS) -> 480.
+        let mut hs = SS_BOS;
+        hs[16] = 0x06;
+        assert_eq!(max_speed_from_bos(&hs), 480);
+    }
+
+    #[test]
+    fn bos_superspeed_plus_capability() {
+        // SSAC = 1 -> two sublink attributes: 10 Gbps RX and TX (mantissa 10, exponent 3 = Gb/s).
+        let mut bos = SS_BOS.to_vec();
+        bos.extend_from_slice(&[20, 0x10, 0x0a, 0, 1, 0, 0, 0, 0x00, 0x11, 0, 0]);
+        bos.extend_from_slice(&0x000a_0030u32.to_le_bytes());
+        bos.extend_from_slice(&0x000a_00b0u32.to_le_bytes());
+        bos[2] = bos.len() as u8;
+        bos[4] = 3;
+        assert_eq!(max_speed_from_bos(&bos), 10_000);
+        // Kb/s exponents count as 0 (AOSP multiplier table {0, 0, 1, 1000}).
+        let n = bos.len();
+        bos[n - 8..n - 4].copy_from_slice(&0x0fff_0010u32.to_le_bytes());
+        bos[n - 4..].copy_from_slice(&0x0fff_0090u32.to_le_bytes());
+        assert_eq!(max_speed_from_bos(&bos), 5000);
+    }
+
+    #[test]
+    fn bos_malformed_or_missing() {
+        assert_eq!(max_speed_from_bos(&[]), 0);
+        assert_eq!(max_speed_from_bos(&[18, 1, 0, 2, 0]), 0); // not a BOS descriptor
+        // A capability with bLength < 3 fails the whole BOS read (libusb LIBUSB_ERROR_IO).
+        let mut bad = SS_BOS;
+        bad[5] = 2;
+        assert_eq!(max_speed_from_bos(&bad), 0);
+        // Truncated capability list: parse what is complete.
+        assert_eq!(max_speed_from_bos(&SS_BOS[..12]), 0);
     }
 }

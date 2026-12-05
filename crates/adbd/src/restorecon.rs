@@ -13,13 +13,12 @@
 //!   regex is anchored as `^<regex>$` (PCRE2 `DOTALL`); `<<none>>` means "do not label".
 //! - restorecon: canonical path = realpath(dirname) + basename, `lstat`, look up, compare with
 //!   `security.selinux` and `lsetxattr` when different.
-//! - App data directories (`/data/data/<pkg>/…`, `/data/user*/<n>/<pkg>/…`, …): libselinux
-//!   (`pkgdir_selabel_lookup`) computes the label from `seapp_contexts` + `packages.list`, and the
-//!   result depends only on the package and user — every path below a package directory gets the
-//!   same type and MLS categories as the package directory installd created. Instead of porting
-//!   the seapp_contexts engine we copy the package directory's current label. Limitation: if
-//!   installd left the package directory mislabelled we propagate that label, and the package
-//!   directory itself (or paths not below a package directory) is left untouched.
+//! - App data paths (`is_app_data_path`: `/data/data/…`, `/data/user{,_de}/…`,
+//!   `/data/storage_area/…`, `/mnt/expand/<uuid>/user{,_de}/…`, `…/misc_{ce,de}/<n>/sdksandbox`):
+//!   when file_contexts matched, `pkgdir_selabel_lookup` replaces the type and MLS range of that
+//!   context using seapp_contexts and the package's `packages.list` entry (see [`crate::seapp`]).
+//!   Paths that do not name a package (e.g. `/data/user/0`) keep the file_contexts label; an
+//!   unknown package or a failed lookup leaves the file unchanged.
 //! - Specs whose regex uses PCRE2-only syntax the Rust engine cannot express are skipped (logged
 //!   once); literal `{` that PCRE accepts is translated.
 //! - Only when SELinux is enabled (`/sys/fs/selinux` mounted); failures are logged and ignored
@@ -376,65 +375,6 @@ fn fnmatch_pathname_leading_dir(pat: &[u8], s: &[u8]) -> bool {
         .all(|(p, c)| crate::fs_config::fnmatch_noescape(p, c))
 }
 
-/// Length of the package directory prefix (`/data/data/<pkg>`, `/data/user/<n>/<pkg>`, …) of an
-/// app data path, following libselinux `extract_pkgname_and_userid`.
-fn package_root_len(p: &[u8]) -> Option<usize> {
-    const UUID: &[u8] = b"????????-????-????-????-????????????";
-    // `U` = numeric user id, `X` = expand volume UUID, `P` = package name.
-    const LAYOUTS: &[&[&[u8]]] = &[
-        &[b"data", b"data", b"P"],
-        &[b"data", b"user", b"U", b"P"],
-        &[b"data", b"user_de", b"U", b"P"],
-        &[b"data", b"storage_area", b"U", b"P"],
-        &[b"mnt", b"expand", b"X", b"user", b"U", b"P"],
-        &[b"mnt", b"expand", b"X", b"user_de", b"U", b"P"],
-        &[b"data", b"misc_ce", b"U", b"sdksandbox", b"P"],
-        &[b"data", b"misc_de", b"U", b"sdksandbox", b"P"],
-        &[b"mnt", b"expand", b"X", b"misc_ce", b"U", b"sdksandbox", b"P"],
-        &[b"mnt", b"expand", b"X", b"misc_de", b"U", b"sdksandbox", b"P"],
-    ];
-    let rest = p.strip_prefix(b"/")?;
-    let comps: Vec<&[u8]> = rest.split(|&b| b == b'/').collect();
-    'layout: for layout in LAYOUTS {
-        if comps.len() < layout.len() {
-            continue;
-        }
-        let mut len = 0usize;
-        for (want, got) in layout.iter().zip(comps.iter()) {
-            let ok = match *want {
-                b"U" => !got.is_empty() && got.iter().all(u8::is_ascii_digit),
-                b"X" => crate::fs_config::fnmatch_noescape(UUID, got),
-                b"P" => !got.is_empty() && *got != b"." && *got != b"..",
-                lit => lit == *got,
-            };
-            if !ok {
-                continue 'layout;
-            }
-            len += 1 + got.len();
-        }
-        return Some(len);
-    }
-    None
-}
-
-/// App data label (see module docs): the package directory's label for paths strictly below it.
-fn app_data_label(canon: &[u8]) -> Option<String> {
-    label_below_root(canon, package_root_len(canon)?, XATTR_SELINUX)
-}
-
-fn label_below_root(canon: &[u8], root_len: usize, xattr: &std::ffi::CStr) -> Option<String> {
-    if canon.len() <= root_len + 1 {
-        return None; // the package directory itself: owned by installd
-    }
-    let root = CString::new(&canon[..root_len]).ok()?;
-    // SAFETY: valid C string and buffers.
-    let label = read_label(|b, n| unsafe { libc::lgetxattr(root.as_ptr(), xattr.as_ptr(), b, n) })?;
-    if label.is_empty() {
-        return None;
-    }
-    String::from_utf8(label).ok()
-}
-
 /// Canonical path like `selinux_android_restorecon_common`.
 fn canonical_path(path: &Path) -> io::Result<PathBuf> {
     let base = path.file_name();
@@ -474,17 +414,109 @@ fn read_label(get: impl Fn(*mut libc::c_void, usize) -> isize) -> Option<Vec<u8>
     }
 }
 
-/// The label file_contexts assigns to `path` (canonicalised) for file type `mode`.
+/// `restorecon_sb`'s label computation for a canonical path: `Ok(None)` when file_contexts has
+/// no match (nothing to do, even for app data), the file_contexts context otherwise, replaced by
+/// `pkgdir_selabel_lookup`'s seapp_contexts label for app data paths. `Err` means the app data
+/// lookup failed and restorecon must not relabel.
+pub fn compute_label(
+    fc: &FileContexts,
+    key: &[u8],
+    mode: u32,
+    app: &dyn Fn() -> AppData,
+) -> Result<Option<String>, String> {
+    let Some(ctx) = fc.lookup(key, mode) else { return Ok(None) };
+    if is_app_data_path(key) {
+        let app = app();
+        let env = crate::seapp::AppDataEnv {
+            seapp: &app.seapp,
+            packages: &app.packages,
+            username_of: &app.username_of,
+            check_context: &app.check_context,
+        };
+        if let Some(label) = crate::seapp::pkgdir_selabel_lookup(key, ctx, &env)? {
+            return Ok(Some(label));
+        }
+    }
+    Ok(Some(ctx.to_string()))
+}
+
+/// What app data labelling uses: seapp_contexts, a packages.list snapshot, `getpwuid` and
+/// `security_check_context`.
+#[derive(Clone)]
+pub struct AppData {
+    pub seapp: std::sync::Arc<crate::seapp::SeappContexts>,
+    pub packages: std::sync::Arc<crate::seapp::PackageList>,
+    pub username_of: fn(u32) -> Option<String>,
+    pub check_context: fn(&str) -> bool,
+}
+
+/// seapp_contexts are loaded once per process like libselinux (`seapp_once`). libselinux also
+/// parses packages.list only once, so packages installed after adbd's first app data lookup
+/// could never be labelled; we re-read it whenever its modification time changes.
+fn app_data() -> AppData {
+    use std::sync::{Arc, Mutex};
+    static SEAPP: OnceLock<Arc<crate::seapp::SeappContexts>> = OnceLock::new();
+    type Cached = Option<(Option<std::time::SystemTime>, Arc<crate::seapp::PackageList>)>;
+    static PACKAGES: Mutex<Cached> = Mutex::new(None);
+    let seapp = SEAPP.get_or_init(|| Arc::new(crate::seapp::SeappContexts::load())).clone();
+    let mtime = std::fs::metadata(crate::seapp::PACKAGES_LIST).and_then(|m| m.modified()).ok();
+    let mut cache = PACKAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let packages = match &*cache {
+        Some((t, list)) if *t == mtime => list.clone(),
+        _ => {
+            let text = std::fs::read(crate::seapp::PACKAGES_LIST).unwrap_or_else(|e| {
+                tracing::error!("SELinux: Could NOT parse package list: {e}");
+                Vec::new()
+            });
+            let list = Arc::new(crate::seapp::PackageList::parse(&String::from_utf8_lossy(&text)));
+            *cache = Some((mtime, list.clone()));
+            list
+        }
+    };
+    AppData { seapp, packages, username_of: getpwuid_name, check_context: security_check_context }
+}
+
+/// `getpwuid(uid)->pw_name` (bionic resolves AIDs, OEM ranges and the partition passwd files).
+fn getpwuid_name(uid: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 1024];
+    // SAFETY: zeroed passwd is a valid out-parameter.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: valid buffers; `out` is set to `&pw` or null.
+    let rc = unsafe { libc::getpwuid_r(uid as libc::uid_t, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || pw.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: pw_name points into `buf` and is NUL-terminated.
+    let name = unsafe { std::ffi::CStr::from_ptr(pw.pw_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// `security_check_context`: the kernel validates a context written to selinuxfs.
+fn security_check_context(ctx: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open("/sys/fs/selinux/context")
+    else {
+        return false;
+    };
+    let mut v = ctx.as_bytes().to_vec();
+    v.push(0);
+    f.write(&v).is_ok()
+}
+
+/// The label `selinux_android_restorecon` assigns to `path` (canonicalised) for file type
+/// `mode`; `None` when nothing should be set (no match or a failed app data lookup, logged).
 pub fn label_for(path: &Path, mode: u32) -> Option<String> {
     let fc = handle()?;
     let canon = canonical_path(path).ok()?;
-    let key = canon.as_os_str().as_bytes();
-    // restorecon_sb: no file_contexts match -> nothing to do, even for app data.
-    let ctx = fc.lookup(key, mode)?;
-    if is_app_data_path(key) {
-        return app_data_label(key);
+    match compute_label(fc, canon.as_os_str().as_bytes(), mode, &app_data) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("SELinux: {e}");
+            tracing::warn!("SELinux: Could not set context for {}", canon.display());
+            None
+        }
     }
-    Some(ctx.to_string())
 }
 
 /// Label an open descriptor as if it were `path` (used for files written to a temporary name
@@ -526,12 +558,13 @@ fn restorecon_inner(path: &Path) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(&canon)?;
     use std::os::unix::fs::MetadataExt;
     let Some(ctx) = label_for(&canon, meta.mode()) else {
-        return Ok(()); // no match: not an error
+        return Ok(()); // no match (or a failed app data lookup, already logged)
     };
     let c = cstr(&canon)?;
     // SAFETY: valid C string and buffers.
-    let old = read_label(|b, n| unsafe { libc::lgetxattr(c.as_ptr(), XATTR_SELINUX.as_ptr(), b, n) });
-    if old.as_deref() == Some(ctx.as_bytes()) {
+    let old = read_label(|b, n| unsafe { libc::lgetxattr(c.as_ptr(), XATTR_SELINUX.as_ptr(), b, n) })
+        .ok_or_else(io::Error::last_os_error)?; // `lgetfilecon` failure: restorecon_sb fails
+    if old == ctx.as_bytes() {
         return Ok(());
     }
     let mut v = ctx.into_bytes();
@@ -600,55 +633,83 @@ mod tests {
         assert!(!is_app_data_path(b"/data/misc_ce/0/other"));
     }
 
+    /// `restorecon_sb` + `pkgdir_selabel_lookup` with fixture file_contexts / seapp_contexts /
+    /// packages.list (rules quoted from android-17.0.0_r1 sepolicy).
     #[test]
-    fn app_data_package_roots() {
-        let root = |p: &[u8]| package_root_len(p).map(|n| String::from_utf8_lossy(&p[..n]).into_owned());
-        assert_eq!(root(b"/data/data/com.x/files/a").as_deref(), Some("/data/data/com.x"));
-        assert_eq!(root(b"/data/data/com.x").as_deref(), Some("/data/data/com.x"));
-        assert_eq!(root(b"/data/user/10/com.x/f").as_deref(), Some("/data/user/10/com.x"));
-        assert_eq!(root(b"/data/user_de/0/com.x/f").as_deref(), Some("/data/user_de/0/com.x"));
-        assert_eq!(
-            root(b"/data/misc_ce/0/sdksandbox/com.x/s").as_deref(),
-            Some("/data/misc_ce/0/sdksandbox/com.x")
+    fn app_data_labels_from_seapp_contexts() {
+        use std::sync::Arc;
+        // plat_file_contexts: `/data/data(/.*)?  u:object_r:app_data_file:s0`,
+        // `/data/user(_de)?(/.*)?  u:object_r:system_data_file:s0` (as in sepolicy).
+        let fc = FileContexts::parse([r#"
+/data(/.*)?                 u:object_r:system_data_file:s0
+/data/data(/.*)?            u:object_r:app_data_file:s0
+/data/user(_de)?(/.*)?      u:object_r:system_data_file:s0
+/data/user/[0-9]+(/.*)?     u:object_r:app_data_file:s0
+/data/user_de/[0-9]+(/.*)?  u:object_r:app_data_file:s0
+"#]);
+        let seapp = crate::seapp::SeappContexts::parse([(
+            "user=system seinfo=platform domain=system_app type=system_app_data_file\n\
+             user=_app seinfo=platform domain=platform_app_36 type=app_data_file levelFrom=user\n\
+             user=_app isPrivApp=true domain=priv_app_36 type=privapp_data_file levelFrom=user\n\
+             user=_app minTargetSdkVersion=34 domain=untrusted_app_34 type=app_data_file levelFrom=all\n\
+             user=_app domain=untrusted_app_25 type=app_data_file levelFrom=user\n",
+            "system",
+        )])
+        .unwrap();
+        let packages = crate::seapp::PackageList::parse(
+            "com.example 10123 1 /data/user/0/com.example default:targetSdkVersion=35 3003\n\
+             com.android.settings 1000 0 /data/user/0/com.android.settings platform:privapp:targetSdkVersion=36 none\n\
+             com.android.priv 10050 0 /data/user/0/com.android.priv default:privapp:targetSdkVersion=36 none\n\
+             com.bad 10051 0 /data/user/0/com.bad default:targetSdkVersion=36 none\n",
         );
-        assert_eq!(
-            root(b"/mnt/expand/01234567-89ab-cdef-0123-456789abcdef/user/0/com.x/f").as_deref(),
-            Some("/mnt/expand/01234567-89ab-cdef-0123-456789abcdef/user/0/com.x")
-        );
-        assert_eq!(root(b"/data/user/abc/com.x/f"), None);
-        assert_eq!(root(b"/data/data/"), None);
-        assert_eq!(root(b"/data/local/tmp/x"), None);
-    }
-
-    /// M3: files below a package directory get the package directory's label (type + MLS
-    /// categories), the package directory itself is untouched.
-    #[test]
-    fn app_data_label_copies_package_dir_label() {
-        let base = std::env::temp_dir().join(format!("rc_app_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("pkg/files")).unwrap();
-        let pkg_path = base.join("pkg");
-        let pkg = cstr(&pkg_path).unwrap();
-        // `security.selinux` needs SELinux/CAP_SYS_ADMIN; use a user xattr for the test.
-        let xattr = c"user.rc_test";
-        let label = b"u:object_r:app_data_file:s0:c10,c256,c512,c768\0";
-        // SAFETY: valid C strings and buffer.
-        let rc = unsafe {
-            libc::lsetxattr(pkg.as_ptr(), xattr.as_ptr(), label.as_ptr().cast(), label.len(), 0)
+        let app = AppData {
+            seapp: Arc::new(seapp),
+            packages: Arc::new(packages),
+            username_of: |id| (id == 1000).then(|| "system".to_string()),
+            check_context: |_| true,
         };
-        if rc != 0 {
-            eprintln!("user xattrs unsupported here ({}); skipping", io::Error::last_os_error());
-            let _ = std::fs::remove_dir_all(&base);
-            return;
-        }
-        let root_len = pkg_path.as_os_str().len();
-        let file = base.join("pkg/files/new.txt");
+        let reg = s_ifreg();
+        let label = |p: &str| compute_label(&fc, p.as_bytes(), reg, &|| app.clone());
+        // Untrusted app (targetSdk 35 >= 34): levelFrom=all -> c123,c256,c512,c768.
         assert_eq!(
-            label_below_root(file.as_os_str().as_bytes(), root_len, xattr).as_deref(),
-            Some("u:object_r:app_data_file:s0:c10,c256,c512,c768")
+            label("/data/data/com.example/files/a.txt").unwrap().as_deref(),
+            Some("u:object_r:app_data_file:s0:c123,c256,c512,c768")
         );
-        assert_eq!(label_below_root(pkg_path.as_os_str().as_bytes(), root_len, xattr), None);
-        let _ = std::fs::remove_dir_all(&base);
+        // The package directory itself is relabelled too.
+        assert_eq!(
+            label("/data/user/0/com.example").unwrap().as_deref(),
+            Some("u:object_r:app_data_file:s0:c123,c256,c512,c768")
+        );
+        // Secondary user 10: uid 1010123 -> userid c522.
+        assert_eq!(
+            label("/data/user_de/10/com.example/x").unwrap().as_deref(),
+            Some("u:object_r:app_data_file:s0:c123,c256,c522,c768")
+        );
+        // uid 1000 (getpwuid -> "system"): no levelFrom, the file_contexts range s0 stays.
+        assert_eq!(
+            label("/data/user_de/0/com.android.settings/shared_prefs/p.xml").unwrap().as_deref(),
+            Some("u:object_r:system_app_data_file:s0")
+        );
+        assert_eq!(
+            label("/data/user/0/com.android.priv/f").unwrap().as_deref(),
+            Some("u:object_r:privapp_data_file:s0:c512,c768")
+        );
+        // Not a package path: the file_contexts label.
+        assert_eq!(label("/data/user/0").unwrap().as_deref(), Some("u:object_r:app_data_file:s0"));
+        assert_eq!(label("/data/local/tmp/x").unwrap().as_deref(), Some("u:object_r:system_data_file:s0"));
+        // Unknown package: restorecon fails (no relabel).
+        assert!(label("/data/data/com.unknown/f").is_err());
+        // No file_contexts match at all: nothing to do even for app data.
+        let empty = FileContexts::parse(["/system(/.*)? u:object_r:system_file:s0\n"]);
+        assert_eq!(compute_label(&empty, b"/data/data/com.example/f", reg, &|| app.clone()).unwrap(), None);
+        // security_check_context rejecting the computed context fails the lookup.
+        let bad = AppData { check_context: |_| false, ..app.clone() };
+        assert!(compute_label(&fc, b"/data/data/com.bad/f", reg, &|| bad.clone()).is_err());
+        // ... but an unchanged context is not checked.
+        assert_eq!(
+            compute_label(&fc, b"/data/user/0", reg, &|| bad.clone()).unwrap().as_deref(),
+            Some("u:object_r:app_data_file:s0")
+        );
     }
 
     /// L5: a spec the Rust engine cannot compile is skipped instead of failing every lookup;
