@@ -1,5 +1,5 @@
 //! Wire-level minadbd checks over its TCP test transport: the CNXN banner (AOSP
-//! `get_connection_string()`) and delayed-ack `OKAY`s.
+//! `get_connection_string()`), delayed-ack `OKAY`s, and the `kMinadbdHostSocketIOError` exit code.
 
 use std::time::Duration;
 
@@ -104,4 +104,35 @@ async fn minadbd_cnxn_banner_and_delayed_ack_okay() {
     drop((r, w));
 
     let _ = child.kill().await;
+}
+
+/// Sideload mode: the host vanishing mid-transfer is a host socket I/O failure, which AOSP
+/// minadbd reports with exit(kMinadbdHostSocketIOError) = 10.
+#[tokio::test]
+async fn minadbd_exits_10_when_host_drops_mid_sideload() {
+    let base = std::env::temp_dir().join(format!("radb_minadbd_hostio_{}", std::process::id()));
+    let _ = std::fs::remove_file(&base);
+    let port = free_port().await;
+    let mut child = spawn_minadbd(port, &[], &base);
+
+    let (mut r, mut w) = connect(port).await;
+    let reply = handshake(&mut r, &mut w, "shell_v2,cmd").await;
+    assert!(reply.payload.starts_with(b"sideload::ro.product.name="));
+    w.write_packet(&Packet::open(3, 0, "sideload-host:200000:65536", true))
+        .await
+        .unwrap();
+    let okay = recv(&mut r).await;
+    assert_eq!(okay.header.command, Command::Okay);
+    let req = recv(&mut r).await;
+    assert_eq!(req.header.command, Command::Wrte);
+    assert_eq!(&req.payload[..], b"00000000");
+    // Drop the connection instead of sending the block.
+    drop((r, w));
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("minadbd must exit")
+        .unwrap();
+    assert_eq!(status.code(), Some(10), "kMinadbdHostSocketIOError");
+    let _ = std::fs::remove_file(&base);
 }
