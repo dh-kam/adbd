@@ -952,7 +952,8 @@ impl DeviceManager {
             return format!("Emulator already registered on port {adb}");
         }
         let res = async {
-            let (r, w) = connect_tcp(&format!("127.0.0.1:{adb}")).await?;
+            let stream = crate::emulator::connect_emulator_adb_port(adb, None).await?;
+            let (r, w) = adb_transport::from_tcp_stream(stream);
             self.attach_transport(serial, DeviceKind::Local, None, PacketReader::Tcp(r), PacketWriter::Tcp(w))
                 .await
         }

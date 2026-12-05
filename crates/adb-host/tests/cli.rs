@@ -789,3 +789,36 @@ fn server_listens_on_localfilesystem_socket() {
     server_on_unix_socket_spec(&format!("local:{}", path.display()), true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AOSP `connect_emulator_arbitrary_ports`: emulator adb ports are reached on `$ADBHOST`.
+#[cfg(target_os = "linux")]
+#[test]
+fn emulator_connect_uses_adbhost() {
+    let Some(adbd) = adbd_bin() else { return };
+    let dport = free_port();
+    let _d = Daemon(
+        Command::new(adbd)
+            .args(["-a", "127.0.0.2", "-p", &dport.to_string(), "--insecure-no-auth", "--mock-android-services"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.2", dport)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let port = free_port();
+    let _s = Server(port);
+    let o = radb_cmd()
+        .env("ADBHOST", "127.0.0.2")
+        .args(["-P", &port.to_string(), "start-server"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let console = dport - 1;
+    let o = run(port, &["connect", &format!("emu:{console},{dport}")]);
+    assert_eq!(text(&o.stdout), format!("Connected to emulator on ports {console},{dport}\n"));
+}
