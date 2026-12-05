@@ -92,6 +92,20 @@ pub fn parse_bool_property(v: &str) -> Option<bool> {
     }
 }
 
+/// liblog `__android_log_is_debuggable()` value test (`liblog/properties.cpp`): the build is
+/// debuggable only when `ro.debuggable` is exactly `"1"` (`!strcmp(value, "1")`). Unlike
+/// `GetBoolProperty`, spellings such as `true`/`yes`/`on` do NOT count. Upstream adbd uses this
+/// for every `ro.debuggable` decision (privilege drop, capability bounding set, auth policy,
+/// `adb root`/`unroot`, `spin`, `root:` local sockets, trade-in mode).
+pub fn is_debuggable_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `__android_log_is_debuggable()`: read `ro.debuggable` and apply [`is_debuggable_value`].
+pub fn android_log_is_debuggable_sync() -> bool {
+    is_debuggable_value(get_android_property_sync("ro.debuggable").as_deref())
+}
+
 /// `android::base::GetBoolProperty(name, default)`.
 pub fn get_bool_property_sync(name: &str, default: bool) -> bool {
     get_android_property_sync(name)
@@ -230,7 +244,7 @@ pub async fn get_android_property(name: &str) -> Option<String> {
 /// - `adb unroot` (`service.adb.root=0`) always drops.
 pub fn should_drop_privileges_sync() -> bool {
     let ro_secure = get_bool_property_sync("ro.secure", true);
-    let ro_debuggable = get_bool_property_sync("ro.debuggable", false);
+    let ro_debuggable = android_log_is_debuggable_sync();
     drop_privileges_policy(
         ro_secure,
         ro_debuggable,
@@ -262,7 +276,7 @@ fn drop_privileges_policy(ro_secure: bool, ro_debuggable: bool, root_prop: Optio
 pub fn android_auth_required_sync(in_recovery: bool) -> bool {
     auth_required_policy(
         in_recovery,
-        get_bool_property_sync("ro.debuggable", false),
+        android_log_is_debuggable_sync(),
         get_android_property_sync("ro.boot.verifiedbootstate").as_deref(),
         || get_bool_property_sync("ro.adb.secure", false),
     )
@@ -681,6 +695,29 @@ mod root_seclabel_tests {
         unsafe {
             libc::close(fd0);
             libc::close(fd1);
+        }
+    }
+
+    #[test]
+    fn ro_debuggable_is_exactly_1_like_liblog() {
+        assert!(is_debuggable_value(Some("1")));
+        for v in ["true", "0", "", "yes", "on", "y", "1 ", " 1", "01", "false"] {
+            assert!(!is_debuggable_value(Some(v)), "{v:?} must not be debuggable");
+        }
+        assert!(!is_debuggable_value(None));
+    }
+
+    #[test]
+    fn bool_property_parser_matches_android_base_parse_bool() {
+        // ro.secure / ro.adb.secure go through GetBoolProperty -> ParseBool.
+        for v in ["1", "y", "yes", "on", "true"] {
+            assert_eq!(parse_bool_property(v), Some(true), "{v:?}");
+        }
+        for v in ["0", "n", "no", "off", "false"] {
+            assert_eq!(parse_bool_property(v), Some(false), "{v:?}");
+        }
+        for v in ["", "TRUE", "Yes", "2", " 1"] {
+            assert_eq!(parse_bool_property(v), None, "{v:?}");
         }
     }
 
