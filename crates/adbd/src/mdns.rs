@@ -226,6 +226,75 @@ impl Drop for MdnsAdvertiser {
     }
 }
 
+/// A service adbd advertises itself (the framework does not own the registration).
+///
+/// Backend choice, mirroring upstream `daemon/mdns.cpp`:
+/// - On Android, adbd registers through the platform `mdnsd` (libmdnssd `DNSServiceRegister`
+///   over `/dev/socket/mdnsd`, see [`crate::mdnsd`]) after `EnsureMdnsdStarted`. That is the only
+///   path upstream has, and it keeps a single mDNS responder per device.
+/// - When mdnsd cannot be reached at all (no `/dev/socket/mdnsd`: off-device runs, containers or
+///   builds without mdnsd), we fall back to our own multicast responder (`mdns-sd`). Upstream would
+///   just log the error; the fallback keeps wireless discovery working where there is no mdnsd.
+///   A registration *rejected* by mdnsd is reported as an error, without fallback (upstream).
+pub enum LocalServiceRegistration {
+    Mdnsd(crate::mdnsd::MdnsdRegistration),
+    Responder(MdnsAdvertiser),
+}
+
+impl LocalServiceRegistration {
+    /// Which backend holds the registration (for logs / tests).
+    pub fn backend(&self) -> &'static str {
+        match self {
+            LocalServiceRegistration::Mdnsd(_) => "mdnsd",
+            LocalServiceRegistration::Responder(_) => "mdns-sd",
+        }
+    }
+
+    /// Unregister (`DNSServiceRefDeallocate` / responder goodbye) without blocking Tokio workers.
+    pub async fn shutdown_async(self) {
+        match self {
+            LocalServiceRegistration::Mdnsd(reg) => drop(reg),
+            LocalServiceRegistration::Responder(adv) => adv.shutdown_async().await,
+        }
+    }
+}
+
+/// AOSP `register_mdns_service(index, port, service_name)` for the non-framework path: advertise
+/// `service` (a `kADBDNSServices` name such as `_adb._tcp`) as `instance` on `port` with the
+/// `buildTxtRecord` attributes. Blocking (mdnsd startup wait, connect retries, responder setup):
+/// call it from a blocking thread.
+pub fn register_local_service(
+    service: &str,
+    instance: &str,
+    port: u16,
+    model: &str,
+) -> Result<LocalServiceRegistration, String> {
+    let txt = adb_txt_record(model);
+    if crate::android_os::is_android() {
+        crate::mdnsd::ensure_mdnsd_started();
+        let record = crate::mdnsd::encode_txt_record(&txt);
+        match crate::mdnsd::MdnsdRegistration::register(instance, service, port, &record) {
+            Ok(reg) => {
+                info!(service, instance, port, "adbd mDNS service registered with mdnsd");
+                return Ok(LocalServiceRegistration::Mdnsd(reg));
+            }
+            Err(crate::mdnsd::MdnsdError::Connect(e)) => {
+                warn!("mdnsd unavailable ({e}); using the built-in mDNS responder for {service}");
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Could not register mDNS service {service}, error ({}): {e}",
+                    e.code()
+                ));
+            }
+        }
+    }
+    let mut adv = MdnsAdvertiser::new()?;
+    let props: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    adv.advertise(&format!("{service}.local."), instance, port, &props)?;
+    Ok(LocalServiceRegistration::Responder(adv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
