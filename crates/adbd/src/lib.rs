@@ -10,6 +10,7 @@ pub mod logcat;
 pub mod logd;
 pub mod logging;
 pub mod mdns;
+pub mod mdnsd;
 pub mod pairing;
 pub mod property;
 pub mod restorecon;
