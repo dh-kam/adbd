@@ -422,32 +422,110 @@ fn prepare(cli: &Cli) -> PreparedRuntime {
     }
 }
 
-fn main() {
-    // `RUST_LOG`, else liblog's `log.tag.adbd` (V/D → debug) on Android, else info.
+/// Logging setup. Filter precedence: `RUST_LOG`; else the AOSP trace setting
+/// (`persist.adb.trace_mask` on Android, `$ADB_TRACE` elsewhere — `adb_trace.cpp`); else liblog's
+/// `log.tag.adbd` (V/D → debug) on Android; else info.
+///
+/// Under Android init stderr is /dev/null, so we log to logcat (tag `adbd`) like AOSP, lazily
+/// reconnecting if `logd` starts late or restarts (M-14). With a trace setting and a non-tty
+/// stdout, AOSP `start_device_log` redirects stdout/stderr to `/data/adb/adb-<time>-<pid>`, which
+/// receives everything while logcat only gets INFO and above.
+fn init_logging() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let on_android = adbd::android_os::is_android();
+    let trace_setting = if on_android {
+        adbd::android_os::get_android_property_sync("persist.adb.trace_mask").unwrap_or_default()
+    } else {
+        std::env::var("ADB_TRACE").unwrap_or_default()
+    };
+    let trace = adbd::logging::parse_trace_mask(&trace_setting);
     let filter = || {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            let verbose = adbd::android_os::is_android()
+            if let Some(d) = adbd::logging::trace_mask_directives(trace.mask) {
+                return EnvFilter::new(d);
+            }
+            let verbose = on_android
                 && adbd::android_os::get_android_property_sync("log.tag.adbd")
                     .is_some_and(|v| matches!(v.as_str(), "V" | "D" | "VERBOSE" | "DEBUG"));
             EnvFilter::new(if verbose { "debug" } else { "info" })
         })
     };
-    // Under Android init stderr is /dev/null: log to logcat (tag `adbd`) like AOSP,
-    // lazily reconnecting if `logd` starts late or restarts (M-14).
-    let logd = (adbd::android_os::is_android() && std::env::var_os("ADBD_LOG_STDERR").is_none())
+
+    // "Don't open log file if no tracing, since this will block the crypto unmount of /data".
+    // SAFETY: isatty has no preconditions.
+    let device_log = !trace_setting.is_empty()
+        && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 0
+        && start_device_log();
+
+    let logd = (on_android && std::env::var_os("ADBD_LOG_STDERR").is_none())
         .then(|| adbd::logd::LogdWriter::connect_lazy("adbd"));
-    match logd {
-        Some(w) => tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .with_ansi(false)
-            .without_time()
-            .with_writer(w)
+    let registry = tracing_subscriber::registry();
+    match (logd, device_log) {
+        (Some(w), true) => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(w)
+                    .with_filter(EnvFilter::new("info")),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter()),
+            )
             .init(),
-        None => tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .with_writer(std::io::stderr)
+        (Some(w), false) => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(w)
+                    .with_filter(filter()),
+            )
+            .init(),
+        (None, _) => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(!device_log)
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter()),
+            )
             .init(),
     }
+    for tag in &trace.unknown {
+        tracing::error!("Unknown trace flag: {tag}");
+    }
+}
+
+/// AOSP `start_device_log`: redirect stdout/stderr to `/data/adb/adb-<time>-<pid>` (0640).
+fn start_device_log() -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o640)
+        .open(adbd::logging::device_log_file_name())
+    else {
+        return false;
+    };
+    // SAFETY: dup2 onto the standard descriptors while still single-threaded.
+    unsafe {
+        libc::dup2(f.as_raw_fd(), libc::STDOUT_FILENO);
+        libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    eprintln!("--- adb starting (pid {}) ---", std::process::id());
+    true
+}
+
+fn main() {
+    init_logging();
 
     // AOSP `getopt_long`: an unknown option prints a diagnostic and exits with status 1.
     let cli = match Cli::try_parse() {

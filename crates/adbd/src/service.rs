@@ -607,7 +607,9 @@ impl ServiceHandler {
             stream_w.close().await;
             in_task.abort();
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                if let Ok(st) = child.wait().await {
+                    log_shell_exit(child_pid, &st).await;
+                }
             });
             return;
         }
@@ -618,7 +620,13 @@ impl ServiceHandler {
             1u8
         } else {
             tokio::select! {
-                w = child.wait() => w.map(|s| exit_status_code(&s)).unwrap_or(1) as u8,
+                w = child.wait() => match w {
+                    Ok(st) => {
+                        log_shell_exit(child_pid, &st).await;
+                        exit_status_code(&st) as u8
+                    }
+                    Err(_) => 1,
+                },
                 _ = &mut peer_closed_rx => {
                     aborted_by_peer = true;
                     crate::pty::terminate_child_tree(&mut child, child_pid).await;
@@ -845,7 +853,13 @@ impl ServiceHandler {
             1u8
         } else {
             tokio::select! {
-                w = child.wait() => w.map(|s| exit_status_code(&s)).unwrap_or(1) as u8,
+                w = child.wait() => match w {
+                    Ok(st) => {
+                        log_shell_exit(child_pid, &st).await;
+                        exit_status_code(&st) as u8
+                    }
+                    Err(_) => 1,
+                },
                 _ = &mut peer_closed_rx => {
                     aborted_by_peer = true;
                     crate::pty::terminate_child_tree(&mut child, child_pid).await;
@@ -1272,6 +1286,20 @@ fn encode_fbinfo(w: u32, h: u32, format: u32, color_space: u32) -> Option<[u8; 5
 
 fn encode_fb_v2_header(width: u32, height: u32, _size: u32) -> [u8; 56] {
     encode_fbinfo(width, height, 1, 0).expect("RGBA_8888 is supported")
+}
+
+/// AOSP `Subprocess::WaitForExit` `ADB_LOG(Shell)` lines (`debug.adbd.logging=shell`).
+async fn log_shell_exit(pid: Option<u32>, status: &std::process::ExitStatus) {
+    use std::os::unix::process::ExitStatusExt;
+    if !crate::logging::is_logging_enabled(crate::logging::LogType::Shell).await {
+        return;
+    }
+    let pid = pid.map_or(-1, |p| p as i64);
+    if let Some(sig) = status.signal() {
+        tracing::info!("subprocess {pid} killed by signal {sig}");
+    } else if let Some(code) = status.code() {
+        tracing::info!("subprocess {pid} exited with status {code}");
+    }
 }
 
 /// AOSP-compatible exit status: real exit code, or `128 + signal` for signal-terminated children.

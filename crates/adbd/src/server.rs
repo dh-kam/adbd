@@ -1122,6 +1122,14 @@ async fn run_daemon_transport(
         cnxn.verify_checksum()?;
     }
 
+    if crate::logging::is_logging_enabled(crate::logging::LogType::Connection).await {
+        info!(
+            "received CNXN: version={}, maxdata = {}, banner = '{}'",
+            cnxn.header.arg0,
+            cnxn.header.arg1,
+            String::from_utf8_lossy(&cnxn.payload)
+        );
+    }
     let host_banner = adb_proto::DeviceBanner::parse(&cnxn.payload);
     let host_wants_dack = host_banner.supports_delayed_ack();
     let delayed_ack = config.enable_delayed_ack && host_wants_dack;
@@ -1494,6 +1502,9 @@ async fn run_daemon_transport(
                     continue;
                 }
                 let dest = pkt.open_destination();
+                if crate::logging::is_logging_enabled(crate::logging::LogType::Service).await {
+                    info!("transport {} opening service {dest}", ctx.transport_serial);
+                }
                 if crate::android_os::is_android() {
                     // Android 17 adbd logs every service request (`daemon_service_to_fd`).
                     info!("adbd service requested '{dest}'");
