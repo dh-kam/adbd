@@ -1178,7 +1178,8 @@ impl DeviceManager {
                 return Err(e.into());
             }
         };
-        // AOSP (libusb backend) reports the negotiated link speed in proto `devices`.
+        // AOSP (libusb backend) reports the negotiated link speed and the BOS-advertised
+        // maximum speed in proto `devices`.
         let negotiated = match info.device_info.speed() {
             Some(nusb::Speed::Low) => 1,
             Some(nusb::Speed::Full) => 12,
@@ -1190,7 +1191,7 @@ impl DeviceManager {
         self.usb_speeds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(usb_path.clone(), (negotiated, 0));
+            .insert(usb_path.clone(), (negotiated, r.max_speed_mbps()));
         self.attach_transport(
             info.serial.clone(),
             DeviceKind::Usb,
