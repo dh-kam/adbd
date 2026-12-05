@@ -652,9 +652,9 @@ def s25():
     return True, f"sent {sent} packets (seed {ARGS.seed})"
 
 
-@scenario("S26", "Deep stream-state fuzz: valid framing, no CNXN, 6000 packets")
+@scenario("S26", "Deep stream-state fuzz: valid framing, no mid-session CNXN, 6000 packets")
 def s26():
-    # Keeps every link alive (no CNXN, no bad magic) so the stream / service state machine is
+    # Keeps every link alive (no second CNXN, no bad magic) so the stream / service state machine is
     # what gets fuzzed: real OPENs mixed with random WRTE/OKAY/CLSE on live and dead ids.
     rng = random.Random(ARGS.seed + 26)
     svcs = (b"shell:cat", b"shell,v2,raw:cat", b"sync:", b"exec:cat", b"shell:true", b"tcp:1",

@@ -895,50 +895,18 @@ pub async fn read_and_dump(mut s: crate::socket_spec::ServerStream, use_shell_pr
     Ok(code)
 }
 
-/// Run `adb exec-in <cmd>` (pipes local stdin raw into `exec:<cmd>` and relays stdout).
+/// Run `adb exec-in <cmd>`: like AOSP `copy_to_file(STDIN_FILENO, fd)`, pipe local stdin raw
+/// into `exec:<cmd>` until EOF, then close the stream and return. The remote stdout is not
+/// relayed, and the command does not wait for the remote side to close (it would block forever
+/// on e.g. `exec-in 'cat > file'`, since `exec:` has no half-close).
 pub async fn run_exec_in(client: &HostClient, target: &TransportTarget, cmd: &str) -> Result<()> {
-    let stream = client
+    let mut stream = client
         .open_device_service(target, &format!("exec:{cmd}"))
         .await?;
-    let (mut sock_r, mut sock_w) = stream.into_split();
-
-    #[cfg(unix)]
-    let (stdin_guard, mut stdin_rx) = StdinReaderGuard::spawn()?;
-
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    // Declare task guard AFTER `stdin_guard` so cancellation aborts `in_task` before joining stdin.
-    let mut in_task_guard = TaskAbortGuard(Some(tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            while let Some(chunk) = stdin_rx.recv().await {
-                if sock_w.write_all(&chunk).await.is_err() {
-                    break;
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let mut stdin = tokio::io::stdin();
-            let _ = tokio::io::copy(&mut stdin, &mut sock_w).await;
-        }
-        let _ = sock_w.flush().await;
-        // ADB `exec:` has no half-close (`A_CLSE` kills both directions on `adbd`), so do NOT
-        // call `sock_w.shutdown().await` or drop `sock_w` until remote stdout closes.
-        let _ = done_rx.await;
-        drop(sock_w);
-    })));
-
-    let mut stdout = tokio::io::stdout();
-    let res = tokio::io::copy(&mut sock_r, &mut stdout).await;
-    let _ = stdout.flush().await;
-    let _ = done_tx.send(());
-    if let Some(t) = in_task_guard.take() {
-        t.abort();
-        let _ = t.await;
-    }
-    #[cfg(unix)]
-    drop(stdin_guard);
-    res?;
+    let mut stdin = tokio::io::stdin();
+    tokio::io::copy(&mut stdin, &mut stream).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
     Ok(())
 }
 

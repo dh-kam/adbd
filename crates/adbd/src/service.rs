@@ -599,7 +599,9 @@ impl ServiceHandler {
         }
 
         if aborted_by_peer {
-            crate::pty::terminate_child_tree(&mut child, child_pid).await;
+            if !crate::pty::drain_pty_input(&pty, &mut child).await {
+                crate::pty::terminate_child_tree(&mut child, child_pid).await;
+            }
             out_task.abort();
         } else if !is_v2 {
             // AOSP (no protocol): the PTY master *is* the local socket; EIO on it closes the
@@ -629,7 +631,9 @@ impl ServiceHandler {
                 },
                 _ = &mut peer_closed_rx => {
                     aborted_by_peer = true;
-                    crate::pty::terminate_child_tree(&mut child, child_pid).await;
+                    if !crate::pty::drain_pty_input(&pty, &mut child).await {
+                        crate::pty::terminate_child_tree(&mut child, child_pid).await;
+                    }
                     1u8
                 }
             }
@@ -1058,9 +1062,15 @@ impl ServiceHandler {
             let map = reverse_map.lock().await;
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
+            // AOSP `format_listeners`: entries on a transport without a serial print "(reverse)".
+            let serial = if ctx.transport_serial.is_empty() {
+                "(reverse)"
+            } else {
+                ctx.transport_serial.as_str()
+            };
             let mut body: String = entries
                 .into_iter()
-                .map(|(rem, (loc, _))| format!("{} {rem} {loc}\n", ctx.transport_serial))
+                .map(|(rem, (loc, _))| format!("{serial} {rem} {loc}\n"))
                 .collect();
             truncate_utf8(&mut body, 0xffff);
             format!("{:04x}{body}", body.len()).into_bytes()

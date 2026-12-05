@@ -21,6 +21,7 @@ use tokio::io::unix::AsyncFd;
 /// An allocated Unix PTY pair with non-blocking async master fd.
 pub struct PtyMaster {
     master: AsyncFd<OwnedFd>,
+    slave_path: CString,
 }
 
 impl PtyMaster {
@@ -74,12 +75,37 @@ impl PtyMaster {
             }
 
             let async_master = AsyncFd::register(master_owned)?;
-            Ok((Self { master: async_master }, slave_owned))
+            Ok((
+                Self {
+                    master: async_master,
+                    slave_path: c_slave,
+                },
+                slave_owned,
+            ))
         }
     }
 
     pub fn raw_fd(&self) -> RawFd {
         self.master.as_raw_fd()
+    }
+
+    /// Bytes written to the master that the child has not read yet (`FIONREAD` on a fresh
+    /// slave descriptor; `None` if that cannot be determined).
+    pub fn unread_input(&self) -> Option<usize> {
+        // SAFETY: plain open/ioctl/close on a path we own; the fd never escapes this function.
+        unsafe {
+            let fd = libc::open(
+                self.slave_path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            );
+            if fd < 0 {
+                return None;
+            }
+            let mut n: libc::c_int = 0;
+            let rc = libc::ioctl(fd, libc::FIONREAD as _, &mut n);
+            libc::close(fd);
+            (rc == 0).then_some(n.max(0) as usize)
+        }
     }
 
     /// Update the PTY window size (`TIOCSWINSZ`) and notify the foreground process group (`SIGWINCH`).
@@ -394,6 +420,36 @@ pub fn signal_process_group(pid: u32, sig: libc::c_int) {
 
 /// Grace period between `SIGHUP` and `SIGKILL` when the peer closes a shell stream.
 pub const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Upper bound on how long a `CLSE` teardown waits for the child to read input that was already
+/// written to its PTY (e.g. `adb exec-in 'cat > f'`, whose data and `CLSE` arrive back to back).
+pub const PEER_CLOSE_INPUT_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Before hanging up a PTY child on `CLSE`, let it consume the input the host sent ahead of the
+/// `CLSE`, so that data is not discarded by the hangup. Returns `true` if the child exited in the
+/// meantime (it then needs no signal). Children with no unread input are not delayed.
+pub async fn drain_pty_input(pty: &PtyMaster, child: &mut tokio::process::Child) -> bool {
+    // Let the line discipline take in bytes the input pump has just written.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let deadline = tokio::time::Instant::now() + PEER_CLOSE_INPUT_DRAIN;
+    let mut had_input = false;
+    while matches!(pty.unread_input(), Some(n) if n > 0) {
+        had_input = true;
+        tokio::select! {
+            r = child.wait() => return r.is_ok(),
+            _ = tokio::time::sleep_until(deadline) => return false,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+    }
+    if had_input {
+        // The child read the last bytes; give it a moment to act on them (write the file).
+        tokio::select! {
+            r = child.wait() => return r.is_ok(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+    }
+    false
+}
 
 /// AOSP-like teardown on stream `CLSE`: `SIGHUP` the process group, give it a short grace
 /// period to exit cleanly (shells save history, editors restore the terminal), then `SIGKILL`.

@@ -83,10 +83,10 @@ for c in "${CLIENTS[@]}"; do
       -append "console=ttyAMA0 rdinit=/init quiet loglevel=3 clients=$c mode=$mode" \
       < /dev/null > "$log" 2>&1 || true
     out=$(tr -d '\r' < "$log")
-    fails=$(grep -cE "INTEGRITY FAIL|FUSE PACKAGE FAIL" <<<"$out" || true)
+    fails=$(grep -cE "INTEGRITY FAIL|FUSE PACKAGE FAIL|REVERSE LIST FAIL|EXEC-IN FAIL" <<<"$out" || true)
     if [ "$mode" = full ]; then
-      ok=$(grep -E "^hello-usb$|^after-server-restart$|^after-replug$|^sleep procs after unbind: 0$" <<<"$out" | wc -l)
-      want=4
+      ok=$(grep -E "^hello-usb$|^after-server-restart$|^after-replug$|^sleep procs after unbind: 0$|^REVERSE LIST OK$|^EXEC-IN OK$" <<<"$out" | wc -l)
+      want=6
     elif [ "$mode" = sideload ]; then
       ok=$(grep -cE "^FUSE PACKAGE OK$|^sideload rc=0$" <<<"$out" || true)
       want=2

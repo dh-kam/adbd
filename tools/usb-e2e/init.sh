@@ -4,6 +4,7 @@
 export PATH=/bin:/usr/bin HOME=/root
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs tmp /tmp
 mount -t configfs none /sys/kernel/config
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts  # PTY-backed services (exec:, shell:<cmd> v1)
 ip link set lo up
 for m in udc-core libcomposite usb_f_fs dummy_hcd; do insmod /mods/$m.ko || echo "INSMOD FAIL $m"; done
 for m in vsock vmw_vsock_virtio_transport_common vsock_loopback; do insmod /mods/$m.ko || echo "INSMOD FAIL $m"; done
@@ -105,6 +106,14 @@ for C in $CLIENTS; do
     $C -d push /tmp/$f /tmp/dev_$f; echo "push rc=$?"; $C -d pull /tmp/dev_$f /tmp/back_$f; echo "pull rc=$?"
     cmp /tmp/$f /tmp/back_$f && echo "INTEGRITY OK $f" || echo "INTEGRITY FAIL $f"
   done
+  # AOSP format_listeners: the USB transport has no serial, so entries show "(reverse)".
+  $C -d reverse tcp:7001 tcp:7002 >/dev/null
+  if $C -d reverse --list | grep -q '^(reverse) tcp:7001 tcp:7002$'; then echo "REVERSE LIST OK"
+  else echo "REVERSE LIST FAIL"; $C -d reverse --list; fi
+  $C -d reverse --remove-all
+  # exec-in returns at stdin EOF and the data written just before CLSE reaches the child.
+  rm -f /tmp/exec_in; echo exec-in-data | $C -d exec-in 'cat > /tmp/exec_in'; echo "exec-in rc=$?"
+  sleep 1; [ "$(cat /tmp/exec_in 2>/dev/null)" = exec-in-data ] && echo "EXEC-IN OK" || echo "EXEC-IN FAIL"
   echo "--- host server restart on the same ENABLE (mid-session CNXN)"
   t $C kill-server; t $C start-server; sleep 2
   t $C -d shell echo after-server-restart

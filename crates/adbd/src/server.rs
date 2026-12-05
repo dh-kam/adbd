@@ -1006,8 +1006,10 @@ async fn usb_link(
         move |r, w| {
             let d = deps.clone();
             async move {
+                // AOSP registers the FFS transport with no serial (`register_usb_transport(...,
+                // nullptr, ...)`), so `reverse --list` shows "(reverse)" for it.
                 if let Err(e) = run_daemon_transport(
-                    "UsbFfs".to_string(),
+                    String::new(),
                     r,
                     w,
                     d.cfg,
@@ -1505,7 +1507,12 @@ async fn run_daemon_transport(
                 }
                 let dest = pkt.open_destination();
                 if crate::logging::is_logging_enabled(crate::logging::LogType::Service).await {
-                    info!("transport {} opening service {dest}", ctx.transport_serial);
+                    let name = if ctx.transport_serial.is_empty() {
+                        "UsbFfs"
+                    } else {
+                        &ctx.transport_serial
+                    };
+                    info!("transport {name} opening service {dest}");
                 }
                 if crate::android_os::is_android() {
                     // Android 17 adbd logs every service request (`daemon_service_to_fd`).

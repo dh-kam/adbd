@@ -283,6 +283,42 @@ fn device_commands_match_aosp() {
     let o = run(port, &["-s", &s1, "exec-out", "echo", "a  b", "$HOME"]);
     assert_eq!(text(&o.stdout), "a  b $HOME\n");
 
+    // exec-in returns at stdin EOF (AOSP copy_to_file), even though `cat` never closes.
+    let ei = format!("/tmp/radb_cli_ei_{}", std::process::id());
+    let mut child = radb_cmd()
+        .args(["-P", &port.to_string(), "-s", &s1, "exec-in", &format!("cat > {ei}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"exec-in data\n").unwrap();
+    }
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("exec-in did not exit after stdin EOF");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+    let mut got = String::new();
+    for _ in 0..40 {
+        got = text(&run(port, &["-s", &s1, "shell", &format!("cat {ei}")]).stdout);
+        if !got.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(got, "exec-in data\n");
+    run(port, &["-s", &s1, "shell", &format!("rm -f {ei}")]);
+
     // push / pull / ls.
     let dir = std::env::temp_dir().join(format!("radb_cli_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
