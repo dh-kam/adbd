@@ -538,7 +538,7 @@ async fn spawn_in_process_mock_adb_stack(
         },
     ));
     let (srv, srv_listener) = crate::server::AdbServer::bind("127.0.0.1:0", mgr.clone()).await?;
-    let srv_port = srv.local_addr().map(|a| a.port()).unwrap_or_default();
+    let srv_port = srv.local_addr().port();
     let srv_task = tokio::spawn(async move {
         let _ = srv.serve(srv_listener).await;
     });

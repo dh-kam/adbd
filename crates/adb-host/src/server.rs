@@ -125,8 +125,14 @@ impl AdbServer {
         Ok((server, listener))
     }
 
+    /// The bound TCP address (`0.0.0.0:0` when serving a non-TCP socket spec; see
+    /// [`Self::tcp_addr`]).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+    }
+
     /// The bound TCP address (`None` when serving a non-TCP socket spec).
-    pub fn local_addr(&self) -> Option<SocketAddr> {
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
