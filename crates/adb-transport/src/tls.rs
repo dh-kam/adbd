@@ -1,20 +1,17 @@
 use adb_proto::{HEADER_SIZE, Packet, PacketHeader};
 use bytes::BytesMut;
 use rustls::pki_types::CertificateDer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use crate::error::{Result, TransportError};
 
-enum TlsReadInner {
-    Client(ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
-    Server(ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>),
-}
+/// Read half of a client or server TLS stream over any byte stream (TCP, vsock, Unix socket:
+/// AOSP runs TLS over any `FdConnection`).
+type TlsReadInner = Box<dyn AsyncRead + Send + Unpin>;
 
-enum TlsWriteInner {
-    Client(WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
-    Server(WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>),
-}
+/// Write half matching [`TlsReadInner`].
+type TlsWriteInner = Box<dyn AsyncWrite + Send + Unpin>;
 
 pub struct TlsReader {
     inner: TlsReadInner,
@@ -31,9 +28,12 @@ pub struct TlsWriter {
 }
 
 impl TlsReader {
-    pub fn from_client(reader: ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>) -> Self {
+    pub fn from_client<S>(reader: ReadHalf<tokio_rustls::client::TlsStream<S>>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         Self {
-            inner: TlsReadInner::Client(reader),
+            inner: Box::new(reader),
             max_payload: adb_proto::MAX_PAYLOAD as usize,
             raw_hdr: [0u8; HEADER_SIZE],
             hdr_filled: 0,
@@ -42,9 +42,12 @@ impl TlsReader {
         }
     }
 
-    pub fn from_server(reader: ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>) -> Self {
+    pub fn from_server<S>(reader: ReadHalf<tokio_rustls::server::TlsStream<S>>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         Self {
-            inner: TlsReadInner::Server(reader),
+            inner: Box::new(reader),
             max_payload: adb_proto::MAX_PAYLOAD as usize,
             raw_hdr: [0u8; HEADER_SIZE],
             hdr_filled: 0,
@@ -58,11 +61,7 @@ impl TlsReader {
     }
 
     async fn read_slice(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let n = match &mut self.inner {
-            TlsReadInner::Client(r) => r.read(buf).await?,
-            TlsReadInner::Server(r) => r.read(buf).await?,
-        };
-        Ok(n)
+        Ok(self.inner.read(buf).await?)
     }
 
     /// Cancel-safe packet read: partial header/payload progress is persisted in `self`.
@@ -115,14 +114,10 @@ impl TlsReader {
                 let grow = self.payload_buf.capacity().max(INITIAL_CAP).min(remaining);
                 self.payload_buf.reserve(grow);
             }
-            let n = match &mut self.inner {
-                TlsReadInner::Client(r) => {
-                    (&mut *r).take(remaining as u64).read_buf(&mut self.payload_buf).await?
-                }
-                TlsReadInner::Server(r) => {
-                    (&mut *r).take(remaining as u64).read_buf(&mut self.payload_buf).await?
-                }
-            };
+            let n = (&mut self.inner)
+                .take(remaining as u64)
+                .read_buf(&mut self.payload_buf)
+                .await?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -141,29 +136,28 @@ impl TlsWriter {
     /// RFC 8446 max TLS plaintext record size (16 KiB).
     const MAX_TLS_RECORD: usize = 16 * 1024;
 
-    pub fn from_client(writer: WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>) -> Self {
+    pub fn from_client<S>(writer: WriteHalf<tokio_rustls::client::TlsStream<S>>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         Self {
-            inner: TlsWriteInner::Client(writer),
+            inner: Box::new(writer),
             coalesce_buf: Vec::with_capacity(Self::MAX_TLS_RECORD),
         }
     }
 
-    pub fn from_server(writer: WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>) -> Self {
+    pub fn from_server<S>(writer: WriteHalf<tokio_rustls::server::TlsStream<S>>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         Self {
-            inner: TlsWriteInner::Server(writer),
+            inner: Box::new(writer),
             coalesce_buf: Vec::with_capacity(Self::MAX_TLS_RECORD),
         }
     }
 
     async fn write_all_buf(&mut self, buf: &[u8]) -> Result<()> {
-        match &mut self.inner {
-            TlsWriteInner::Client(w) => {
-                w.write_all(buf).await?;
-            }
-            TlsWriteInner::Server(w) => {
-                w.write_all(buf).await?;
-            }
-        }
+        self.inner.write_all(buf).await?;
         Ok(())
     }
 
@@ -196,19 +190,13 @@ impl TlsWriter {
     }
 
     pub async fn flush(&mut self) -> Result<()> {
-        match &mut self.inner {
-            TlsWriteInner::Client(w) => w.flush().await?,
-            TlsWriteInner::Server(w) => w.flush().await?,
-        }
+        self.inner.flush().await?;
         Ok(())
     }
 
     /// Gracefully send a TLS `close_notify` alert and shut down the write half.
     pub async fn shutdown(&mut self) -> Result<()> {
-        match &mut self.inner {
-            TlsWriteInner::Client(w) => w.shutdown().await?,
-            TlsWriteInner::Server(w) => w.shutdown().await?,
-        }
+        self.inner.shutdown().await?;
         Ok(())
     }
 }
@@ -219,6 +207,19 @@ pub async fn upgrade_tcp_to_tls(
     connector: tokio_rustls::TlsConnector,
     domain: rustls::pki_types::ServerName<'static>,
 ) -> Result<(TlsReader, TlsWriter)> {
+    upgrade_to_tls(stream, connector, domain).await
+}
+
+/// Upgrade any client byte stream (TCP, vsock, Unix socket; see [`crate::into_byte_stream`])
+/// into split full-duplex `(TlsReader, TlsWriter)`, like AOSP `FdConnection::DoTlsHandshake`.
+pub async fn upgrade_to_tls<S>(
+    stream: S,
+    connector: tokio_rustls::TlsConnector,
+    domain: rustls::pki_types::ServerName<'static>,
+) -> Result<(TlsReader, TlsWriter)>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let tls_stream = connector
         .connect(domain, stream)
         .await
@@ -233,6 +234,17 @@ pub async fn upgrade_tcp_to_tls_server(
     stream: TcpStream,
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> Result<(TlsReader, TlsWriter, Vec<CertificateDer<'static>>)> {
+    upgrade_to_tls_server(stream, acceptor).await
+}
+
+/// Server side of [`upgrade_to_tls`] over any byte stream.
+pub async fn upgrade_to_tls_server<S>(
+    stream: S,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> Result<(TlsReader, TlsWriter, Vec<CertificateDer<'static>>)>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let tls_stream = acceptor
         .accept(stream)
         .await

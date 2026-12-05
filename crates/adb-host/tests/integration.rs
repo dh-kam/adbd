@@ -1437,24 +1437,40 @@ async fn reconnect_localfilesystem_transport_redials_same_spec() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// STLS on a transport that cannot carry TLS (here `localfilesystem:`-style unix socket) must
-/// fail the handshake clearly instead of acknowledging it and hanging / claiming TLS.
+/// STLS on a `localfilesystem:` (unix socket) transport: like AOSP, whose
+/// `FdConnection::DoTlsHandshake` runs TLS over any socket fd, the host answers STLS and
+/// completes the mutual TLS handshake over the unix socket, then the CNXN arrives over TLS.
 #[cfg(unix)]
 #[tokio::test]
-async fn stls_on_non_tcp_transport_fails_clearly() {
-    use adb_host::device::{DeviceKind, DeviceSession};
+async fn stls_on_unix_socket_transport_upgrades_to_tls() {
+    use adb_host::device::{ConnectOutcome, DeviceKind, DeviceSession};
     let (host_side, dev_side) = tokio::net::UnixStream::pair().unwrap();
     let fake = tokio::spawn(async move {
         let (mut r, mut w) = adb_transport::unix::from_unix_stream(dev_side);
-        let _ = r.read_packet().await;
+        assert_eq!(r.read_packet().await.unwrap().header.command, Command::Cnxn);
         w.write_packet(&Packet::stls(adb_proto::A_STLS_VERSION)).await.unwrap();
         w.flush().await.unwrap();
-        // The host must not answer STLS; it just drops the link.
-        r.read_packet().await.is_err()
+        // AOSP host: `send_tls_request` then the TLS handshake.
+        assert_eq!(r.read_packet().await.unwrap().header.command, Command::Stls);
+        let stream = adb_transport::into_byte_stream(r, w).unwrap();
+        let identity = adb_proto::AdbTlsIdentity::from_keypair(&AdbKeyPair::generate().unwrap()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            adb_proto::make_adb_server_tls_config(&identity, true, true).unwrap(),
+        );
+        let (mut r, mut w, peer_certs) =
+            adb_transport::upgrade_to_tls_server(stream, acceptor).await.unwrap();
+        assert_eq!(peer_certs.len(), 1, "the host must present its adb key certificate");
+        let banner = "device::ro.product.name=mock;features=shell_v2\0";
+        w.write_packet(&Packet::cnxn(A_VERSION_SKIP_CHECKSUM, MAX_PAYLOAD, banner.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        // Keep the link open until the host side is done.
+        let _ = r.read_packet().await;
     });
     let (r, w) = adb_transport::unix::from_unix_stream(host_side);
-    let res = tokio::time::timeout(
-        Duration::from_secs(5),
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
         DeviceSession::connect_or_pending(
             "localfilesystem:/x".into(),
             1,
@@ -1469,8 +1485,13 @@ async fn stls_on_non_tcp_transport_fails_clearly() {
         ),
     )
     .await
-    .expect("handshake must not hang");
-    let err = res.err().expect("STLS on a unix transport must fail").to_string();
-    assert!(err.contains("TLS is only supported on TCP"), "{err}");
-    assert!(tokio::time::timeout(Duration::from_secs(5), fake).await.unwrap().unwrap());
+    .expect("handshake must not hang")
+    .expect("STLS over a unix socket must succeed");
+    let ConnectOutcome::Online(sess, _rx) = outcome else {
+        panic!("expected the device online");
+    };
+    assert!(sess.is_alive());
+    assert_eq!(sess.banner().properties.get("ro.product.name").map(String::as_str), Some("mock"));
+    sess.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), fake).await.unwrap().unwrap();
 }

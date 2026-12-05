@@ -13,7 +13,12 @@ pub mod vsock;
 use adb_proto::Packet;
 pub use error::{Result, TransportError};
 pub use tcp::{TcpReader, TcpWriter, connect_tcp, from_tcp_stream, reunite_tcp};
-pub use tls::{TlsReader, TlsWriter, upgrade_tcp_to_tls, upgrade_tcp_to_tls_server};
+pub use tls::{
+    TlsReader, TlsWriter, upgrade_tcp_to_tls, upgrade_tcp_to_tls_server, upgrade_to_tls,
+    upgrade_to_tls_server,
+};
+#[cfg(unix)]
+pub use unix::{UnixReader, UnixWriter};
 #[cfg(not(target_os = "android"))]
 pub use usb::{
     ADB_USB_CLASS, ADB_USB_PROTOCOL, ADB_USB_SUBCLASS, UsbAdbDeviceInfo, UsbReader, UsbWriter,
@@ -34,6 +39,9 @@ pub enum PacketReader {
     Tls(TlsReader),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Vsock(VsockReader),
+    /// Unix-domain stream socket (`localfilesystem:`).
+    #[cfg(unix)]
+    Unix(UnixReader),
     /// In-process packet channel (e.g. a session multiplexed over a persistent USB link).
     Channel(tokio::sync::mpsc::Receiver<Packet>),
 }
@@ -51,6 +59,8 @@ impl PacketReader {
             Self::Tls(r) => r.set_max_payload(max_payload),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Vsock(r) => r.set_max_payload(max_payload),
+            #[cfg(unix)]
+            Self::Unix(r) => r.set_max_payload(max_payload),
             Self::Channel(_) => {}
         }
     }
@@ -66,6 +76,8 @@ impl PacketReader {
             Self::Tls(r) => r.read_packet().await,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Vsock(r) => r.read_packet().await,
+            #[cfg(unix)]
+            Self::Unix(r) => r.read_packet().await,
             Self::Channel(rx) => rx.recv().await.ok_or(TransportError::Closed),
         }
     }
@@ -81,6 +93,8 @@ pub enum PacketWriter {
     Tls(TlsWriter),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Vsock(VsockWriter),
+    #[cfg(unix)]
+    Unix(UnixWriter),
     /// In-process packet channel (see [`PacketReader::Channel`]).
     Channel(tokio::sync::mpsc::Sender<Packet>),
 }
@@ -97,6 +111,8 @@ impl PacketWriter {
             Self::Tls(w) => w.write_packet(packet).await,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Vsock(w) => w.write_packet(packet).await,
+            #[cfg(unix)]
+            Self::Unix(w) => w.write_packet(packet).await,
             Self::Channel(tx) => tx
                 .send(packet.clone())
                 .await
@@ -115,6 +131,8 @@ impl PacketWriter {
             Self::Tls(w) => w.flush().await,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Vsock(w) => w.flush().await,
+            #[cfg(unix)]
+            Self::Unix(w) => w.flush().await,
             Self::Channel(_) => Ok(()),
         }
     }
@@ -127,7 +145,57 @@ impl PacketWriter {
             Self::Tls(w) => w.shutdown().await,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Vsock(w) => w.shutdown().await,
+            #[cfg(unix)]
+            Self::Unix(w) => w.shutdown().await,
             _ => Ok(()),
         }
+    }
+}
+
+/// A full-duplex byte stream a packet transport runs over (see [`into_byte_stream`]).
+pub trait ByteStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ByteStream for T {}
+
+/// Whether `(reader, writer)` is a plain socket byte stream that [`into_byte_stream`] can turn
+/// back into a stream, e.g. to run TLS over it after `STLS`. AOSP does this for every socket
+/// transport (`FdConnection::DoTlsHandshake`: TCP, vsock and `localfilesystem:` connections);
+/// USB and in-process channels cannot be upgraded.
+pub fn is_byte_stream(reader: &PacketReader, writer: &PacketWriter) -> bool {
+    match (reader, writer) {
+        (PacketReader::Tcp(_), PacketWriter::Tcp(_)) => true,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        (PacketReader::Vsock(_), PacketWriter::Vsock(_)) => true,
+        #[cfg(unix)]
+        (PacketReader::Unix(_), PacketWriter::Unix(_)) => true,
+        _ => false,
+    }
+}
+
+/// Reunite a socket transport's `(reader, writer)` into its underlying byte stream (see
+/// [`is_byte_stream`]). Must be called on a packet boundary.
+pub fn into_byte_stream(reader: PacketReader, writer: PacketWriter) -> Result<Box<dyn ByteStream>> {
+    let unsupported = || {
+        TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "transport is not a socket byte stream",
+        ))
+    };
+    let io_err = |e: &dyn std::fmt::Display| {
+        TransportError::Io(std::io::Error::other(format!("failed to reunite transport stream: {e}")))
+    };
+    match (reader, writer) {
+        (PacketReader::Tcp(r), PacketWriter::Tcp(w)) => {
+            Ok(Box::new(reunite_tcp(r, w).map_err(|e| io_err(&e))?))
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        (PacketReader::Vsock(r), PacketWriter::Vsock(w)) => {
+            Ok(Box::new(vsock::reunite_vsock(r, w).map_err(|e| io_err(&e))?))
+        }
+        #[cfg(unix)]
+        (PacketReader::Unix(r), PacketWriter::Unix(w)) => {
+            Ok(Box::new(unix::reunite_unix(r, w).map_err(|e| io_err(&e))?))
+        }
+        _ => Err(unsupported()),
     }
 }
