@@ -194,6 +194,16 @@ pub struct DeviceManager {
     reconnector_running: AtomicBool,
     /// `(negotiated, max)` USB speeds in Mbps by USB path (AOSP proto `devices`).
     usb_speeds: std::sync::Mutex<HashMap<String, (u64, u64)>>,
+    /// AOSP `AttachedDevices` (`client/detach.cpp`): serials explicitly `adb attach`ed, which
+    /// `$ADB_LIBUSB_START_DETACHED=1` no longer starts detached.
+    attached_serials: std::sync::Mutex<HashSet<String>>,
+    /// `$ADB_LIBUSB_START_DETACHED` is exactly `1`.
+    start_detached: bool,
+}
+
+/// AOSP `AttachedDevices::ShouldStartDetached` for a detach-capable (USB) connection.
+pub fn should_start_detached(env: Option<&str>, explicitly_attached: bool) -> bool {
+    env == Some("1") && !explicitly_attached
 }
 
 impl DeviceManager {
@@ -221,6 +231,24 @@ impl DeviceManager {
             connect_locks: std::sync::Mutex::new(HashMap::new()),
             reconnector_running: AtomicBool::new(false),
             usb_speeds: std::sync::Mutex::new(HashMap::new()),
+            attached_serials: std::sync::Mutex::new(HashSet::new()),
+            start_detached: std::env::var("ADB_LIBUSB_START_DETACHED").as_deref() == Ok("1"),
+        }
+    }
+
+    /// AOSP `attached_devices.ShouldStartDetached(connection)` for a new USB device.
+    pub fn usb_should_start_detached(&self, serial: &str) -> bool {
+        let attached = self.attached_serials.lock().unwrap_or_else(|e| e.into_inner()).contains(serial);
+        should_start_detached(self.start_detached.then_some("1"), attached)
+    }
+
+    /// AOSP `AttachedDevices::RegisterAttach` / `RegisterDetach`.
+    fn register_attached(&self, serial: &str, attached: bool) {
+        let mut set = self.attached_serials.lock().unwrap_or_else(|e| e.into_inner());
+        if attached {
+            set.insert(serial.to_string());
+        } else {
+            set.remove(serial);
         }
     }
 
@@ -1135,6 +1163,11 @@ impl DeviceManager {
                 return Ok(existing.clone());
             }
         }
+        if self.usb_should_start_detached(&info.serial) {
+            // AOSP `fdevent_register_transport`: force-detach without claiming the interface.
+            debug!(serial = %info.serial, "ADB_LIBUSB_START_DETACHED: starting detached");
+            return Ok(self.register_usb_detached(info).await);
+        }
         let (r, w) = match open_usb_device(info).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -1166,6 +1199,38 @@ impl DeviceManager {
             PacketWriter::Usb(w),
         )
         .await
+    }
+
+    /// Track a USB device that starts detached (`$ADB_LIBUSB_START_DETACHED`).
+    async fn register_usb_detached(&self, info: &UsbAdbDeviceInfo) -> Arc<ManagedDevice> {
+        let usb_path = info.usb_path();
+        let (managed, replaced) = {
+            let mut map = self.devices.lock().await;
+            if let Some(d) = map.values().find(|d| {
+                d.kind == DeviceKind::Usb
+                    && d.usb_path.as_deref() == Some(usb_path.as_str())
+                    && d.state == DeviceState::Detached
+            }) {
+                return d.clone();
+            }
+            let transport_id = self.alloc_transport_id();
+            let managed = Arc::new(ManagedDevice::bare(
+                info.serial.clone(),
+                transport_id,
+                DeviceKind::Usb,
+                DeviceState::Detached,
+                Some(usb_path.clone()),
+            ));
+            let displaced =
+                Self::remove_same_endpoint(&mut map, DeviceKind::Usb, &info.serial, Some(&usb_path));
+            map.insert(transport_id, managed.clone());
+            (managed, displaced)
+        };
+        for old_tid in replaced {
+            self.forwards.remove_all_for_transport(old_tid).await;
+        }
+        self.notify_device_change();
+        managed
     }
 
     async fn register_usb_no_permissions(&self, info: &UsbAdbDeviceInfo) {
@@ -1605,6 +1670,7 @@ impl DeviceManager {
         ));
         self.forwards.remove_all_for_transport(tid).await;
         self.devices.lock().await.insert(tid, detached);
+        self.register_attached(&serial, false);
         self.notify_device_change();
         Ok(format!("{serial} detached"))
     }
@@ -1644,6 +1710,7 @@ impl DeviceManager {
             Some(tid),
         )
         .await?;
+        self.register_attached(&serial, true);
         Ok(format!("{serial} attached"))
     }
 
@@ -1863,6 +1930,21 @@ fn not_found_error(target: &TransportTarget) -> HostError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_detached_follows_aosp() {
+        assert!(super::should_start_detached(Some("1"), false));
+        assert!(!super::should_start_detached(Some("1"), true));
+        assert!(!super::should_start_detached(Some("true"), false));
+        assert!(!super::should_start_detached(None, false));
+        let m = super::DeviceManager::new(Default::default());
+        let env_on = std::env::var("ADB_LIBUSB_START_DETACHED").as_deref() == Ok("1");
+        assert_eq!(m.usb_should_start_detached("x"), env_on);
+        m.register_attached("x", true);
+        assert!(!m.usb_should_start_detached("x"));
+        m.register_attached("x", false);
+        assert_eq!(m.usb_should_start_detached("x"), env_on);
+    }
+
     use super::*;
 
     /// A `disconnect` that lands while a redial's TCP connect is in flight must win: the redial
