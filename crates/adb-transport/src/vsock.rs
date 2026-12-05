@@ -400,6 +400,18 @@ impl VsockListener {
         }
     }
 
+    /// Adopt an already bound and listening `AF_VSOCK` socket (e.g. AOSP `acceptfd:<fd>` socket
+    /// activation). The descriptor is switched to non-blocking mode.
+    pub fn from_listening_fd(fd: OwnedFd) -> io::Result<Self> {
+        unsafe {
+            let flags = cvt(libc::fcntl(fd.as_raw_fd(), libc::F_GETFL))?;
+            cvt(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK))?;
+            Ok(Self {
+                fd: AsyncFd::register_with_interest(fd, Interest::READABLE)?,
+            })
+        }
+    }
+
     /// Accept one connection; returns the native `VsockStream` and verified peer/local CIDs.
     pub async fn accept(&self) -> io::Result<(VsockStream, VsockPeer)> {
         let expected_len = std::mem::size_of::<SockAddrVm>() as libc::socklen_t;
