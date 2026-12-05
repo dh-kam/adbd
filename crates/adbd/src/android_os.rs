@@ -231,13 +231,23 @@ pub async fn get_android_property(name: &str) -> Option<String> {
 pub fn should_drop_privileges_sync() -> bool {
     let ro_secure = get_bool_property_sync("ro.secure", true);
     let ro_debuggable = get_bool_property_sync("ro.debuggable", false);
-    let root_prop =
-        get_android_property_sync("service.adb.root").and_then(|v| parse_bool_property(&v));
+    drop_privileges_policy(
+        ro_secure,
+        ro_debuggable,
+        get_android_property_sync("service.adb.root").as_deref(),
+    )
+}
+
+/// Upstream reads `service.adb.root` with plain `GetProperty` and compares against exactly `"1"`
+/// (`adb root`) and `"0"` (`adb unroot`); `ParseBool` spellings like `true`/`yes` are ignored.
+fn drop_privileges_policy(ro_secure: bool, ro_debuggable: bool, root_prop: Option<&str>) -> bool {
+    let adb_root = root_prop == Some("1");
+    let adb_unroot = root_prop == Some("0");
     let mut drop = ro_secure;
-    if ro_debuggable && root_prop == Some(true) {
+    if ro_debuggable && adb_root {
         drop = false;
     }
-    if root_prop == Some(false) {
+    if adb_unroot {
         drop = true;
     }
     drop
@@ -665,6 +675,18 @@ mod root_seclabel_tests {
         assert!(!auth_required_policy(false, true, None, || false));
         assert!(!auth_required_policy(false, false, Some("orange"), || false));
         assert!(auth_required_policy(false, false, Some("green"), || false));
+    }
+
+    #[test]
+    fn service_adb_root_accepts_exactly_1_and_0() {
+        assert!(!drop_privileges_policy(true, true, Some("1")));
+        assert!(drop_privileges_policy(true, true, Some("true")));
+        assert!(drop_privileges_policy(true, true, Some("yes")));
+        assert!(drop_privileges_policy(true, false, Some("1")));
+        assert!(drop_privileges_policy(false, true, Some("0")));
+        assert!(!drop_privileges_policy(false, true, Some("false")));
+        assert!(!drop_privileges_policy(false, false, None));
+        assert!(drop_privileges_policy(true, true, None));
     }
 
     #[test]
