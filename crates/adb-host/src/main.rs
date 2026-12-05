@@ -1103,7 +1103,7 @@ async fn forward_or_reverse(
     let argc = args.len();
     let featured = async |dest: &str| -> Result<(), String> {
         if dest.starts_with("dev-raw:")
-            && !features_or_die(client, target).await.iter().any(|f| f == "dev-raw")
+            && !features_or_die(client, target).await.iter().any(|f| f == adb_proto::FEATURE_DEVRAW)
         {
             return Err("dev-raw is not supported by the device".into());
         }

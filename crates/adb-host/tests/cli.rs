@@ -452,6 +452,49 @@ fn forward_reverse_arity_errors_match_aosp() {
     }
 }
 
+/// Fake adb server advertising `features` for the device and the host.
+fn fake_features_server(features: &'static str) -> u16 {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            let _ = s.read_exact(&mut req);
+            let reply = match &req[..] {
+                b"host:version" => b"OKAY00040029".to_vec(),
+                b"host:features" | b"host:host-features" => {
+                    format!("OKAY{:04x}{features}", features.len()).into_bytes()
+                }
+                _ => b"FAIL0004nope".to_vec(),
+            };
+            let _ = s.write_all(&reply);
+        }
+    });
+    port
+}
+
+#[test]
+fn forward_dev_raw_checks_the_devraw_feature() {
+    // AOSP kFeatureDevRaw is "devraw": a device advertising it gets the request sent.
+    let port = fake_features_server("shell_v2,devraw");
+    let o = run(port, &["forward", "tcp:1234", "dev-raw:/dev/ttyS0"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr), "adb: error: nope\n");
+    let port = fake_features_server("shell_v2,dev-raw");
+    for cmd in ["forward", "reverse"] {
+        let o = run(port, &[cmd, "tcp:1234", "dev-raw:/dev/ttyS0"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(text(&o.stderr), "adb: error: dev-raw is not supported by the device\n");
+    }
+}
+
 #[test]
 fn mismatched_server_version_is_reported() {
     use std::io::{Read, Write};
