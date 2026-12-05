@@ -461,6 +461,24 @@ struct Prefetch {
     file: usize,
     overall_index: usize,
     overall_end: usize,
+    priority_index: usize,
+}
+
+impl Prefetch {
+    /// AOSP `PrefetchState(f, start, count)`.
+    fn new(f: &ServedFile<'_>, file: usize, start: usize, count: usize) -> Self {
+        Self {
+            file,
+            overall_index: start,
+            overall_end: (start + count).min(f.sent_blocks.len()),
+            priority_index: 0,
+        }
+    }
+
+    /// AOSP `PrefetchState::done`.
+    fn done(&self, f: &ServedFile<'_>) -> bool {
+        self.overall_index >= self.overall_end && self.priority_index >= f.priority_blocks.len()
+    }
 }
 
 enum SendResult {
@@ -476,6 +494,8 @@ struct ServedFile<'a> {
     sent_blocks: Vec<bool>,
     sent_blocks_count: usize,
     sent_tree_blocks: Vec<bool>,
+    /// AOSP `File::PriorityBlocks()` ([`crate::incremental_priority`]).
+    priority_blocks: Vec<usize>,
 }
 
 /// Port of AOSP `IncrementalServer` (`client/incremental_server.cpp`).
@@ -694,7 +714,17 @@ impl<W: AsyncWrite + Unpin> Server<'_, '_, W> {
         let mut blocks_to_send = PREFETCH_BLOCKS_PER_ITERATION;
         while blocks_to_send > 0 {
             let Some(p) = self.prefetches.front_mut() else { break };
-            let (fi, mut i, end) = (p.file, p.overall_index, p.overall_end);
+            let (fi, mut pi, mut i, end) = (p.file, p.priority_index, p.overall_index, p.overall_end);
+            // Priority blocks first (every prefetch of the file, like upstream).
+            while blocks_to_send > 0 && pi < self.files[fi].priority_blocks.len() {
+                let block = self.files[fi].priority_blocks[pi];
+                match self.send_data_block(fi, block, false).await {
+                    SendResult::Sent => blocks_to_send -= 1,
+                    SendResult::Error => eprintln!("Failed to send priority block {pi}"),
+                    SendResult::Skipped => {}
+                }
+                pi += 1;
+            }
             while blocks_to_send > 0 && i < end {
                 match self.send_data_block(fi, i, false).await {
                     SendResult::Sent => blocks_to_send -= 1,
@@ -704,8 +734,9 @@ impl<W: AsyncWrite + Unpin> Server<'_, '_, W> {
                 i += 1;
             }
             let p = self.prefetches.front_mut().expect("prefetch entry");
+            p.priority_index = pi;
             p.overall_index = i;
-            if i >= end {
+            if p.done(&self.files[fi]) {
                 self.prefetches.pop_front();
             }
         }
@@ -772,12 +803,8 @@ impl<W: AsyncWrite + Unpin> Server<'_, '_, W> {
                                 SendResult::Sent => {
                                     // Send more pages from this place onward, in case the OS
                                     // is reading a bigger block.
-                                    let end = (bi + 1 + 7).min(self.files[fi].sent_blocks.len());
-                                    self.prefetches.push_front(Prefetch {
-                                        file: fi,
-                                        overall_index: bi + 1,
-                                        overall_end: end,
-                                    });
+                                    let p = Prefetch::new(&self.files[fi], fi, bi + 1, 7);
+                                    self.prefetches.push_front(p);
                                 }
                                 SendResult::Skipped => {}
                             },
@@ -792,11 +819,11 @@ impl<W: AsyncWrite + Unpin> Server<'_, '_, W> {
                             Some(_) if !prefetched_files.insert(file_id) => eprintln!(
                                 "Received duplicate prefetch request for file_id {file_id}"
                             ),
-                            Some(fi) => self.prefetches.push_back(Prefetch {
-                                file: fi,
-                                overall_index: 0,
-                                overall_end: self.files[fi].sent_blocks.len(),
-                            }),
+                            Some(fi) => {
+                                let f = &self.files[fi];
+                                let p = Prefetch::new(f, fi, 0, f.sent_blocks.len());
+                                self.prefetches.push_back(p);
+                            }
                         }
                     }
                     _ => eprintln!("Invalid request {},{file_id},{block_idx}.", req.kind),
@@ -854,12 +881,23 @@ where
         writer,
         files: files
             .iter()
-            .map(|f| ServedFile {
-                file: f,
-                fd: None,
-                sent_blocks: vec![false; f.num_data_blocks()],
-                sent_blocks_count: 0,
-                sent_tree_blocks: vec![false; f.idsig.num_tree_blocks()],
+            .map(|f| {
+                // AOSP `File` opens the file and computes its priority blocks up front.
+                let fd = std::fs::File::open(&f.path).ok();
+                let priority_blocks = fd
+                    .as_ref()
+                    .map(|fd| {
+                        crate::incremental_priority::priority_blocks_for_file(&f.path, fd, f.size)
+                    })
+                    .unwrap_or_default();
+                ServedFile {
+                    file: f,
+                    fd,
+                    sent_blocks: vec![false; f.num_data_blocks()],
+                    sent_blocks_count: 0,
+                    sent_tree_blocks: vec![false; f.idsig.num_tree_blocks()],
+                    priority_blocks,
+                }
             })
             .collect(),
         enable_lz4,
@@ -1022,6 +1060,135 @@ mod tests {
         assert_eq!(stats.data_blocks_served, 4);
         assert!(stats.device_text.starts_with("note "), "{:?}", stats.device_text);
         assert!(stats.device_text.ends_with("Success\n"), "{:?}", stats.device_text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read response chunks until the done marker, returning `(block_type, block_idx)` per
+    /// block in wire order.
+    async fn read_blocks_until_done(dev: &mut tokio::io::DuplexStream) -> Vec<(u8, i32)> {
+        let mut blocks = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            dev.read_exact(&mut len).await.unwrap();
+            let mut chunk = vec![0u8; u32::from_be_bytes(len) as usize];
+            dev.read_exact(&mut chunk).await.unwrap();
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let fid = i16::from_be_bytes([chunk[pos], chunk[pos + 1]]);
+                if fid == -1 {
+                    return blocks;
+                }
+                let idx = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+                let size = u16::from_be_bytes([chunk[pos + 8], chunk[pos + 9]]) as usize;
+                blocks.push((chunk[pos + 2], idx));
+                pos += 10 + size;
+            }
+        }
+    }
+
+    /// AOSP `RunPrefetching`: a PREFETCH sends the file's priority blocks
+    /// (`PriorityBlocksForFile`) first, then every other block in order.
+    #[tokio::test]
+    async fn prefetch_sends_priority_blocks_first() {
+        use crate::incremental_priority::tests::{build_apk, sample_entries};
+        let dir = std::env::temp_dir().join(format!("radb_inc_prio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk_path = dir.join("base.apk");
+        let (apk, _) = build_apk(&sample_entries(), 70000);
+        std::fs::write(&apk_path, &apk).unwrap();
+        std::fs::write(dir.join("base.apk.idsig"), IdsigV4::build_for_apk(&apk).encode()).unwrap();
+        let file = IncrementalFile::load(&apk_path).await.unwrap();
+        let num_blocks = file.num_data_blocks();
+        assert_eq!(num_blocks, 40);
+        let priority = crate::incremental_priority::priority_blocks_for_file(
+            &apk_path,
+            &std::fs::File::open(&apk_path).unwrap(),
+            apk.len() as u64,
+        );
+        assert_eq!(priority.len(), 27);
+
+        let (host, mut dev) = tokio::io::duplex(1 << 22);
+        let server = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(host);
+            serve_incremental_blocks_split_with_prefix(&mut rd, &mut wr, Vec::new(), &[file], true)
+                .await
+        });
+        let mut okay = [0u8; 4];
+        dev.read_exact(&mut okay).await.unwrap();
+        assert_eq!(&okay, b"OKAY");
+        dev.write_all(&req(REQ_PREFETCH, 0, 0)).await.unwrap();
+
+        let blocks = read_blocks_until_done(&mut dev).await;
+        let data: Vec<usize> = blocks
+            .iter()
+            .filter(|(t, _)| *t == BLOCK_TYPE_DATA)
+            .map(|&(_, i)| i as usize)
+            .collect();
+        let mut want = priority.clone();
+        want.extend((0..num_blocks).filter(|b| !priority.contains(b)));
+        assert_eq!(data, want);
+        // Each data block is preceded by the tree blocks it needs (here a single level).
+        assert_eq!(blocks[0].0, BLOCK_TYPE_TREE);
+
+        drop(dev);
+        server.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A BLOCK_MISSING answer comes first, then its follow-up prefetch (which, like upstream's
+    /// `PrefetchState`, also walks the priority list before the next 7 blocks).
+    #[tokio::test]
+    async fn missing_block_is_sent_before_priority_blocks() {
+        use crate::incremental_priority::tests::{build_apk, sample_entries};
+        let dir = std::env::temp_dir().join(format!("radb_inc_miss_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk_path = dir.join("base.apk");
+        let (apk, _) = build_apk(&sample_entries(), 70000);
+        std::fs::write(&apk_path, &apk).unwrap();
+        std::fs::write(dir.join("base.apk.idsig"), IdsigV4::build_for_apk(&apk).encode()).unwrap();
+        let file = IncrementalFile::load(&apk_path).await.unwrap();
+
+        let (host, mut dev) = tokio::io::duplex(1 << 22);
+        let server = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(host);
+            serve_incremental_blocks_split_with_prefix(&mut rd, &mut wr, Vec::new(), &[file], true)
+                .await
+        });
+        let mut okay = [0u8; 4];
+        dev.read_exact(&mut okay).await.unwrap();
+        dev.write_all(&req(REQ_BLOCK_MISSING, 0, 5)).await.unwrap();
+        // The miss is flushed on its own.
+        let mut len = [0u8; 4];
+        dev.read_exact(&mut len).await.unwrap();
+        let mut chunk = vec![0u8; u32::from_be_bytes(len) as usize];
+        dev.read_exact(&mut chunk).await.unwrap();
+        let mut pos = 0;
+        let mut first_data = None;
+        while pos < chunk.len() {
+            let idx = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+            if chunk[pos + 2] == BLOCK_TYPE_DATA {
+                first_data.get_or_insert(idx);
+            }
+            pos += 10 + u16::from_be_bytes([chunk[pos + 8], chunk[pos + 9]]) as usize;
+        }
+        assert_eq!(first_data, Some(5));
+        // The follow-up prefetch: all 27 priority blocks, then blocks 6..=12.
+        dev.write_all(&req(REQ_PREFETCH, 0, 0)).await.unwrap();
+        let data: Vec<i32> = read_blocks_until_done(&mut dev)
+            .await
+            .into_iter()
+            .filter(|(t, _)| *t == BLOCK_TYPE_DATA)
+            .map(|(_, i)| i)
+            .collect();
+        let mut want: Vec<i32> = (23..=39).collect();
+        want.extend([21, 22, 0, 1, 11, 12, 16, 17, 18, 19]);
+        want.extend([6, 7, 8, 9, 10]); // 11 and 12 were priority blocks
+        want.extend([2, 3, 4, 13, 14, 15, 20]); // the PREFETCH request's remaining blocks
+        assert_eq!(data, want);
+        drop(dev);
+        server.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
