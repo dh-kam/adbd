@@ -101,8 +101,7 @@ impl Default for UsbFfsConfig {
 }
 
 /// Build the complete v2 FunctionFS descriptor blob (FS + HS + SS + MS OS Compat ID `WINUSB`
-/// and MS OS Extended Property `DeviceInterfaceGUID`), byte-for-byte AOSP `desc_v2` except
-/// for the MS OS `bcdVersion` (see below).
+/// and MS OS Extended Property `DeviceInterfaceGUID`), byte-for-byte AOSP `desc_v2`.
 pub fn build_v2_descriptors() -> Vec<u8> {
     let intf_desc: [u8; 9] = [
         9,                     // bLength
@@ -137,12 +136,13 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     //   struct usb_ext_compat_desc { u8 bFirstInterfaceNumber; u8 Reserved1;
     //                                u8 CompatibleID[8]; u8 SubCompatibleID[8]; u8 Reserved2[6]; } -> 24 bytes
     // `dwLength` MUST equal 11 + 24 = 35 (kernel `ffs_do_os_descs` rejects dwLength > remaining
-    // with -EINVAL). `bcdVersion` is 0x0100 (the kernel warns about the legacy 0x0001 value:
-    // "bcdVersion must be 0x0100, stored in Little Endian order").
+    // with -EINVAL). `bcdVersion` is 1 (0x0001) like AOSP (`cpu_to_le32(1)`): kernels before the
+    // f_fs bcdVersion fix accept ONLY 1 and reject 0x0100 with -EINVAL, newer kernels accept 1
+    // (with a "bcdVersion must be 0x0100" warning) as well as 0x0100. 1 works everywhere.
     let mut os_desc = Vec::with_capacity(35);
     os_desc.push(0u8); // interface = 0
     os_desc.extend_from_slice(&35u32.to_le_bytes()); // dwLength = sizeof(header) + sizeof(compat)
-    os_desc.extend_from_slice(&0x0100u16.to_le_bytes()); // bcdVersion = 1.00
+    os_desc.extend_from_slice(&0x0001u16.to_le_bytes()); // bcdVersion = 1 (AOSP)
     os_desc.extend_from_slice(&0x0004u16.to_le_bytes()); // wIndex = Extended Compat ID (4)
     os_desc.push(1u8); // bCount = 1
     os_desc.push(0u8); // Reserved = 0
@@ -166,7 +166,7 @@ pub fn build_v2_descriptors() -> Vec<u8> {
     let mut os_prop = Vec::with_capacity(11 + prop_size);
     os_prop.push(0u8); // interface = 0
     os_prop.extend_from_slice(&((11 + prop_size) as u32).to_le_bytes()); // dwLength = 84
-    os_prop.extend_from_slice(&0x0100u16.to_le_bytes()); // bcdVersion (see above)
+    os_prop.extend_from_slice(&0x0001u16.to_le_bytes()); // bcdVersion = 1 (see above)
     os_prop.extend_from_slice(&0x0005u16.to_le_bytes()); // wIndex = Extended Properties (5)
     os_prop.extend_from_slice(&1u16.to_le_bytes()); // wCount = 1
     os_prop.extend_from_slice(&(prop_size as u32).to_le_bytes()); // dwSize
